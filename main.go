@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -118,7 +119,7 @@ func runServe(args []string) int {
 	}
 
 	if *tokenFile != "" {
-		if err := os.WriteFile(*tokenFile, []byte(srv.Token()+"\n"), 0o600); err != nil {
+		if err := writeTokenFile(*tokenFile, srv.Token()); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			ln.Close()
 			return 2
@@ -179,6 +180,37 @@ func runServe(args []string) int {
 		}
 		return 0
 	}
+}
+
+func writeTokenFile(path, token string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".khnum-token-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func check(data []byte) (Observation, error) {

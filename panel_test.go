@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -421,5 +422,190 @@ func TestSchedulerPeriodicAndNoRedirects(t *testing.T) {
 	}
 	if states["c-redir"].LatestOutcome != "unexpected_status" || states["c-redir"].LatestStatus != 302 {
 		t.Fatalf("redirect must not be followed, got %+v", states["c-redir"])
+	}
+}
+
+func TestChangedTargetDoesNotInheritHistoryAndIntervalChangeKeepsProblem(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "khnum.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	cfg1, err := ParsePanelConfig([]byte(`{
+		"scopes":[{"id":"demo","name":"Demo","checks":["web"]}],
+		"checks":[{"id":"web","host":"edge-01","installation":"edge-01-main","service":"web","check":"readiness","url":"http://127.0.0.1:8080/health","expect":"ok","timeout":"1s","interval":"5s","valid_for":"30s"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec1, _ := cfg1.Check("web")
+
+	// Record fresh OK for edge-01.
+	if _, err := store.RecordSample(ctx, Sample{
+		CheckID: spec1.ID, Target: spec1.Target, Source: spec1.URL, Revision: spec1.revision,
+		MeasuredAt: t0, ReceivedAt: t0, ValidFor: 30 * time.Second,
+		Status: 200, Outcome: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Config changes target host & url under the SAME check_id ("web").
+	cfg2, err := ParsePanelConfig([]byte(`{
+		"scopes":[{"id":"demo","name":"Demo","checks":["web"]}],
+		"checks":[{"id":"web","host":"edge-99","installation":"edge-99-main","service":"web","check":"readiness","url":"http://127.0.0.1:9999/health","expect":"ok","timeout":"1s","interval":"5s","valid_for":"30s"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec2, _ := cfg2.Check("web")
+
+	// Before any probe of edge-99, overview must report never_observed (not healthy).
+	states, _ := store.AllStates(ctx)
+	ov, err := EvaluateScope(cfg2, "demo", states, t0.Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Healthy || ov.Verdict != "incomplete" || ov.Checks[0].Gap == nil || *ov.Checks[0].Gap != "never_observed" {
+		t.Fatalf("changed target must be never_observed, got %+v", ov)
+	}
+	if ov.Checks[0].LastConfirmed != nil || ov.Checks[0].Latest != nil || ov.Checks[0].Problem != nil {
+		t.Fatalf("changed target must not expose old state: %+v", ov.Checks[0])
+	}
+
+	// First probe of edge-99 fails with read_error: must NOT inherit edge-01's last_confirmed OK.
+	if _, err := store.RecordSample(ctx, Sample{
+		CheckID: spec2.ID, Target: spec2.Target, Source: spec2.URL, Revision: spec2.revision,
+		MeasuredAt: t0.Add(6 * time.Second), ReceivedAt: t0.Add(6 * time.Second), ValidFor: 30 * time.Second,
+		Status: 0, Outcome: "read_error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	states, _ = store.AllStates(ctx)
+	ov2, _ := EvaluateScope(cfg2, "demo", states, t0.Add(7*time.Second))
+	if ov2.Checks[0].LastConfirmed != nil {
+		t.Fatalf("edge-99 must not inherit last_confirmed from edge-01: %+v", ov2.Checks[0].LastConfirmed)
+	}
+
+	// Open a problem on edge-99, then change only interval/timeout/valid_for: open problem MUST persist.
+	tFail := t0.Add(10 * time.Second)
+	if _, err := store.RecordSample(ctx, Sample{
+		CheckID: spec2.ID, Target: spec2.Target, Source: spec2.URL, Revision: spec2.revision,
+		MeasuredAt: tFail, ReceivedAt: tFail, ValidFor: 30 * time.Second,
+		Status: 502, Outcome: "unexpected_status",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg2Tuning, err := ParsePanelConfig([]byte(`{
+		"scopes":[{"id":"demo","name":"Demo","checks":["web"]}],
+		"checks":[{"id":"web","host":"edge-99","installation":"edge-99-main","service":"web","check":"readiness","url":"http://127.0.0.1:9999/health","expect":"ok","timeout":"2s","interval":"15s","valid_for":"60s"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states, _ = store.AllStates(ctx)
+	ovTuning, err := EvaluateScope(cfg2Tuning, "demo", states, tFail.Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovTuning.Healthy || ovTuning.Verdict != "degraded" || ovTuning.Counts.Problems != 1 || ovTuning.Checks[0].Problem == nil {
+		t.Fatalf("changing only interval/timeout/valid_for must preserve open problem: %+v", ovTuning)
+	}
+}
+
+func TestFutureTimestampDoesNotHideOutageOrBlockRecovery(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "khnum.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg, err := ParsePanelConfig(samplePanelJSON("http://127.0.0.1:8080"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := cfg.Check("web-ok")
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+
+	// 1. Future OK (+1h) must NOT count as current/healthy at `now`.
+	if _, err := store.RecordSample(ctx, Sample{
+		CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
+		MeasuredAt: future, ReceivedAt: future, ValidFor: 30 * time.Second,
+		Status: 200, Outcome: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	states, _ := store.AllStates(ctx)
+	ovFutureOK, _ := EvaluateScope(cfg, "demo", states, now)
+	if ovFutureOK.Healthy || ovFutureOK.Verdict != "incomplete" || ovFutureOK.Counts.Gaps != 1 || ovFutureOK.Checks[0].Gap == nil || *ovFutureOK.Checks[0].Gap != "future" {
+		t.Fatalf("future OK must not be healthy at now: %+v", ovFutureOK)
+	}
+
+	// 2. Real present 502 at `now` must NOT be rejected as late_sample and must report degraded.
+	resFail, err := store.RecordSample(ctx, Sample{
+		CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
+		MeasuredAt: now, ReceivedAt: now, ValidFor: 30 * time.Second,
+		Status: 502, Outcome: "unexpected_status",
+	})
+	if err != nil || !resFail.Accepted {
+		t.Fatalf("present 502 after future OK must be accepted: res=%+v err=%v", resFail, err)
+	}
+	states, _ = store.AllStates(ctx)
+	ovFail, _ := EvaluateScope(cfg, "demo", states, now.Add(time.Second))
+	if ovFail.Healthy || ovFail.Verdict != "degraded" || ovFail.Counts.Problems != 1 {
+		t.Fatalf("expected degraded after present 502: %+v", ovFail)
+	}
+
+	// 3. Future problem (+1h) followed by a real fresh OK at `now+5s` must close the problem and recover.
+	if _, err := store.RecordSample(ctx, Sample{
+		CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
+		MeasuredAt: future, ReceivedAt: future, ValidFor: 30 * time.Second,
+		Status: 502, Outcome: "unexpected_status",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tRecover := now.Add(5 * time.Second)
+	resOK, err := store.RecordSample(ctx, Sample{
+		CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
+		MeasuredAt: tRecover, ReceivedAt: tRecover, ValidFor: 30 * time.Second,
+		Status: 200, Outcome: "ok",
+	})
+	if err != nil || !resOK.Accepted {
+		t.Fatalf("present OK after future problem must be accepted: res=%+v err=%v", resOK, err)
+	}
+	states, _ = store.AllStates(ctx)
+	ovRec, _ := EvaluateScope(cfg, "demo", states, tRecover.Add(time.Second))
+	if !ovRec.Healthy || ovRec.Verdict != "healthy" || ovRec.Counts.Problems != 0 || ovRec.Counts.Gaps != 0 {
+		t.Fatalf("present fresh OK must close future-dated problem: %+v", ovRec)
+	}
+}
+
+func TestWriteTokenFileMode0600(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("old-token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTokenFile(path, "new-secret-token"); err != nil {
+		t.Fatalf("writeTokenFile: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected mode 0600, got %04o", perm)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "new-secret-token\n" {
+		t.Fatalf("unexpected token content: %q", string(data))
 	}
 }

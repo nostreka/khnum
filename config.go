@@ -108,7 +108,11 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		c.timeoutDur = timeout
 		c.intervalDur = interval
 		c.validForDur = validFor
-		canon, _ := json.Marshal(c)
+		canon, _ := json.Marshal(struct {
+			Target Target `json:"target"`
+			URL    string `json:"url"`
+			Expect string `json:"expect"`
+		}{Target: c.Target, URL: c.URL, Expect: c.Expect})
 		c.revision = fmt.Sprintf("%x", sha256.Sum256(canon))
 		cfg.checkIndex[c.ID] = *c
 	}

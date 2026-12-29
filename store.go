@@ -182,7 +182,14 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		return RecordResult{}, err
 	}
 
-	if existing != nil {
+	if existing != nil && (existing.Target != sample.Target || existing.Source != sample.Source || existing.Revision != sample.Revision) {
+		// Measurement identity (target, url, expect) changed under the same check_id:
+		// do not inherit history, last confirmed state, or open problems from the previous target.
+		existing = nil
+	}
+
+	existingInFuture := existing != nil && existing.LatestMeasuredAt.After(receivedAt)
+	if existing != nil && !existingInFuture {
 		if measuredAt.Before(existing.LatestMeasuredAt) {
 			if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
 				return RecordResult{}, err
@@ -233,8 +240,11 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		next.LastConfirmedValidUntil = validUntil
 
 		if sample.Outcome == "ok" {
-			// Only a newer sample that is still fresh at receipt closes an open problem.
-			if next.ProblemOpen && measuredAt.After(next.ProblemOpenedAt) && receivedAt.Before(validUntil) {
+			// Only a sample that is fresh at receipt (not expired and not from the future)
+			// closes an open problem. A future-dated problem_opened_at must not block recovery.
+			sampleFreshNow := !measuredAt.After(receivedAt) && receivedAt.Before(validUntil)
+			problemInFuture := next.ProblemOpenedAt.After(receivedAt)
+			if next.ProblemOpen && sampleFreshNow && (measuredAt.After(next.ProblemOpenedAt) || problemInFuture) {
 				next.ProblemOpen = false
 				next.ProblemOutcome = ""
 				next.ProblemStatus = 0
@@ -516,7 +526,7 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 		}
 
 		st, found := states[cid]
-		if !found {
+		if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
 			cv.Gap = strPtr("never_observed")
 			overview.Counts.Gaps++
 			overview.Checks = append(overview.Checks, cv)
@@ -551,6 +561,8 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 		switch {
 		case !isConfirmedOutcome(st.LatestOutcome):
 			gap = "unreachable"
+		case st.LatestMeasuredAt.After(now):
+			gap = "future"
 		case !now.Before(st.LatestValidUntil):
 			gap = "stale"
 		}

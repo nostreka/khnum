@@ -231,6 +231,8 @@
     }
     if (ch.gap === "stale") {
       badges.push(makeBadge("stale", "Stale"));
+    } else if (ch.gap === "future") {
+      badges.push(makeBadge("stale", "Clock skew"));
     } else if (ch.gap === "unreachable") {
       badges.push(makeBadge("unreachable", "Unreachable"));
     } else if (ch.gap === "never_observed") {
@@ -641,6 +643,8 @@
       reasonLine.textContent = "No result recorded yet";
     } else if (ch.gap === "stale") {
       reasonLine.textContent = "Latest result has expired";
+    } else if (ch.gap === "future") {
+      reasonLine.textContent = "Measurement timestamp is in the future";
     } else {
       reasonLine.textContent = explainOutcome(ch.latest.outcome, ch.latest.http_status);
       const code = document.createElement("span");
