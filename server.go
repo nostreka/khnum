@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,15 +20,29 @@ import (
 
 const sessionCookieName = "khnum_session"
 
+type sessionRecord struct {
+	createdAt  time.Time
+	actor      string
+	canRecheck bool
+}
+
+// Principal identifies an authenticated caller and its allowed actions.
+type Principal struct {
+	Actor      string
+	CanRecheck bool
+}
+
 // Server serves the loopback-only health panel and authenticated JSON API.
 type Server struct {
-	cfg      *PanelConfig
-	store    *Store
-	token    string
-	now      func() time.Time
-	mu       sync.RWMutex
-	sessions map[string]time.Time
-	mux      *http.ServeMux
+	cfg           *PanelConfig
+	store         *Store
+	rechecks      *RecheckManager
+	token         string
+	readOnlyToken string
+	now           func() time.Time
+	mu            sync.RWMutex
+	sessions      map[string]sessionRecord
+	mux           *http.ServeMux
 }
 
 func generateRandomToken() (string, error) {
@@ -83,13 +101,28 @@ func NewServer(cfg *PanelConfig, store *Store, token string, now func() time.Tim
 	s := &Server{
 		cfg:      cfg,
 		store:    store,
+		rechecks: NewRecheckManager(context.Background(), cfg, store, now),
 		token:    token,
 		now:      now,
-		sessions: make(map[string]time.Time),
+		sessions: make(map[string]sessionRecord),
 		mux:      http.NewServeMux(),
 	}
 	s.routes()
 	return s, nil
+}
+
+func (s *Server) SetRecheckManager(m *RecheckManager) {
+	if m != nil {
+		s.rechecks = m
+	}
+}
+
+func (s *Server) RecheckManager() *RecheckManager {
+	return s.rechecks
+}
+
+func (s *Server) SetReadOnlyToken(token string) {
+	s.readOnlyToken = token
 }
 
 func (s *Server) Token() string {
@@ -102,6 +135,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/session", s.handleSessionCreate)
 	s.mux.HandleFunc("/session/logout", s.handleSessionLogout)
 	s.mux.HandleFunc("/api/overview", s.handleAPIOverview)
+	s.mux.HandleFunc("/api/rechecks", s.handleAPIRechecks)
+	s.mux.HandleFunc("/api/rechecks/", s.handleAPIRecheckByID)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -164,33 +199,39 @@ func isAllowedBrowserRequest(r *http.Request) bool {
 	return true
 }
 
-func (s *Server) validToken(candidate string) bool {
-	if candidate == "" {
+func tokenEqual(candidate, expected string) bool {
+	if candidate == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.token)) == 1
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
 }
 
-func (s *Server) hasValidSession(r *http.Request) bool {
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil || c.Value == "" {
-		return false
+func (s *Server) matchToken(candidate string) (actor string, canRecheck bool, ok bool) {
+	if tokenEqual(candidate, s.token) {
+		return "local-token", true, true
 	}
-	s.mu.RLock()
-	_, ok := s.sessions[c.Value]
-	s.mu.RUnlock()
-	return ok
+	if s.readOnlyToken != "" && tokenEqual(candidate, s.readOnlyToken) {
+		return "readonly-token", false, true
+	}
+	return "", false, false
 }
 
-func (s *Server) isAPIAuthenticated(r *http.Request) bool {
-	if s.hasValidSession(r) {
-		return true
+func (s *Server) authenticate(r *http.Request) (Principal, bool) {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		s.mu.RLock()
+		rec, ok := s.sessions[c.Value]
+		s.mu.RUnlock()
+		if ok {
+			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck}, true
+		}
 	}
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
-		return s.validToken(strings.TrimPrefix(auth, "Bearer "))
+		if actor, canRecheck, ok := s.matchToken(strings.TrimPrefix(auth, "Bearer ")); ok {
+			return Principal{Actor: actor, CanRecheck: canRecheck}, true
+		}
 	}
-	return false
+	return Principal{}, false
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -239,13 +280,18 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		candidate = strings.TrimSpace(r.FormValue("token"))
 	}
 
-	if !s.validToken(candidate) {
+	_, canRecheck, ok := s.matchToken(candidate)
+	if !ok {
 		if strings.HasPrefix(ct, "application/json") {
 			writeJSONError(w, http.StatusUnauthorized, "invalid session token")
 			return
 		}
 		http.Redirect(w, r, "/?error=invalid_token", http.StatusSeeOther)
 		return
+	}
+	actor := "local-session"
+	if !canRecheck {
+		actor = "readonly-session"
 	}
 
 	sid, err := generateRandomToken()
@@ -254,7 +300,11 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	s.sessions[sid] = s.now()
+	s.sessions[sid] = sessionRecord{
+		createdAt:  s.now(),
+		actor:      actor,
+		canRecheck: canRecheck,
+	}
 	s.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
@@ -265,7 +315,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 	})
 	if strings.HasPrefix(ct, "application/json") {
-		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "can_recheck": canRecheck})
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -301,7 +351,8 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.isAPIAuthenticated(r) {
+	principal, ok := s.authenticate(r)
+	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -324,7 +375,142 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	overview.Capabilities = &SessionCapabilities{
+		Actor:      principal.Actor,
+		CanRecheck: principal.CanRecheck,
+	}
 	writeJSON(w, http.StatusOK, overview)
+}
+
+func (s *Server) handleAPIRechecks(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.handleAPIListRechecks(w, r)
+	case http.MethodPost:
+		s.handleAPITriggerRecheck(w, r)
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleAPIListRechecks(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	q := r.URL.Query()
+	for key := range q {
+		if key != "check_id" && key != "limit" {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported query parameter %q", key))
+			return
+		}
+	}
+	checkID := strings.TrimSpace(q.Get("check_id"))
+	if checkID != "" {
+		if _, ok := s.cfg.Check(checkID); !ok {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("unknown check %q", checkID))
+			return
+		}
+	}
+	limit := 20
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 || parsed > 100 {
+			writeJSONError(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
+	ops, err := s.store.ListRecheckOperations(r.Context(), checkID, limit)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not read recheck history")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"operations": ops})
+}
+
+func (s *Server) handleAPITriggerRecheck(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !principal.CanRecheck {
+		writeJSONError(w, http.StatusForbidden, "recheck permission required")
+		return
+	}
+	if len(r.URL.Query()) > 0 {
+		writeJSONError(w, http.StatusBadRequest, "query parameters are not supported for recheck creation")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var body struct {
+		CheckID string `json:"check_id"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "expected JSON body with only check_id")
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "expected a single JSON object")
+		return
+	}
+	body.CheckID = strings.TrimSpace(body.CheckID)
+	if body.CheckID == "" {
+		writeJSONError(w, http.StatusBadRequest, "check_id is required")
+		return
+	}
+
+	op, dedup, err := s.rechecks.Trigger(body.CheckID, principal.Actor)
+	if err != nil {
+		switch {
+		case errors.Is(err, errUnknownCheck):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, errTooManyRechecks):
+			writeJSONError(w, http.StatusTooManyRequests, err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not start recheck")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"operation":    op,
+		"deduplicated": dedup,
+	})
+}
+
+func (s *Server) handleAPIRecheckByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.authenticate(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if len(r.URL.Query()) > 0 {
+		writeJSONError(w, http.StatusBadRequest, "query parameters are not supported")
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/rechecks/")
+	if id == "" || strings.Contains(id, "/") {
+		writeJSONError(w, http.StatusNotFound, "operation not found")
+		return
+	}
+	op, err := s.store.GetRecheckOperation(r.Context(), id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not read recheck operation")
+		return
+	}
+	if op == nil {
+		writeJSONError(w, http.StatusNotFound, "operation not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"operation": op})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

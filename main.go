@@ -38,11 +38,17 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "serve" {
 		os.Exit(runServe(os.Args[2:]))
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "recheck" {
+		os.Exit(runRecheck(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	asJSON := flag.Bool("json", false, "print the observation as JSON")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  khnum [-json] FILE")
-		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH] [-read-only-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
+		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
+		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
 	}
 	flag.Parse()
 	if flag.NArg() != 1 {
@@ -79,11 +85,12 @@ func runServe(args []string) int {
 	dbPath := fs.String("db", "khnum.db", "path to SQLite database file")
 	listenAddr := fs.String("listen", "127.0.0.1:8090", "loopback listen address")
 	tokenFile := fs.String("token-file", "", "optional path to write the session token (mode 0600)")
+	readOnlyTokenFile := fs.String("read-only-token-file", "", "optional path to write a read-only session token (mode 0600)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *configPath == "" || fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH] [-read-only-token-file PATH]")
 		return 2
 	}
 	if err := validateLoopbackAddr(*listenAddr); err != nil {
@@ -107,11 +114,27 @@ func runServe(args []string) int {
 	}
 	defer store.Close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	srv, err := NewServer(cfg, store, "", nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	rechecks := NewRecheckManager(ctx, cfg, store, nil)
+	srv.SetRecheckManager(rechecks)
+
+	var roToken string
+	if *readOnlyTokenFile != "" {
+		roToken, err = generateRandomToken()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		srv.SetReadOnlyToken(roToken)
+	}
+
 	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -125,9 +148,13 @@ func runServe(args []string) int {
 			return 2
 		}
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if *readOnlyTokenFile != "" {
+		if err := writeTokenFile(*readOnlyTokenFile, roToken); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			ln.Close()
+			return 2
+		}
+	}
 
 	sched := NewScheduler(cfg, store, log.New(os.Stderr, "khnum: ", log.LstdFlags))
 	schedDone := make(chan struct{})
@@ -166,6 +193,7 @@ func runServe(args []string) int {
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
 		<-schedDone
+		rechecks.Wait()
 		if err := <-serveErr; err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -174,6 +202,7 @@ func runServe(args []string) int {
 	case err := <-serveErr:
 		stop()
 		<-schedDone
+		rechecks.Wait()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1

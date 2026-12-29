@@ -44,13 +44,42 @@ Start the loopback panel with periodic checks and SQLite persistence:
 ```
 
 Khnum prints the listening address and a random session token to stderr (or
-writes the token to a mode-0600 file with `-token-file PATH`). Open
+writes the token to a mode-0600 file with `-token-file PATH`, and an optional
+read-only token with `-read-only-token-file PATH`). Open
 `http://127.0.0.1:8090/` in your browser and sign in with the token, or query
 the JSON API directly with a Bearer token:
 
 ```sh
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8090/api/overview?scope=public-services"
 ```
+
+### Trigger a fresh recheck and return to the result
+
+From the panel, click **Recheck** on any check row to run a fresh measurement
+(distinct from **Refresh view**, which only reloads stored results). Repeated
+clicks while a recheck is running join the same operation, and the operation
+persists in SQLite after closing the tab.
+
+From the CLI or API:
+
+```sh
+./khnum recheck -server http://127.0.0.1:8090 -token-file /tmp/khnum.token web-readiness
+./khnum recheck -server http://127.0.0.1:8090 -token-file /tmp/khnum.token -list
+./khnum recheck -server http://127.0.0.1:8090 -token-file /tmp/khnum.token -id <operation-id>
+```
+
+```sh
+curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"check_id":"web-readiness"}' "http://127.0.0.1:8090/api/rechecks"
+curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8090/api/rechecks"
+```
+
+On-demand rechecks enforce declared targets only (rejecting client-supplied URLs
+and unknown fields), no redirects, DNS-resolved target address validation
+(blocking unspecified, multicast and link-local addresses, plus optional
+`allowed_cidrs`), timeout/body-size/concurrency limits (`recheck` config block),
+optional `response_fields` extraction for JSON probes, and read-only token
+enforcement (`403 Forbidden`).
 
 The example configuration in [examples/panel.json](examples/panel.json) defines
 three scopes:
