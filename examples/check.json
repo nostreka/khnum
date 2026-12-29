@@ -1,0 +1,10 @@
+{
+  "host": "demo",
+  "installation": "demo-01",
+  "service": "web",
+  "check": "readiness",
+  "url": "http://127.0.0.1:8080/health",
+  "expect": "ok",
+  "timeout": "1s",
+  "valid_for": "30s"
+}
