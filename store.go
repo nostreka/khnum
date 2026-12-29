@@ -33,24 +33,24 @@ type RecordResult struct {
 
 // CheckState holds the persisted latest state, last confirmed state, and open problem for a check.
 type CheckState struct {
-	CheckID                  string
-	Target                   Target
-	Source                   string
-	Revision                 string
-	LatestMeasuredAt         time.Time
-	LatestReceivedAt         time.Time
-	LatestValidUntil         time.Time
-	LatestStatus             int
-	LatestOutcome            string
-	LastConfirmedOutcome     string
-	LastConfirmedStatus      int
-	LastConfirmedAt          time.Time
-	LastConfirmedValidUntil  time.Time
-	ProblemOpen              bool
-	ProblemOutcome           string
-	ProblemStatus            int
-	ProblemOpenedAt          time.Time
-	ProblemLastSeenAt        time.Time
+	CheckID                 string
+	Target                  Target
+	Source                  string
+	Revision                string
+	LatestMeasuredAt        time.Time
+	LatestReceivedAt        time.Time
+	LatestValidUntil        time.Time
+	LatestStatus            int
+	LatestOutcome           string
+	LastConfirmedOutcome    string
+	LastConfirmedStatus     int
+	LastConfirmedAt         time.Time
+	LastConfirmedValidUntil time.Time
+	ProblemOpen             bool
+	ProblemOutcome          string
+	ProblemStatus           int
+	ProblemOpenedAt         time.Time
+	ProblemLastSeenAt       time.Time
 }
 
 // Store persists check observations and state in SQLite.
@@ -461,14 +461,18 @@ type SessionCapabilities struct {
 
 // ScopeOverview is the evaluated health answer for one selected scope at a point in time.
 type ScopeOverview struct {
-	GeneratedAt  time.Time            `json:"generated_at"`
-	Scope        ScopeSummary         `json:"scope"`
-	Scopes       []ScopeOption        `json:"scopes"`
-	Verdict      string               `json:"verdict"` // "healthy", "degraded", "incomplete", "empty"
-	Healthy      bool                 `json:"healthy"`
-	Counts       OverviewCounts       `json:"counts"`
-	Checks       []CheckView          `json:"checks"`
-	Unmonitored  []UnmonitoredItem    `json:"unmonitored"`
+	GeneratedAt time.Time         `json:"generated_at"`
+	Scope       ScopeSummary      `json:"scope"`
+	Scopes      []ScopeOption     `json:"scopes"`
+	Verdict     string            `json:"verdict"` // "healthy", "expected", "degraded", "incomplete", "empty"
+	Healthy     bool              `json:"healthy"`
+	Counts      OverviewCounts    `json:"counts"`
+	Checks      []CheckView       `json:"checks"`
+	Unmonitored []UnmonitoredItem `json:"unmonitored"`
+	Resources   []ResourceView    `json:"resources"`
+	Incidents   []IncidentView    `json:"incidents"`
+	Maintenance []MaintenanceView `json:"maintenance"`
+
 	Capabilities *SessionCapabilities `json:"capabilities,omitempty"`
 }
 
@@ -488,6 +492,7 @@ type OverviewCounts struct {
 	Current     int `json:"current"`
 	Problems    int `json:"problems"`
 	Gaps        int `json:"gaps"`
+	Expected    int `json:"expected"`
 	Unmonitored int `json:"unmonitored"`
 }
 
@@ -516,10 +521,17 @@ type CheckView struct {
 	ID            string         `json:"id"`
 	Target        Target         `json:"target"`
 	Source        string         `json:"source"`
-	Gap           *string        `json:"gap"` // null, "never_observed", "unreachable", "stale"
+	Gap           *string        `json:"gap"` // null, "never_observed", "unreachable", "stale", "future"
 	Latest        *AttemptView   `json:"latest"`
 	LastConfirmed *ConfirmedView `json:"last_confirmed"`
 	Problem       *ProblemView   `json:"problem"`
+
+	Resource       string        `json:"resource"`
+	Expected       *ExpectedView `json:"expected"`
+	NeedsAttention bool          `json:"needs_attention"`
+
+	problemAlarm bool
+	gapAlarm     bool
 }
 
 func strPtr(v string) *string {
@@ -529,11 +541,58 @@ func strPtr(v string) *string {
 	return &v
 }
 
+// viewCheck describes the stored state of one check at time `now`.
+func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckView {
+	cv := &CheckView{
+		ID:       spec.ID,
+		Target:   spec.Target,
+		Source:   spec.URL,
+		Resource: spec.resource,
+	}
+	if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
+		cv.Gap = strPtr("never_observed")
+		return cv
+	}
+
+	cv.Latest = &AttemptView{
+		Outcome:    st.LatestOutcome,
+		HTTPStatus: st.LatestStatus,
+		MeasuredAt: st.LatestMeasuredAt.UTC(),
+		ReceivedAt: st.LatestReceivedAt.UTC(),
+		ValidUntil: st.LatestValidUntil.UTC(),
+	}
+	if st.LastConfirmedOutcome != "" && !st.LastConfirmedAt.IsZero() {
+		cv.LastConfirmed = &ConfirmedView{
+			Outcome:    st.LastConfirmedOutcome,
+			HTTPStatus: st.LastConfirmedStatus,
+			MeasuredAt: st.LastConfirmedAt.UTC(),
+		}
+	}
+	if st.ProblemOpen {
+		cv.Problem = &ProblemView{
+			Outcome:    st.ProblemOutcome,
+			HTTPStatus: st.ProblemStatus,
+			OpenedAt:   st.ProblemOpenedAt.UTC(),
+			LastSeenAt: st.ProblemLastSeenAt.UTC(),
+		}
+	}
+	switch {
+	case !isConfirmedOutcome(st.LatestOutcome):
+		cv.Gap = strPtr("unreachable")
+	case st.LatestMeasuredAt.After(now):
+		cv.Gap = strPtr("future")
+	case !now.Before(st.LatestValidUntil):
+		cv.Gap = strPtr("stale")
+	}
+	return cv
+}
+
 // EvaluateScope computes the honest health verdict for a scope at time `now`.
 // - Required (N): checks declared in the selected scope.
 // - Current (X): checks whose latest attempt is conclusive and unexpired.
-// - Gaps: required checks that are not current (never_observed, unreachable, stale), so gaps = N - X.
-// - Problems: checks with an open confirmed failure (not closed by timeout, expiry, or restart).
+// - Gaps: checks without a current result (never_observed, unreachable, stale, future) that nothing explains.
+// - Problems: checks with an open confirmed failure (not closed by timeout, expiry, or restart) that nothing explains.
+// - Expected: checks whose gap or failure is explained by sleep or maintenance and that need no attention.
 // - Unmonitored: declared items outside monitoring; reported separately so they stay visible.
 func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckState, now time.Time) (ScopeOverview, error) {
 	now = now.UTC()
@@ -552,89 +611,53 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 		Scope:       ScopeSummary{ID: scope.ID, Label: scope.Name},
 		Scopes:      options,
 		Checks:      make([]CheckView, 0, len(scope.Checks)),
-		Unmonitored: append([]UnmonitoredItem(nil), scope.Unmonitored...),
-	}
-	if overview.Unmonitored == nil {
-		overview.Unmonitored = make([]UnmonitoredItem, 0)
+		Unmonitored: append([]UnmonitoredItem{}, scope.Unmonitored...),
 	}
 
+	// Dependencies can lead outside the scope, so every check gets a view.
+	views := make(map[string]*CheckView, len(cfg.Checks))
+	for _, spec := range cfg.Checks {
+		st, found := states[spec.ID]
+		views[spec.ID] = viewCheck(spec, st, found, now)
+	}
+	cfg.explainExpected(views, now)
+
+	counts := &overview.Counts
 	for _, cid := range scope.Checks {
-		spec, _ := cfg.Check(cid)
-		cv := CheckView{
-			ID:     spec.ID,
-			Target: spec.Target,
-			Source: spec.URL,
+		cv := views[cid]
+		if cv.Gap == nil {
+			counts.Current++
 		}
-
-		st, found := states[cid]
-		if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
-			cv.Gap = strPtr("never_observed")
-			overview.Counts.Gaps++
-			overview.Checks = append(overview.Checks, cv)
-			continue
+		if cv.problemAlarm {
+			counts.Problems++
 		}
-
-		cv.Latest = &AttemptView{
-			Outcome:    st.LatestOutcome,
-			HTTPStatus: st.LatestStatus,
-			MeasuredAt: st.LatestMeasuredAt.UTC(),
-			ReceivedAt: st.LatestReceivedAt.UTC(),
-			ValidUntil: st.LatestValidUntil.UTC(),
+		if cv.gapAlarm {
+			counts.Gaps++
 		}
-		if st.LastConfirmedOutcome != "" && !st.LastConfirmedAt.IsZero() {
-			cv.LastConfirmed = &ConfirmedView{
-				Outcome:    st.LastConfirmedOutcome,
-				HTTPStatus: st.LastConfirmedStatus,
-				MeasuredAt: st.LastConfirmedAt.UTC(),
-			}
+		if cv.Expected != nil && !cv.NeedsAttention {
+			counts.Expected++
 		}
-		if st.ProblemOpen {
-			cv.Problem = &ProblemView{
-				Outcome:    st.ProblemOutcome,
-				HTTPStatus: st.ProblemStatus,
-				OpenedAt:   st.ProblemOpenedAt.UTC(),
-				LastSeenAt: st.ProblemLastSeenAt.UTC(),
-			}
-			overview.Counts.Problems++
-		}
-
-		var gap string
-		switch {
-		case !isConfirmedOutcome(st.LatestOutcome):
-			gap = "unreachable"
-		case st.LatestMeasuredAt.After(now):
-			gap = "future"
-		case !now.Before(st.LatestValidUntil):
-			gap = "stale"
-		}
-		if gap != "" {
-			cv.Gap = strPtr(gap)
-			overview.Counts.Gaps++
-		} else {
-			overview.Counts.Current++
-		}
-
-		overview.Checks = append(overview.Checks, cv)
+		overview.Checks = append(overview.Checks, *cv)
 	}
-
-	overview.Counts.Required = len(scope.Checks)
-	overview.Counts.Unmonitored = len(overview.Unmonitored)
+	counts.Required = len(scope.Checks)
+	counts.Unmonitored = len(overview.Unmonitored)
 
 	switch {
-	case overview.Counts.Required == 0:
+	case counts.Required == 0:
 		overview.Verdict = "empty"
-		overview.Healthy = false
-	case overview.Counts.Problems > 0:
+	case counts.Problems > 0:
 		overview.Verdict = "degraded"
-		overview.Healthy = false
-	case overview.Counts.Gaps > 0:
+	case counts.Gaps > 0:
 		overview.Verdict = "incomplete"
-		overview.Healthy = false
+	case counts.Expected > 0:
+		// Nothing needs attention, but not everything is confirmed to work.
+		overview.Verdict = "expected"
 	default:
 		overview.Verdict = "healthy"
 		overview.Healthy = true
 	}
 
+	cfg.addImpact(&overview, scope, views, now)
 	return overview, nil
 }
 

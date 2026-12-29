@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -248,6 +249,9 @@ func check(data []byte) (Observation, error) {
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return Observation{}, fmt.Errorf("expected one JSON check with known fields")
+	}
+	if strings.TrimSpace(c.Service) == "" {
+		return Observation{}, fmt.Errorf("service is required")
 	}
 	timeout, validFor, err := validateCheckFields(c.Target, c.URL, c.Expect, c.Timeout, c.ValidFor)
 	if err != nil {

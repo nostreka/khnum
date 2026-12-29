@@ -3,7 +3,12 @@
     {
       "id": "public-services",
       "name": "Public services",
-      "checks": ["web-readiness", "api-gateway", "storage-health", "slow-worker"],
+      "checks": [
+        "web-readiness",
+        "api-gateway",
+        "storage-health",
+        "slow-worker"
+      ],
       "unmonitored": [
         {
           "host": "app-02",
@@ -21,7 +26,9 @@
     {
       "id": "core-web",
       "name": "Core web",
-      "checks": ["web-readiness"],
+      "checks": [
+        "web-readiness"
+      ],
       "unmonitored": [
         {
           "host": "app-02",
@@ -34,6 +41,25 @@
       "id": "new-site",
       "name": "New site",
       "checks": []
+    },
+    {
+      "id": "small-office",
+      "name": "Small office",
+      "checks": [
+        "app-host",
+        "app-api",
+        "auth",
+        "directory",
+        "laptop-sync"
+      ],
+      "unmonitored": [
+        {
+          "host": "app-01",
+          "installation": "app-01-main",
+          "service": "reports",
+          "reason": "No HTTP health check configured yet"
+        }
+      ]
     }
   ],
   "checks": [
@@ -84,6 +110,118 @@
       "timeout": "1s",
       "interval": "5s",
       "valid_for": "20s"
+    },
+    {
+      "id": "app-host",
+      "host": "app-01",
+      "installation": "app-01-main",
+      "check": "host-agent",
+      "url": "http://127.0.0.1:8080/gateway",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "app-api",
+      "host": "app-01",
+      "installation": "app-01-main",
+      "service": "api",
+      "check": "readiness",
+      "url": "http://127.0.0.1:8080/gateway",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "auth",
+      "host": "auth-01",
+      "installation": "auth-01-main",
+      "service": "auth",
+      "check": "readiness",
+      "url": "http://127.0.0.1:8080/health",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "directory",
+      "host": "auth-01",
+      "installation": "auth-01-main",
+      "service": "directory",
+      "check": "readiness",
+      "url": "http://127.0.0.1:8080/health",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "laptop-sync",
+      "host": "laptop-01",
+      "installation": "laptop-01-main",
+      "service": "file-sync",
+      "check": "readiness",
+      "url": "http://127.0.0.1:9/health",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    }
+  ],
+  "resources": [
+    {
+      "host": "app-01",
+      "diagnostics": [
+        {
+          "label": "Machine graphs",
+          "url": "https://graphs.example.com/app-01"
+        },
+        {
+          "label": "Open the provider's serial console"
+        }
+      ]
+    },
+    {
+      "host": "app-01",
+      "installation": "app-01-main",
+      "service": "api",
+      "depends_on": [
+        "auth-01/auth-01-main/auth"
+      ]
+    },
+    {
+      "host": "auth-01",
+      "installation": "auth-01-main",
+      "service": "auth",
+      "depends_on": [
+        "auth-01/auth-01-main/directory",
+        "app-01/app-01-main/api"
+      ]
+    },
+    {
+      "host": "auth-01",
+      "installation": "auth-01-main",
+      "service": "directory",
+      "depends_on": [
+        "auth-01/auth-01-main/auth"
+      ]
+    },
+    {
+      "host": "laptop-01",
+      "sleeps": "The laptop sleeps when its lid is closed"
+    }
+  ],
+  "maintenance": [
+    {
+      "reason": "Replace the storage controller",
+      "starts": "2035-01-14T22:00:00+01:00",
+      "ends": "2035-01-15T01:00:00+01:00",
+      "resources": [
+        "storage-01"
+      ]
     }
   ]
 }

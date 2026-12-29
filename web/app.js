@@ -32,17 +32,29 @@
     countCurrent: $("count-current"),
     countProblems: $("count-problems"),
     countGaps: $("count-gaps"),
+    countExpected: $("count-expected"),
+    countExpectedItem: $("count-expected-item"),
     coverageNote: $("coverage-note"),
     staleDataLabel: $("stale-data-label"),
 
     attention: $("attention"),
-    problems: $("problems"),
-    problemsHeading: $("problems-heading"),
-    problemsList: $("problems-list"),
-    gaps: $("gaps"),
-    gapsHeading: $("gaps-heading"),
-    gapsOverlapNote: $("gaps-overlap-note"),
-    gapsList: $("gaps-list"),
+    incidentsList: $("incidents-list"),
+    outside: $("outside"),
+    outsideList: $("outside-list"),
+    expected: $("expected"),
+    expectedList: $("expected-list"),
+
+    browse: $("browse"),
+    searchInput: $("search-input"),
+    searchNote: $("search-note"),
+    browseList: $("browse-list"),
+
+    resource: $("resource"),
+    resourceBack: $("resource-back"),
+    resourceHeading: $("resource-heading"),
+    resourceBadge: $("resource-badge"),
+    resourceKind: $("resource-kind"),
+    resourceBody: $("resource-body"),
 
     checks: $("checks"),
     checksHeading: $("checks-heading"),
@@ -72,6 +84,8 @@
     authenticated: false,
     canRecheck: true,
     selectedScope: readScopeFromURL(),
+    selectedResource: readResourceFromURL(),
+    resources: new Map(),
     data: null,
     rechecks: [],
     rechecksSignature: "",
@@ -99,8 +113,20 @@
     return params.get("scope") || "";
   }
 
+  function readResourceFromURL() {
+    return new URLSearchParams(window.location.search).get("resource") || "";
+  }
+
+  function viewURL(resourceId) {
+    const url = new URL(window.location.pathname, window.location.origin);
+    if (state.selectedScope) url.searchParams.set("scope", state.selectedScope);
+    if (resourceId) url.searchParams.set("resource", resourceId);
+    return url;
+  }
+
   function writeScopeToURL(scopeId, replace) {
     const url = new URL(window.location.href);
+    url.searchParams.delete("resource");
     if (scopeId) {
       url.searchParams.set("scope", scopeId);
     } else {
@@ -239,10 +265,12 @@
 
   function checkBadges(ch) {
     const badges = [];
-    if (ch.problem) {
+    if (ch.problem && (!ch.expected || ch.needs_attention)) {
       badges.push(makeBadge("problem", "Problem"));
     }
-    if (ch.gap === "stale") {
+    if (ch.expected) {
+      badges.push(makeBadge("none", ch.expected.kind === "sleep" ? "Asleep" : "Maintenance"));
+    } else if (ch.gap === "stale") {
       badges.push(makeBadge("stale", "Stale"));
     } else if (ch.gap === "future") {
       badges.push(makeBadge("stale", "Clock skew"));
@@ -283,21 +311,16 @@
   }
 
   function checkSortRank(ch) {
-    if (ch.problem) return 0;
-    if (ch.gap) return 1;
-    return 2;
-  }
-
-  function gapSortRank(ch) {
-    if (ch.gap === "never_observed") return 0;
-    if (ch.gap === "unreachable") return 1;
-    return 2;
+    if (ch.needs_attention) return ch.problem ? 0 : 1;
+    return ch.expected ? 2 : 3;
   }
 
   function verdictHeadingText(verdict) {
     switch (verdict) {
       case "healthy":
         return "Healthy";
+      case "expected":
+        return "Nothing needs attention";
       case "degraded":
         return "Degraded";
       case "incomplete":
@@ -317,6 +340,8 @@
         return c.required === 1
           ? `The 1 required check in ${name} is current and OK.`
           : `All ${c.required} required checks in ${name} are current and OK.`;
+      case "expected":
+        return `${c.expected} of ${c.required} checks in ${name} ${c.expected === 1 ? "is" : "are"} expected to be unavailable. The rest are current and OK.`;
       case "degraded": {
         const p = `${c.problems} open ${c.problems === 1 ? "problem" : "problems"}`;
         if (c.gaps > 0) {
@@ -326,7 +351,7 @@
         return `${p} in ${name}.`;
       }
       case "incomplete":
-        return `No open problems are recorded, but ${c.gaps} of ${c.required} checks ${c.gaps === 1 ? "has" : "have"} no current result.`;
+        return `No open problems need attention, but ${c.gaps} of ${c.required} checks ${c.gaps === 1 ? "has" : "have"} no current result.`;
       case "empty":
         return `${name} has no required checks, so its health is unknown.`;
       default:
@@ -361,10 +386,15 @@
     els.coverageNote.hidden = true;
     els.staleDataLabel.hidden = true;
     els.attention.hidden = true;
-    els.problems.hidden = true;
-    els.problemsList.replaceChildren();
-    els.gaps.hidden = true;
-    els.gapsList.replaceChildren();
+    els.incidentsList.replaceChildren();
+    els.outside.hidden = true;
+    els.outsideList.replaceChildren();
+    els.expected.hidden = true;
+    els.expectedList.replaceChildren();
+    els.browse.hidden = true;
+    els.browseList.replaceChildren();
+    els.resource.hidden = true;
+    els.resourceBody.replaceChildren();
     els.checks.hidden = true;
     els.checksTbody.replaceChildren();
     els.rechecks.hidden = true;
@@ -527,190 +557,372 @@
     els.coverageNote.hidden = false;
   }
 
+  function el(tag, className, ...children) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.append(...children);
+    return node;
+  }
+
+  function plural(n, one, many) {
+    return `${n} ${n === 1 ? one : many}`;
+  }
+
+  function checkTitle(ch) {
+    return `${ch.target.service || ch.target.host} / ${ch.target.check}`;
+  }
+
+  function checkPlace(ch) {
+    return ch.target.service ? `${ch.target.host} · ${ch.target.installation}` : `Machine · ${ch.target.installation}`;
+  }
+
+  function resourceName(r) {
+    return r.service || r.host;
+  }
+
+  function resourcePlace(r) {
+    if (r.kind === "machine") return "Machine";
+    return r.installation ? `Service on ${r.host} · ${r.installation}` : `Service on ${r.host}`;
+  }
+
+  function resourceBadge(r) {
+    switch (r.state) {
+      case "failing":
+        return makeBadge("problem", "Problem");
+      case "unknown":
+        return makeBadge("stale", "No current result");
+      case "expected":
+        return makeBadge("none", "Expected outage");
+      case "ok":
+        return makeBadge("ok", "OK");
+      default:
+        return makeBadge("none", r.kind === "machine" ? "No machine check" : "Not monitored");
+    }
+  }
+
+  function resourceLink(id, text) {
+    const r = state.resources.get(id);
+    const a = el("a", "resource-link", text || (r ? resourceName(r) : id));
+    a.href = viewURL(id).href;
+    a.title = id;
+    a.dataset.resource = id;
+    return a;
+  }
+
+  function outsideTag(r) {
+    return r.in_scope ? "" : " · outside this scope";
+  }
+
+  // One line per resource: link, where it is, what is known about it.
+  function resourceLines(items) {
+    const ul = el("ul", "resource-lines");
+    for (const item of items) {
+      const r = state.resources.get(item.id);
+      const symptoms = r.checks
+        .filter((ch) => ch.needs_attention)
+        .map((ch) => `${ch.target.check}: ${ch.problem ? explainOutcome(ch.problem.outcome, ch.problem.http_status) : gapText(ch)}`);
+      const via = item.through ? ` · through ${resourceName(state.resources.get(item.through))}` : "";
+      ul.appendChild(
+        el(
+          "li",
+          "",
+          el("span", "resource-line-name", resourceLink(item.id), el("span", "check-secondary", `${resourcePlace(r)}${via}${outsideTag(r)}`), ...symptoms.map((text) => el("span", "", text))),
+          resourceBadge(r)
+        )
+      );
+    }
+    return ul;
+  }
+
+  function affectedItems(affected, sources) {
+    return affected.map((a) => ({ id: a.id, through: sources.includes(a.via) ? "" : a.via }));
+  }
+
+  function diagnosticsBlock(items) {
+    const p = el("div", "attention-meta", "Where to look: ");
+    if (items.length === 0) {
+      p.append("no diagnostics are declared for this resource.");
+    }
+    items.forEach((d, i) => {
+      if (i > 0) p.append(" · ");
+      if (d.url) {
+        const a = el("a", "", d.label);
+        a.href = d.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        p.append(a);
+      } else {
+        p.append(d.label);
+      }
+    });
+    return p;
+  }
+
+  function confirmedText(ch) {
+    if (!ch.last_confirmed) return ["Never"];
+    return [ch.last_confirmed.outcome === "ok" ? "OK " : "failing ", makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs")];
+  }
+
+  function gapText(ch) {
+    if (!ch.latest) return "No result recorded yet";
+    if (ch.gap === "stale") return "Latest result has expired";
+    if (ch.gap === "future") return "Measurement timestamp is in the future";
+    return explainOutcome(ch.latest.outcome, ch.latest.http_status);
+  }
+
+  function buildCheckDetails(ch) {
+    const box = el("div", "check-details");
+    box.appendChild(el("div", "check-details-title", el("span", "check-primary", ch.target.check), ...checkBadges(ch), makeRecheckButton(ch.id)));
+
+    if (ch.problem) {
+      box.appendChild(
+        el("div", "", explainOutcome(ch.problem.outcome, ch.problem.http_status), el("span", "outcome-code", ch.problem.outcome))
+      );
+      box.appendChild(el("div", "attention-meta", "Opened ", makeTimeEl(ch.problem.opened_at, "ago-with-abs")));
+    }
+    if (ch.gap) {
+      const line = el("div", ch.problem ? "attention-unknown" : "");
+      if (ch.problem) line.append("Current state unknown. ");
+      line.append(gapText(ch));
+      if (ch.gap === "unreachable") line.append(el("span", "outcome-code", ch.latest.outcome));
+      box.appendChild(line);
+    } else if (!ch.problem) {
+      box.appendChild(el("div", "", explainOutcome(ch.latest.outcome, ch.latest.http_status)));
+    }
+
+    const meta = el("div", "attention-meta", "Latest attempt ");
+    meta.append(ch.latest ? makeTimeEl(ch.latest.measured_at, "ago-with-abs") : "never");
+    meta.append(" · Last confirmed ", ...confirmedText(ch));
+    box.appendChild(meta);
+    if (ch.expected) {
+      const why = el("div", "attention-meta", `${ch.expected.reason} · `);
+      why.append(...(ch.expected.until ? ["Ends ", makeTimeEl(ch.expected.until, "abs")] : ["Ends with the next answer"]));
+      box.appendChild(why);
+    }
+    return box;
+  }
+
+  function buildIncidentRow(inc) {
+    const r = state.resources.get(inc.resource);
+    const details = el("div", "attention-details");
+    for (const ch of r.checks.filter((c) => c.needs_attention)) {
+      details.appendChild(buildCheckDetails(ch));
+    }
+    if (inc.affected.length > 0) {
+      const symptoms = inc.affected.filter((a) => ["failing", "unknown"].includes(state.resources.get(a.id).state)).length;
+      const also = symptoms > 0 ? `, ${symptoms} already without a good result` : "";
+      details.appendChild(
+        el("div", "impact", el("p", "impact-title", `May affect ${plural(inc.affected.length, "machine or service", "machines and services")}${also}`), resourceLines(affectedItems(inc.affected, [inc.resource])))
+      );
+    }
+    if (inc.expected_upstream.length > 0) {
+      details.appendChild(
+        el("div", "impact", el("p", "impact-title", "Depends on something that is expected to be down"), resourceLines(inc.expected_upstream.map((id) => ({ id }))))
+      );
+    }
+    details.appendChild(diagnosticsBlock(r.diagnostics));
+    return el(
+      "li",
+      "attention-row",
+      el("div", "attention-id", el("div", "check-primary", resourceLink(r.id)), el("div", "check-secondary", resourcePlace(r) + outsideTag(r))),
+      el("div", "badge-group", resourceBadge(r)),
+      details
+    );
+  }
+
   function renderAttention(data) {
-    const problems = data.checks
-      .filter((ch) => Boolean(ch.problem))
-      .sort((a, b) => Date.parse(a.problem.opened_at) - Date.parse(b.problem.opened_at));
+    const inside = data.incidents.filter((i) => i.in_scope);
+    const outside = data.incidents.filter((i) => !i.in_scope);
+    els.attention.hidden = inside.length === 0;
+    els.incidentsList.replaceChildren(...inside.map(buildIncidentRow));
+    els.outside.hidden = outside.length === 0;
+    els.outsideList.replaceChildren(...outside.map(buildIncidentRow));
+  }
 
-    const allGaps = data.checks.filter((ch) => Boolean(ch.gap));
-    const overlapCount = allGaps.filter((ch) => Boolean(ch.problem)).length;
-    const gapOnly = allGaps
-      .filter((ch) => !ch.problem)
-      .sort((a, b) => gapSortRank(a) - gapSortRank(b) || checkIdentityKey(a).localeCompare(checkIdentityKey(b)));
+  function buildMaintenanceRow(m) {
+    const when = m.active
+      ? el("div", "", "Ends ", makeTimeEl(m.ends, "abs"), " · ", makeTimeEl(m.ends, "until"))
+      : el("div", "", makeTimeEl(m.starts, "abs"), " – ", makeTimeEl(m.ends, "abs"), " · starts ", makeTimeEl(m.starts, "until"));
+    const details = el("div", "attention-details", when);
+    details.appendChild(el("div", "impact", el("p", "impact-title", "Covers"), resourceLines(m.resources.map((id) => ({ id })))));
+    if (m.affected.length > 0) {
+      details.appendChild(
+        el("div", "impact", el("p", "impact-title", "May also affect. Problems there still need attention"), resourceLines(affectedItems(m.affected, m.resources)))
+      );
+    }
+    return el(
+      "li",
+      "attention-row",
+      el("div", "attention-id", el("strong", "", m.reason)),
+      el("div", "badge-group", makeBadge("none", m.active ? "Maintenance now" : "Planned")),
+      details
+    );
+  }
 
-    if (problems.length === 0 && allGaps.length === 0) {
-      els.attention.hidden = true;
+  function buildSleepRow(host, checks) {
+    const last = checks.map((ch) => ch.last_confirmed).filter(Boolean).sort((a, b) => Date.parse(b.measured_at) - Date.parse(a.measured_at))[0];
+    const seen = el("div", "attention-meta", `${plural(checks.length, "check", "checks")} without an answer · Last answered `);
+    seen.append(last ? makeTimeEl(last.measured_at, "ago-with-abs") : "never", " · Ends with the next answer");
+    return el(
+      "li",
+      "attention-row",
+      el("div", "attention-id", el("div", "check-primary", resourceLink(host)), el("div", "check-secondary", "Machine")),
+      el("div", "badge-group", makeBadge("none", "Asleep")),
+      el("div", "attention-details", el("div", "", checks[0].expected.reason), seen)
+    );
+  }
+
+  function renderExpected(data) {
+    const asleep = new Map();
+    for (const ch of data.checks) {
+      if (ch.expected && ch.expected.kind === "sleep") {
+        asleep.set(ch.target.host, [...(asleep.get(ch.target.host) || []), ch]);
+      }
+    }
+    const rows = [
+      ...data.maintenance.filter((m) => m.active).map(buildMaintenanceRow),
+      ...[...asleep].map(([host, checks]) => buildSleepRow(host, checks)),
+      ...data.maintenance.filter((m) => !m.active).map(buildMaintenanceRow),
+    ];
+    els.expected.hidden = rows.length === 0;
+    els.expectedList.replaceChildren(...rows);
+  }
+
+  // Without a query the list shows the scope. A query searches every scope.
+  function renderBrowse() {
+    const all = [...state.resources.values()];
+    const words = els.searchInput.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (r) => {
+      const text = [r.id, ...r.checks.map((ch) => ch.target.check)].join(" ").toLowerCase();
+      return words.every((w) => text.includes(w));
+    };
+    const found = all.filter((r) => (words.length > 0 ? matches(r) : r.in_scope));
+    els.browse.hidden = false;
+    els.searchNote.textContent =
+      words.length > 0
+        ? found.length > 0
+          ? `${plural(found.length, "match", "matches")} in all scopes`
+          : "No declared machine or service matches."
+        : `${plural(found.length, "machine or service", "machines and services")} in this scope`;
+
+    const hosts = new Map();
+    for (const r of found) {
+      hosts.set(r.host, [...(hosts.get(r.host) || []), r]);
+    }
+    els.browseList.hidden = hosts.size === 0;
+    els.browseList.replaceChildren(
+      ...[...hosts].map(([host, items]) => {
+        const machine = state.resources.get(host);
+        const services = items.filter((r) => r.kind === "service");
+        const row = el(
+          "li",
+          "attention-row",
+          el("div", "attention-id", el("div", "check-primary", resourceLink(host)), el("div", "check-secondary", `Machine${outsideTag(machine)}`)),
+          el("div", "badge-group", resourceBadge(machine))
+        );
+        if (services.length > 0) {
+          row.appendChild(el("div", "attention-details", resourceLines(services.map((r) => ({ id: r.id })))));
+        }
+        return row;
+      })
+    );
+  }
+
+  function renderResource(data) {
+    const id = state.selectedResource;
+    const r = state.resources.get(id);
+    els.resource.hidden = false;
+    els.resourceBack.href = viewURL("").href;
+    if (!r) {
+      els.resourceHeading.textContent = "Not found";
+      els.resourceBadge.replaceChildren();
+      els.resourceKind.textContent = `"${id}" is not declared in this configuration.`;
+      els.resourceBody.replaceChildren();
       return;
     }
+    els.resourceHeading.textContent = resourceName(r);
+    els.resourceBadge.replaceChildren(resourceBadge(r));
+    els.resourceKind.textContent = resourcePlace(r) + outsideTag(r);
 
-    els.attention.hidden = false;
-
-    if (problems.length > 0) {
-      els.problems.hidden = false;
-      els.problemsHeading.textContent = `Open problems (${problems.length})`;
-      els.problemsList.replaceChildren(...problems.map(buildProblemRow));
-    } else {
-      els.problems.hidden = true;
-      els.problemsList.replaceChildren();
+    const block = (title, ...content) => el("div", "subsection", el("h3", "subsection-heading", title), ...content);
+    const card = (...content) => el("div", "resource-card", ...content);
+    const note = (text) => el("p", "muted-note", text);
+    const windows = data.maintenance.filter((m) => m.resources.includes(id));
+    const body = [
+      block(
+        `Checks (${r.checks.length})`,
+        r.checks.length > 0
+          ? card(...r.checks.map(buildCheckDetails))
+          : note(r.kind === "machine" ? "No check covers the machine itself." : "No check covers this service.")
+      ),
+    ];
+    if (r.sleeps) {
+      body.push(block("Expected sleep", note(`${r.sleeps}. No answer from the whole machine needs no attention.`)));
     }
+    if (windows.length > 0) {
+      body.push(block("Maintenance", el("ul", "attention-list", ...windows.map(buildMaintenanceRow))));
+    }
+    body.push(
+      block(
+        `Depends on (${r.depends_on.length})`,
+        r.depends_on.length > 0 ? card(resourceLines(r.depends_on.map((dep) => ({ id: dep })))) : note("No dependencies are declared.")
+      ),
+      block(
+        `May be affected if this stops (${r.affected.length})`,
+        r.affected.length > 0 ? card(resourceLines(affectedItems(r.affected, [id]))) : note("Nothing declared depends on this.")
+      ),
+      block("Diagnostics", card(diagnosticsBlock(r.diagnostics)))
+    );
+    els.resourceBody.replaceChildren(...body);
+  }
 
-    if (allGaps.length > 0) {
-      els.gaps.hidden = false;
-      els.gapsHeading.textContent = `Gaps (${allGaps.length})`;
-      if (overlapCount > 0) {
-        els.gapsOverlapNote.textContent =
-          overlapCount === 1
-            ? "1 of these gaps is listed above under Open problems."
-            : `${overlapCount} of these gaps are listed above under Open problems.`;
-        els.gapsOverlapNote.hidden = false;
-      } else {
-        els.gapsOverlapNote.hidden = true;
-      }
-      els.gapsList.replaceChildren(...gapOnly.map(buildGapRow));
-      els.gapsList.hidden = gapOnly.length === 0;
-    } else {
-      els.gaps.hidden = true;
-      els.gapsList.replaceChildren();
+  // Polling rebuilds the lists, so keyboard focus moves to the same control again.
+  function keepFocus(render) {
+    const active = document.activeElement;
+    const key = (node) => node.dataset.resource || node.dataset.checkId;
+    const list = active && key(active) ? active.closest("[data-live]") : null;
+    const wanted = list && key(active);
+    const same = () => [...list.querySelectorAll(active.tagName)].filter((node) => key(node) === wanted);
+    const index = list ? same().indexOf(active) : -1;
+    render();
+    if (list) {
+      const controls = same();
+      const target = controls[index] || controls[0];
+      if (target) target.focus({ preventScroll: true });
     }
   }
 
-  function buildProblemRow(ch) {
-    const li = document.createElement("li");
-    li.className = "attention-row";
-
-    const idDiv = document.createElement("div");
-    idDiv.className = "attention-id";
-    const primary = document.createElement("div");
-    primary.className = "check-primary";
-    primary.textContent = `${ch.target.service} / ${ch.target.check}`;
-    const secondary = document.createElement("div");
-    secondary.className = "check-secondary";
-    secondary.textContent = `${ch.target.host} · ${ch.target.installation}`;
-    idDiv.append(primary, secondary);
-
-    const actions = document.createElement("div");
-    actions.className = "attention-actions";
-    const badges = document.createElement("div");
-    badges.className = "badge-group";
-    badges.append(...checkBadges(ch));
-    actions.append(badges, makeRecheckButton(ch.id));
-
-    const details = document.createElement("div");
-    details.className = "attention-details";
-
-    const reasonLine = document.createElement("div");
-    reasonLine.textContent = explainOutcome(ch.problem.outcome, ch.problem.http_status);
-    const code = document.createElement("span");
-    code.className = "outcome-code";
-    code.textContent = ch.problem.outcome;
-    reasonLine.appendChild(code);
-    details.appendChild(reasonLine);
-
-    const metaLine = document.createElement("div");
-    metaLine.className = "attention-meta";
-    metaLine.appendChild(document.createTextNode("Opened "));
-    metaLine.appendChild(makeTimeEl(ch.problem.opened_at, "ago-with-abs"));
-    if (ch.last_confirmed) {
-      metaLine.appendChild(document.createTextNode(" · Last confirmed "));
-      metaLine.appendChild(document.createTextNode(ch.last_confirmed.outcome === "ok" ? "OK " : "failing "));
-      metaLine.appendChild(makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs"));
-    }
-    details.appendChild(metaLine);
-
-    if (ch.gap === "unreachable" && ch.latest) {
-      const unk = document.createElement("div");
-      unk.className = "attention-unknown";
-      const verb = ch.latest.outcome === "timeout" ? "timed out" : "failed to read";
-      unk.appendChild(document.createTextNode(`Current state unknown: the latest attempt ${verb} `));
-      unk.appendChild(makeTimeEl(ch.latest.measured_at, "ago"));
-      if (ch.last_confirmed) {
-        const statusText = ch.last_confirmed.http_status ? ` with HTTP ${ch.last_confirmed.http_status}` : "";
-        unk.appendChild(document.createTextNode(`. Last confirmed failing `));
-        unk.appendChild(makeTimeEl(ch.last_confirmed.measured_at, "ago"));
-        unk.appendChild(document.createTextNode(`${statusText}.`));
-      } else {
-        unk.appendChild(document.createTextNode("."));
+  function renderDetails(data) {
+    keepFocus(() => {
+      if (state.selectedResource) {
+        for (const s of [els.attention, els.outside, els.expected, els.browse, els.checks, els.unmonitored]) {
+          s.hidden = true;
+        }
+        renderResource(data);
+        return;
       }
-      details.appendChild(unk);
-    } else if (ch.gap === "stale" && ch.latest) {
-      const unk = document.createElement("div");
-      unk.className = "attention-unknown";
-      unk.appendChild(document.createTextNode("Latest result expired: "));
-      unk.appendChild(makeTimeEl(ch.latest.valid_until, "until"));
-      details.appendChild(unk);
-    }
-
-    li.append(idDiv, actions, details);
-    return li;
+      els.resource.hidden = true;
+      renderAttention(data);
+      renderExpected(data);
+      renderBrowse();
+      renderChecksTable(data);
+      renderUnmonitored(data.unmonitored);
+    });
   }
 
-  function buildGapRow(ch) {
-    const li = document.createElement("li");
-    li.className = "attention-row";
-
-    const idDiv = document.createElement("div");
-    idDiv.className = "attention-id";
-    const primary = document.createElement("div");
-    primary.className = "check-primary";
-    primary.textContent = `${ch.target.service} / ${ch.target.check}`;
-    const secondary = document.createElement("div");
-    secondary.className = "check-secondary";
-    secondary.textContent = `${ch.target.host} · ${ch.target.installation}`;
-    idDiv.append(primary, secondary);
-
-    const actions = document.createElement("div");
-    actions.className = "attention-actions";
-    const badges = document.createElement("div");
-    badges.className = "badge-group";
-    badges.append(...checkBadges(ch));
-    actions.append(badges, makeRecheckButton(ch.id));
-
-    const details = document.createElement("div");
-    details.className = "attention-details";
-
-    const reasonLine = document.createElement("div");
-    if (!ch.latest) {
-      reasonLine.textContent = "No result recorded yet";
-    } else if (ch.gap === "stale") {
-      reasonLine.textContent = "Latest result has expired";
-    } else if (ch.gap === "future") {
-      reasonLine.textContent = "Measurement timestamp is in the future";
+  function showResource(id, pushHistory) {
+    if (pushHistory) {
+      window.history.pushState({}, "", viewURL(id));
+    }
+    state.selectedResource = id;
+    if (!state.data) return;
+    renderDetails(state.data);
+    if (id) {
+      els.resourceHeading.focus({ preventScroll: true });
+      els.resource.scrollIntoView({ block: "start" });
     } else {
-      reasonLine.textContent = explainOutcome(ch.latest.outcome, ch.latest.http_status);
-      const code = document.createElement("span");
-      code.className = "outcome-code";
-      code.textContent = ch.latest.outcome;
-      reasonLine.appendChild(code);
+      els.verdictHeading.focus();
     }
-    details.appendChild(reasonLine);
-
-    const metaLine = document.createElement("div");
-    metaLine.className = "attention-meta";
-    metaLine.appendChild(document.createTextNode("Last observed "));
-    if (ch.latest) {
-      metaLine.appendChild(makeTimeEl(ch.latest.measured_at, "ago-with-abs"));
-    } else {
-      metaLine.appendChild(document.createTextNode("Never"));
-    }
-    metaLine.appendChild(document.createTextNode(" · Last confirmed "));
-    if (ch.last_confirmed) {
-      metaLine.appendChild(document.createTextNode(ch.last_confirmed.outcome === "ok" ? "OK " : "failing "));
-      metaLine.appendChild(makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs"));
-    } else {
-      metaLine.appendChild(document.createTextNode("Never"));
-    }
-    details.appendChild(metaLine);
-
-    if (ch.latest && ch.latest.valid_until) {
-      const expLine = document.createElement("div");
-      expLine.className = "attention-meta";
-      expLine.appendChild(document.createTextNode("Validity: "));
-      expLine.appendChild(makeTimeEl(ch.latest.valid_until, "until"));
-      details.appendChild(expLine);
-    }
-
-    li.append(idDiv, actions, details);
-    return li;
   }
 
   function renderChecksTable(data) {
@@ -744,10 +956,10 @@
     tdCheck.dataset.label = "Check";
     const p1 = document.createElement("span");
     p1.className = "cell-line check-primary";
-    p1.textContent = `${ch.target.service} / ${ch.target.check}`;
+    p1.appendChild(resourceLink(ch.resource, checkTitle(ch)));
     const p2 = document.createElement("span");
     p2.className = "cell-sub check-secondary";
-    p2.textContent = `${ch.target.host} · ${ch.target.installation}`;
+    p2.textContent = checkPlace(ch);
     tdCheck.append(p1, p2);
 
     // 2. Status
@@ -929,10 +1141,10 @@
     tdCheck.dataset.label = "Check";
     const p1 = document.createElement("span");
     p1.className = "cell-line check-primary";
-    p1.textContent = `${op.target.service} / ${op.target.check}`;
+    p1.textContent = checkTitle(op);
     const p2 = document.createElement("span");
     p2.className = "cell-sub check-secondary";
-    p2.textContent = `${op.target.host} · ${op.target.installation}`;
+    p2.textContent = checkPlace(op);
     tdCheck.append(p1, p2);
 
     // 2. Status
@@ -1142,9 +1354,10 @@
     state.selectedScope = data.scope.id;
     renderScopes(data.scopes, data.scope.id);
 
-    const variant = ["healthy", "degraded", "incomplete", "empty"].includes(data.verdict) ? data.verdict : "none";
+    state.resources = new Map(data.resources.map((r) => [r.id, r]));
+    const variant = ["healthy", "expected", "degraded", "incomplete", "empty"].includes(data.verdict) ? data.verdict : "none";
     const iconKind =
-      variant === "healthy" ? "ok" : variant === "degraded" ? "problem" : variant === "incomplete" ? "stale" : "none";
+      variant === "healthy" ? "ok" : variant === "degraded" ? "problem" : variant === "incomplete" || variant === "expected" ? "stale" : "none";
     const heading = verdictHeadingText(variant);
     const summary = verdictSummaryText(data);
 
@@ -1162,6 +1375,9 @@
     els.countGaps.textContent = String(c.gaps);
     els.countGaps.className = c.gaps > 0 ? "count-value count-gap" : "count-value";
 
+    els.countExpectedItem.hidden = c.expected === 0;
+    els.countExpected.textContent = String(c.expected);
+
     renderCoverageNote(c);
 
     document.title = `${heading} · ${data.scope.label} · Khnum`;
@@ -1173,12 +1389,13 @@
       counts: data.counts,
       checks: data.checks,
       unmonitored: data.unmonitored,
+      resources: data.resources,
+      incidents: data.incidents,
+      maintenance: data.maintenance,
     });
     if (sig !== state.lastSignature) {
       state.lastSignature = sig;
-      renderAttention(data);
-      renderChecksTable(data);
-      renderUnmonitored(data.unmonitored);
+      renderDetails(data);
     }
 
     if (state.focusVerdictNext) {
@@ -1265,8 +1482,9 @@
         );
         els.verdictCounts.hidden = true;
         els.coverageNote.hidden = true;
-        els.attention.hidden = true;
-        els.checks.hidden = true;
+        for (const s of [els.resource, els.attention, els.outside, els.expected, els.browse, els.checks]) {
+          s.hidden = true;
+        }
         els.unmonitored.hidden = true;
         document.title = "Scope not found · Khnum";
         return;
@@ -1321,6 +1539,7 @@
 
   function switchScope(newScopeId, pushHistory) {
     state.selectedScope = newScopeId;
+    state.selectedResource = pushHistory ? "" : readResourceFromURL();
     if (pushHistory) {
       writeScopeToURL(newScopeId, false);
     }
@@ -1420,10 +1639,28 @@
     switchScope(els.scopeSelect.value, true);
   });
 
+  els.searchInput.addEventListener("input", () => {
+    if (state.data) renderBrowse();
+  });
+
+  els.app.addEventListener("click", (e) => {
+    if (e.target.closest('a[href="#unmonitored"]') && state.selectedResource) {
+      showResource("", true);
+      return;
+    }
+    const link = e.target.closest("a[data-resource], #resource-back");
+    if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    showResource(link.dataset.resource || "", true);
+  });
+
   window.addEventListener("popstate", () => {
     const scopeId = readScopeFromURL();
-    if (scopeId !== state.selectedScope && state.authenticated) {
+    if (!state.authenticated) return;
+    if (scopeId && scopeId !== state.selectedScope) {
       switchScope(scopeId, false);
+    } else if (readResourceFromURL() !== state.selectedResource) {
+      showResource(readResourceFromURL(), false);
     }
   });
 
