@@ -133,7 +133,7 @@ func (s *Store) Close() error {
 
 func isConfirmedOutcome(outcome string) bool {
 	switch outcome {
-	case "ok", "unexpected_status", "unexpected_body", "body_too_large":
+	case "ok", "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large":
 		return true
 	default:
 		return false

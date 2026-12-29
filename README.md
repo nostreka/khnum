@@ -95,3 +95,16 @@ Use a trusted local JSON file. All fields are required.
 Exit 1 from the single-check CLI also covers `read_error` and `body_too_large`.
 Exit 2 indicates a usage, configuration or output error. Diagnostics go to
 stderr.
+
+## Test Gatus snapshots offline
+
+Run `go test -run Gatus -v .` to exercise the sample adapter without a running
+Gatus instance. The CLI and scheduler still run local HTTP checks only.
+
+`ReadGatus` takes a JSON array from `/api/v1/endpoints/statuses`, a public
+source identifier, the receipt time and explicit bindings. Each endpoint key
+maps to one check ID and one host, installation, service and check tuple.
+The newest result by source timestamp determines the sample. A failed check
+without details reports `gatus_failed` without guessing a cause. Missing
+endpoints, empty histories and incomplete results produce gaps. Only samples
+go to `RecordSample`, so fetching a snapshot again cannot renew a result.
