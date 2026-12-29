@@ -2,14 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
+	"log"
+	"net"
+	"net/http"
 	"os"
-	"strings"
+	"os/signal"
+	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -29,8 +35,15 @@ type Config struct {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "serve" {
+		os.Exit(runServe(os.Args[2:]))
+	}
 	asJSON := flag.Bool("json", false, "print the observation as JSON")
-	flag.Usage = func() { fmt.Fprintln(os.Stderr, "Usage: khnum [-json] FILE") }
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage:")
+		fmt.Fprintln(os.Stderr, "  khnum [-json] FILE")
+		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH]")
+	}
 	flag.Parse()
 	if flag.NArg() != 1 {
 		flag.Usage()
@@ -60,6 +73,146 @@ func main() {
 	}
 }
 
+func runServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to trusted local panel config JSON")
+	dbPath := fs.String("db", "khnum.db", "path to SQLite database file")
+	listenAddr := fs.String("listen", "127.0.0.1:8090", "loopback listen address")
+	tokenFile := fs.String("token-file", "", "optional path to write the session token (mode 0600)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *configPath == "" || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH]")
+		return 2
+	}
+	if err := validateLoopbackAddr(*listenAddr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	data, err := os.ReadFile(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	cfg, err := ParsePanelConfig(data)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	store, err := OpenStore(*dbPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer store.Close()
+
+	srv, err := NewServer(cfg, store, "", nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+
+	if *tokenFile != "" {
+		if err := writeTokenFile(*tokenFile, srv.Token()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			ln.Close()
+			return 2
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sched := NewScheduler(cfg, store, log.New(os.Stderr, "khnum: ", log.LstdFlags))
+	schedDone := make(chan struct{})
+	go func() {
+		defer close(schedDone)
+		sched.Run(ctx)
+	}()
+
+	httpServer := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	fmt.Fprintf(os.Stderr, "khnum panel listening on http://%s\n", ln.Addr().String())
+	if *tokenFile != "" {
+		fmt.Fprintf(os.Stderr, "session token written to %s\n", *tokenFile)
+	} else {
+		fmt.Fprintf(os.Stderr, "session token: %s\n", srv.Token())
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		err := httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveErr <- err
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+		<-schedDone
+		if err := <-serveErr; err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case err := <-serveErr:
+		stop()
+		<-schedDone
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+}
+
+func writeTokenFile(path, token string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".khnum-token-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func check(data []byte) (Observation, error) {
 	var c Config
 	d := json.NewDecoder(bytes.NewReader(data))
@@ -67,22 +220,9 @@ func check(data []byte) (Observation, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return Observation{}, fmt.Errorf("expected one JSON check with known fields")
 	}
-	for _, v := range []string{c.Host, c.Installation, c.Service, c.Check, c.Expect} {
-		if strings.TrimSpace(v) == "" {
-			return Observation{}, fmt.Errorf("host, installation, service, check and expect are required")
-		}
-	}
-	u, err := url.Parse(c.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return Observation{}, fmt.Errorf("expected an HTTP(S) URL without credentials, query or fragment")
-	}
-	timeout, _ := time.ParseDuration(c.Timeout)
-	validFor, _ := time.ParseDuration(c.ValidFor)
-	if timeout <= 0 || validFor <= 0 {
-		return Observation{}, fmt.Errorf("timeout and valid_for must be positive durations")
-	}
-	if len(c.Expect) > maxBody || strings.TrimSpace(c.Expect) != c.Expect {
-		return Observation{}, fmt.Errorf("expect must be trimmed and at most %d bytes", maxBody)
+	timeout, validFor, err := validateCheckFields(c.Target, c.URL, c.Expect, c.Timeout, c.ValidFor)
+	if err != nil {
+		return Observation{}, err
 	}
 	result := observe(c, timeout, validFor)
 	result.Revision = fmt.Sprintf("%x", sha256.Sum256(data))

@@ -1,0 +1,598 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Sample represents one observation recorded for a declared check.
+// ValidUntil is always derived from MeasuredAt + ValidFor, never from ReceivedAt.
+type Sample struct {
+	CheckID    string
+	Target     Target
+	Source     string
+	Revision   string
+	MeasuredAt time.Time
+	ReceivedAt time.Time
+	ValidFor   time.Duration
+	Status     int
+	Outcome    string
+}
+
+// RecordResult reports whether a sample updated the current check state.
+type RecordResult struct {
+	Accepted     bool
+	RejectReason string
+}
+
+// CheckState holds the persisted latest state, last confirmed state, and open problem for a check.
+type CheckState struct {
+	CheckID                  string
+	Target                   Target
+	Source                   string
+	Revision                 string
+	LatestMeasuredAt         time.Time
+	LatestReceivedAt         time.Time
+	LatestValidUntil         time.Time
+	LatestStatus             int
+	LatestOutcome            string
+	LastConfirmedOutcome     string
+	LastConfirmedStatus      int
+	LastConfirmedAt          time.Time
+	LastConfirmedValidUntil  time.Time
+	ProblemOpen              bool
+	ProblemOutcome           string
+	ProblemStatus            int
+	ProblemOpenedAt          time.Time
+	ProblemLastSeenAt        time.Time
+}
+
+// Store persists check observations and state in SQLite.
+type Store struct {
+	db *sql.DB
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS check_state (
+	check_id TEXT PRIMARY KEY,
+	host TEXT NOT NULL,
+	installation TEXT NOT NULL,
+	service TEXT NOT NULL,
+	check_name TEXT NOT NULL,
+	source TEXT NOT NULL,
+	revision TEXT NOT NULL,
+	latest_measured_at TEXT NOT NULL,
+	latest_received_at TEXT NOT NULL,
+	latest_valid_until TEXT NOT NULL,
+	latest_status INTEGER NOT NULL,
+	latest_outcome TEXT NOT NULL,
+	last_confirmed_outcome TEXT NOT NULL DEFAULT '',
+	last_confirmed_status INTEGER NOT NULL DEFAULT 0,
+	last_confirmed_at TEXT NOT NULL DEFAULT '',
+	last_confirmed_valid_until TEXT NOT NULL DEFAULT '',
+	problem_open INTEGER NOT NULL DEFAULT 0,
+	problem_outcome TEXT NOT NULL DEFAULT '',
+	problem_status INTEGER NOT NULL DEFAULT 0,
+	problem_opened_at TEXT NOT NULL DEFAULT '',
+	problem_last_seen_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS observations (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	check_id TEXT NOT NULL,
+	host TEXT NOT NULL,
+	installation TEXT NOT NULL,
+	service TEXT NOT NULL,
+	check_name TEXT NOT NULL,
+	source TEXT NOT NULL,
+	revision TEXT NOT NULL,
+	measured_at TEXT NOT NULL,
+	received_at TEXT NOT NULL,
+	valid_until TEXT NOT NULL,
+	http_status INTEGER NOT NULL,
+	outcome TEXT NOT NULL,
+	accepted INTEGER NOT NULL,
+	reject_reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_observations_check_measured
+	ON observations(check_id, measured_at DESC);
+`
+
+func OpenStore(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
+		}
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func isConfirmedOutcome(outcome string) bool {
+	switch outcome {
+	case "ok", "unexpected_status", "unexpected_body", "body_too_large":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(v string) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	return time.Parse(time.RFC3339Nano, v)
+}
+
+// RecordSample records an observation while enforcing freshness and ordering guarantees:
+// - ValidUntil is always MeasuredAt + ValidFor (re-fetching never refreshes ValidUntil).
+// - Late samples (MeasuredAt < latest MeasuredAt) never overwrite newer state.
+// - Duplicate/re-fetched samples (MeasuredAt == latest MeasuredAt) never refresh state.
+// - Source loss (timeout/read_error) preserves last confirmed state and open problems.
+// - Only a newer, currently-fresh "ok" sample closes an open problem.
+func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, error) {
+	if sample.CheckID == "" || sample.MeasuredAt.IsZero() || sample.ValidFor <= 0 || sample.Outcome == "" {
+		return RecordResult{}, fmt.Errorf("invalid sample: check_id, measured_at, valid_for and outcome are required")
+	}
+	measuredAt := sample.MeasuredAt.UTC()
+	receivedAt := sample.ReceivedAt.UTC()
+	if receivedAt.IsZero() {
+		receivedAt = time.Now().UTC()
+	}
+	validUntil := measuredAt.Add(sample.ValidFor)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	defer tx.Rollback()
+
+	existing, err := loadCheckStateTx(ctx, tx, sample.CheckID)
+	if err != nil {
+		return RecordResult{}, err
+	}
+
+	if existing != nil && (existing.Target != sample.Target || existing.Source != sample.Source || existing.Revision != sample.Revision) {
+		// Measurement identity (target, url, expect) changed under the same check_id:
+		// do not inherit history, last confirmed state, or open problems from the previous target.
+		existing = nil
+	}
+
+	existingInFuture := existing != nil && existing.LatestMeasuredAt.After(receivedAt)
+	if existing != nil && !existingInFuture {
+		if measuredAt.Before(existing.LatestMeasuredAt) {
+			if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
+				return RecordResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return RecordResult{}, err
+			}
+			return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
+		}
+		if measuredAt.Equal(existing.LatestMeasuredAt) {
+			if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "duplicate_sample"); err != nil {
+				return RecordResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return RecordResult{}, err
+			}
+			return RecordResult{Accepted: false, RejectReason: "duplicate_sample"}, nil
+		}
+	}
+
+	next := CheckState{
+		CheckID:          sample.CheckID,
+		Target:           sample.Target,
+		Source:           sample.Source,
+		Revision:         sample.Revision,
+		LatestMeasuredAt: measuredAt,
+		LatestReceivedAt: receivedAt,
+		LatestValidUntil: validUntil,
+		LatestStatus:     sample.Status,
+		LatestOutcome:    sample.Outcome,
+	}
+	if existing != nil {
+		next.LastConfirmedOutcome = existing.LastConfirmedOutcome
+		next.LastConfirmedStatus = existing.LastConfirmedStatus
+		next.LastConfirmedAt = existing.LastConfirmedAt
+		next.LastConfirmedValidUntil = existing.LastConfirmedValidUntil
+		next.ProblemOpen = existing.ProblemOpen
+		next.ProblemOutcome = existing.ProblemOutcome
+		next.ProblemStatus = existing.ProblemStatus
+		next.ProblemOpenedAt = existing.ProblemOpenedAt
+		next.ProblemLastSeenAt = existing.ProblemLastSeenAt
+	}
+
+	if isConfirmedOutcome(sample.Outcome) {
+		next.LastConfirmedOutcome = sample.Outcome
+		next.LastConfirmedStatus = sample.Status
+		next.LastConfirmedAt = measuredAt
+		next.LastConfirmedValidUntil = validUntil
+
+		if sample.Outcome == "ok" {
+			// Only a sample that is fresh at receipt (not expired and not from the future)
+			// closes an open problem. A future-dated problem_opened_at must not block recovery.
+			sampleFreshNow := !measuredAt.After(receivedAt) && receivedAt.Before(validUntil)
+			problemInFuture := next.ProblemOpenedAt.After(receivedAt)
+			if next.ProblemOpen && sampleFreshNow && (measuredAt.After(next.ProblemOpenedAt) || problemInFuture) {
+				next.ProblemOpen = false
+				next.ProblemOutcome = ""
+				next.ProblemStatus = 0
+				next.ProblemOpenedAt = time.Time{}
+				next.ProblemLastSeenAt = time.Time{}
+			}
+		} else {
+			if !next.ProblemOpen {
+				next.ProblemOpen = true
+				next.ProblemOpenedAt = measuredAt
+			}
+			next.ProblemOutcome = sample.Outcome
+			next.ProblemStatus = sample.Status
+			next.ProblemLastSeenAt = measuredAt
+		}
+	}
+
+	if err := upsertCheckStateTx(ctx, tx, next); err != nil {
+		return RecordResult{}, err
+	}
+	if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, true, ""); err != nil {
+		return RecordResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RecordResult{}, err
+	}
+	return RecordResult{Accepted: true}, nil
+}
+
+func loadCheckStateTx(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, checkID string) (*CheckState, error) {
+	row := q.QueryRowContext(ctx, `
+		SELECT check_id, host, installation, service, check_name, source, revision,
+			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
+			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
+		FROM check_state WHERE check_id = ?`, checkID)
+	st, err := scanCheckState(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func scanCheckState(s interface{ Scan(...any) error }) (CheckState, error) {
+	var st CheckState
+	var latestMeasured, latestReceived, latestValid string
+	var lastConfAt, lastConfValid string
+	var probOpen int
+	var probOpened, probLastSeen string
+	err := s.Scan(
+		&st.CheckID, &st.Target.Host, &st.Target.Installation, &st.Target.Service, &st.Target.Check,
+		&st.Source, &st.Revision,
+		&latestMeasured, &latestReceived, &latestValid, &st.LatestStatus, &st.LatestOutcome,
+		&st.LastConfirmedOutcome, &st.LastConfirmedStatus, &lastConfAt, &lastConfValid,
+		&probOpen, &st.ProblemOutcome, &st.ProblemStatus, &probOpened, &probLastSeen,
+	)
+	if err != nil {
+		return CheckState{}, err
+	}
+	if st.LatestMeasuredAt, err = parseTime(latestMeasured); err != nil {
+		return CheckState{}, err
+	}
+	if st.LatestReceivedAt, err = parseTime(latestReceived); err != nil {
+		return CheckState{}, err
+	}
+	if st.LatestValidUntil, err = parseTime(latestValid); err != nil {
+		return CheckState{}, err
+	}
+	if st.LastConfirmedAt, err = parseTime(lastConfAt); err != nil {
+		return CheckState{}, err
+	}
+	if st.LastConfirmedValidUntil, err = parseTime(lastConfValid); err != nil {
+		return CheckState{}, err
+	}
+	st.ProblemOpen = probOpen != 0
+	if st.ProblemOpenedAt, err = parseTime(probOpened); err != nil {
+		return CheckState{}, err
+	}
+	if st.ProblemLastSeenAt, err = parseTime(probLastSeen); err != nil {
+		return CheckState{}, err
+	}
+	return st, nil
+}
+
+func upsertCheckStateTx(ctx context.Context, tx *sql.Tx, st CheckState) error {
+	probOpen := 0
+	if st.ProblemOpen {
+		probOpen = 1
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO check_state (
+			check_id, host, installation, service, check_name, source, revision,
+			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
+			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(check_id) DO UPDATE SET
+			host=excluded.host,
+			installation=excluded.installation,
+			service=excluded.service,
+			check_name=excluded.check_name,
+			source=excluded.source,
+			revision=excluded.revision,
+			latest_measured_at=excluded.latest_measured_at,
+			latest_received_at=excluded.latest_received_at,
+			latest_valid_until=excluded.latest_valid_until,
+			latest_status=excluded.latest_status,
+			latest_outcome=excluded.latest_outcome,
+			last_confirmed_outcome=excluded.last_confirmed_outcome,
+			last_confirmed_status=excluded.last_confirmed_status,
+			last_confirmed_at=excluded.last_confirmed_at,
+			last_confirmed_valid_until=excluded.last_confirmed_valid_until,
+			problem_open=excluded.problem_open,
+			problem_outcome=excluded.problem_outcome,
+			problem_status=excluded.problem_status,
+			problem_opened_at=excluded.problem_opened_at,
+			problem_last_seen_at=excluded.problem_last_seen_at`,
+		st.CheckID, st.Target.Host, st.Target.Installation, st.Target.Service, st.Target.Check,
+		st.Source, st.Revision,
+		formatTime(st.LatestMeasuredAt), formatTime(st.LatestReceivedAt), formatTime(st.LatestValidUntil),
+		st.LatestStatus, st.LatestOutcome,
+		st.LastConfirmedOutcome, st.LastConfirmedStatus, formatTime(st.LastConfirmedAt), formatTime(st.LastConfirmedValidUntil),
+		probOpen, st.ProblemOutcome, st.ProblemStatus, formatTime(st.ProblemOpenedAt), formatTime(st.ProblemLastSeenAt),
+	)
+	return err
+}
+
+func insertObservationTx(ctx context.Context, tx *sql.Tx, s Sample, measuredAt, receivedAt, validUntil time.Time, accepted bool, reason string) error {
+	acc := 0
+	if accepted {
+		acc = 1
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO observations (
+			check_id, host, installation, service, check_name, source, revision,
+			measured_at, received_at, valid_until, http_status, outcome, accepted, reject_reason
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.CheckID, s.Target.Host, s.Target.Installation, s.Target.Service, s.Target.Check,
+		s.Source, s.Revision,
+		formatTime(measuredAt), formatTime(receivedAt), formatTime(validUntil),
+		s.Status, s.Outcome, acc, reason,
+	)
+	return err
+}
+
+// AllStates returns all persisted check states keyed by check_id.
+func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT check_id, host, installation, service, check_name, source, revision,
+			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
+			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
+		FROM check_state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]CheckState)
+	for rows.Next() {
+		st, err := scanCheckState(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[st.CheckID] = st
+	}
+	return out, rows.Err()
+}
+
+// ScopeOverview is the evaluated health answer for one selected scope at a point in time.
+type ScopeOverview struct {
+	GeneratedAt time.Time         `json:"generated_at"`
+	Scope       ScopeSummary      `json:"scope"`
+	Scopes      []ScopeOption     `json:"scopes"`
+	Verdict     string            `json:"verdict"` // "healthy", "degraded", "incomplete", "empty"
+	Healthy     bool              `json:"healthy"`
+	Counts      OverviewCounts    `json:"counts"`
+	Checks      []CheckView       `json:"checks"`
+	Unmonitored []UnmonitoredItem `json:"unmonitored"`
+}
+
+type ScopeSummary struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+type ScopeOption struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Required int    `json:"required"`
+}
+
+type OverviewCounts struct {
+	Required    int `json:"required"`
+	Current     int `json:"current"`
+	Problems    int `json:"problems"`
+	Gaps        int `json:"gaps"`
+	Unmonitored int `json:"unmonitored"`
+}
+
+type AttemptView struct {
+	Outcome    string    `json:"outcome"`
+	HTTPStatus int       `json:"http_status,omitempty"`
+	MeasuredAt time.Time `json:"measured_at"`
+	ReceivedAt time.Time `json:"received_at"`
+	ValidUntil time.Time `json:"valid_until"`
+}
+
+type ConfirmedView struct {
+	Outcome    string    `json:"outcome"`
+	HTTPStatus int       `json:"http_status,omitempty"`
+	MeasuredAt time.Time `json:"measured_at"`
+}
+
+type ProblemView struct {
+	Outcome    string    `json:"outcome"`
+	HTTPStatus int       `json:"http_status,omitempty"`
+	OpenedAt   time.Time `json:"opened_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+type CheckView struct {
+	ID            string         `json:"id"`
+	Target        Target         `json:"target"`
+	Source        string         `json:"source"`
+	Gap           *string        `json:"gap"` // null, "never_observed", "unreachable", "stale"
+	Latest        *AttemptView   `json:"latest"`
+	LastConfirmed *ConfirmedView `json:"last_confirmed"`
+	Problem       *ProblemView   `json:"problem"`
+}
+
+func strPtr(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+// EvaluateScope computes the honest health verdict for a scope at time `now`.
+// - Required (N): checks declared in the selected scope.
+// - Current (X): checks whose latest attempt is conclusive and unexpired.
+// - Gaps: required checks that are not current (never_observed, unreachable, stale), so gaps = N - X.
+// - Problems: checks with an open confirmed failure (not closed by timeout, expiry, or restart).
+// - Unmonitored: declared items outside monitoring; reported separately so they stay visible.
+func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckState, now time.Time) (ScopeOverview, error) {
+	now = now.UTC()
+	scope, ok := cfg.Scope(scopeID)
+	if !ok {
+		return ScopeOverview{}, fmt.Errorf("unknown scope %q", scopeID)
+	}
+
+	options := make([]ScopeOption, 0, len(cfg.Scopes))
+	for _, s := range cfg.Scopes {
+		options = append(options, ScopeOption{ID: s.ID, Label: s.Name, Required: len(s.Checks)})
+	}
+
+	overview := ScopeOverview{
+		GeneratedAt: now,
+		Scope:       ScopeSummary{ID: scope.ID, Label: scope.Name},
+		Scopes:      options,
+		Checks:      make([]CheckView, 0, len(scope.Checks)),
+		Unmonitored: append([]UnmonitoredItem(nil), scope.Unmonitored...),
+	}
+	if overview.Unmonitored == nil {
+		overview.Unmonitored = make([]UnmonitoredItem, 0)
+	}
+
+	for _, cid := range scope.Checks {
+		spec, _ := cfg.Check(cid)
+		cv := CheckView{
+			ID:     spec.ID,
+			Target: spec.Target,
+			Source: spec.URL,
+		}
+
+		st, found := states[cid]
+		if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
+			cv.Gap = strPtr("never_observed")
+			overview.Counts.Gaps++
+			overview.Checks = append(overview.Checks, cv)
+			continue
+		}
+
+		cv.Latest = &AttemptView{
+			Outcome:    st.LatestOutcome,
+			HTTPStatus: st.LatestStatus,
+			MeasuredAt: st.LatestMeasuredAt.UTC(),
+			ReceivedAt: st.LatestReceivedAt.UTC(),
+			ValidUntil: st.LatestValidUntil.UTC(),
+		}
+		if st.LastConfirmedOutcome != "" && !st.LastConfirmedAt.IsZero() {
+			cv.LastConfirmed = &ConfirmedView{
+				Outcome:    st.LastConfirmedOutcome,
+				HTTPStatus: st.LastConfirmedStatus,
+				MeasuredAt: st.LastConfirmedAt.UTC(),
+			}
+		}
+		if st.ProblemOpen {
+			cv.Problem = &ProblemView{
+				Outcome:    st.ProblemOutcome,
+				HTTPStatus: st.ProblemStatus,
+				OpenedAt:   st.ProblemOpenedAt.UTC(),
+				LastSeenAt: st.ProblemLastSeenAt.UTC(),
+			}
+			overview.Counts.Problems++
+		}
+
+		var gap string
+		switch {
+		case !isConfirmedOutcome(st.LatestOutcome):
+			gap = "unreachable"
+		case st.LatestMeasuredAt.After(now):
+			gap = "future"
+		case !now.Before(st.LatestValidUntil):
+			gap = "stale"
+		}
+		if gap != "" {
+			cv.Gap = strPtr(gap)
+			overview.Counts.Gaps++
+		} else {
+			overview.Counts.Current++
+		}
+
+		overview.Checks = append(overview.Checks, cv)
+	}
+
+	overview.Counts.Required = len(scope.Checks)
+	overview.Counts.Unmonitored = len(overview.Unmonitored)
+
+	switch {
+	case overview.Counts.Required == 0:
+		overview.Verdict = "empty"
+		overview.Healthy = false
+	case overview.Counts.Problems > 0:
+		overview.Verdict = "degraded"
+		overview.Healthy = false
+	case overview.Counts.Gaps > 0:
+		overview.Verdict = "incomplete"
+		overview.Healthy = false
+	default:
+		overview.Verdict = "healthy"
+		overview.Healthy = true
+	}
+
+	return overview, nil
+}

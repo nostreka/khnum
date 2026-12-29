@@ -34,16 +34,28 @@ func (o Observation) String() string {
 }
 
 func observe(c Config, timeout, validFor time.Duration) Observation {
+	return observeWithContext(context.Background(), c, timeout, validFor)
+}
+
+func observeWithContext(ctx context.Context, c Config, timeout, validFor time.Duration) Observation {
 	client := http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	o := Observation{Target: c.Target, Source: c.URL, Started: time.Now().UTC()}
-	o.Status, o.Outcome = readHTTP(&client, c.URL, c.Expect)
+	o.Status, o.Outcome = readHTTPContext(ctx, &client, c.URL, c.Expect)
 	o.Received = time.Now().UTC()
 	o.ValidUntil = o.Received.Add(validFor)
 	return o
 }
 
 func readHTTP(client *http.Client, source, expect string) (int, string) {
-	resp, err := client.Get(source)
+	return readHTTPContext(context.Background(), client, source, expect)
+}
+
+func readHTTPContext(ctx context.Context, client *http.Client, source, expect string) (int, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return 0, "read_error"
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, failure(err)
 	}

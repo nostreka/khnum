@@ -1,0 +1,89 @@
+{
+  "scopes": [
+    {
+      "id": "public-services",
+      "name": "Public services",
+      "checks": ["web-readiness", "api-gateway", "storage-health", "slow-worker"],
+      "unmonitored": [
+        {
+          "host": "app-02",
+          "installation": "app-02-main",
+          "service": "mail",
+          "reason": "No HTTP health check configured yet"
+        },
+        {
+          "host": "edge-01",
+          "service": "backup-runner",
+          "reason": "Checked outside this scope"
+        }
+      ]
+    },
+    {
+      "id": "core-web",
+      "name": "Core web",
+      "checks": ["web-readiness"],
+      "unmonitored": [
+        {
+          "host": "app-02",
+          "service": "mail",
+          "reason": "No HTTP health check configured yet"
+        }
+      ]
+    },
+    {
+      "id": "new-site",
+      "name": "New site",
+      "checks": []
+    }
+  ],
+  "checks": [
+    {
+      "id": "web-readiness",
+      "host": "edge-01",
+      "installation": "edge-01-main",
+      "service": "web",
+      "check": "readiness",
+      "url": "http://127.0.0.1:8080/health",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "api-gateway",
+      "host": "edge-01",
+      "installation": "edge-01-main",
+      "service": "gateway",
+      "check": "http-200",
+      "url": "http://127.0.0.1:8080/gateway",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "storage-health",
+      "host": "storage-01",
+      "installation": "storage-01-main",
+      "service": "storage",
+      "check": "array-status",
+      "url": "http://127.0.0.1:8080/bad",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    },
+    {
+      "id": "slow-worker",
+      "host": "worker-01",
+      "installation": "worker-01-main",
+      "service": "worker",
+      "check": "queue-health",
+      "url": "http://127.0.0.1:8080/slow",
+      "expect": "ok",
+      "timeout": "1s",
+      "interval": "5s",
+      "valid_for": "20s"
+    }
+  ]
+}
