@@ -2,6 +2,7 @@
   "use strict";
 
   const POLL_INTERVAL_MS = 5000;
+  const RECHECK_POLL_MS = 600;
   const FETCH_TIMEOUT_MS = 4000;
   const UNCONFIRMED_AFTER_MS = 15000;
 
@@ -50,6 +51,13 @@
     checksTbody: $("checks-tbody"),
     tzNote: $("tz-note"),
 
+    rechecks: $("rechecks"),
+    rechecksHeading: $("rechecks-heading"),
+    recheckFeedback: $("recheck-feedback"),
+    rechecksEmpty: $("rechecks-empty"),
+    rechecksTableWrap: $("rechecks-table-wrap"),
+    rechecksTbody: $("rechecks-tbody"),
+
     unmonitored: $("unmonitored"),
     unmonitoredSummary: $("unmonitored-summary"),
     unmonitoredLead: $("unmonitored-lead"),
@@ -62,8 +70,12 @@
 
   const state = {
     authenticated: false,
+    canRecheck: true,
     selectedScope: readScopeFromURL(),
     data: null,
+    rechecks: [],
+    rechecksSignature: "",
+    pendingRechecks: new Set(),
     lastSignature: "",
     lastSuccessAt: 0,
     serverOffsetMs: 0,
@@ -71,6 +83,7 @@
     isFetching: false,
     abortController: null,
     pollTimer: null,
+    recheckPollTimer: null,
     expiryTimer: null,
     tickTimer: null,
     lastAnnouncement: "",
@@ -255,6 +268,8 @@
         return "Response exceeded the 64 KiB limit";
       case "timeout":
         return "No complete response before the timeout";
+      case "disallowed_address":
+        return "Resolved target address is not allowed";
       case "read_error":
         return "Could not read from the source";
       default:
@@ -352,6 +367,13 @@
     els.gapsList.replaceChildren();
     els.checks.hidden = true;
     els.checksTbody.replaceChildren();
+    els.rechecks.hidden = true;
+    els.rechecksTbody.replaceChildren();
+    els.recheckFeedback.hidden = true;
+    els.recheckFeedback.textContent = "";
+    state.rechecks = [];
+    state.rechecksSignature = "";
+    state.pendingRechecks.clear();
     els.unmonitored.hidden = true;
     els.unmonitoredTbody.replaceChildren();
   }
@@ -362,9 +384,11 @@
       state.abortController = null;
     }
     clearTimeout(state.pollTimer);
+    clearTimeout(state.recheckPollTimer);
     clearTimeout(state.expiryTimer);
     clearInterval(state.tickTimer);
     state.pollTimer = null;
+    state.recheckPollTimer = null;
     state.expiryTimer = null;
     state.tickTimer = null;
   }
@@ -564,9 +588,12 @@
     secondary.textContent = `${ch.target.host} · ${ch.target.installation}`;
     idDiv.append(primary, secondary);
 
+    const actions = document.createElement("div");
+    actions.className = "attention-actions";
     const badges = document.createElement("div");
     badges.className = "badge-group";
     badges.append(...checkBadges(ch));
+    actions.append(badges, makeRecheckButton(ch.id));
 
     const details = document.createElement("div");
     details.className = "attention-details";
@@ -613,7 +640,7 @@
       details.appendChild(unk);
     }
 
-    li.append(idDiv, badges, details);
+    li.append(idDiv, actions, details);
     return li;
   }
 
@@ -631,9 +658,12 @@
     secondary.textContent = `${ch.target.host} · ${ch.target.installation}`;
     idDiv.append(primary, secondary);
 
+    const actions = document.createElement("div");
+    actions.className = "attention-actions";
     const badges = document.createElement("div");
     badges.className = "badge-group";
     badges.append(...checkBadges(ch));
+    actions.append(badges, makeRecheckButton(ch.id));
 
     const details = document.createElement("div");
     details.className = "attention-details";
@@ -679,7 +709,7 @@
       details.appendChild(expLine);
     }
 
-    li.append(idDiv, badges, details);
+    li.append(idDiv, actions, details);
     return li;
   }
 
@@ -790,8 +820,280 @@
       tdConf.append(c1, c2);
     }
 
-    tr.append(tdCheck, tdStatus, tdLatest, tdValid, tdConf);
+    // 6. Action
+    const tdAction = document.createElement("td");
+    tdAction.setAttribute("role", "cell");
+    tdAction.dataset.label = "Action";
+    tdAction.appendChild(makeRecheckButton(ch.id));
+
+    tr.append(tdCheck, tdStatus, tdLatest, tdValid, tdConf, tdAction);
     return tr;
+  }
+
+  function isCheckRunning(checkId) {
+    if (state.pendingRechecks.has(checkId)) return true;
+    return state.rechecks.some((op) => op.check_id === checkId && op.status === "running");
+  }
+
+  function makeRecheckButton(checkId) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary btn-sm recheck-btn";
+    btn.dataset.checkId = checkId;
+    applyRecheckButtonState(btn, checkId);
+    btn.addEventListener("click", () => triggerRecheck(checkId));
+    return btn;
+  }
+
+  function applyRecheckButtonState(btn, checkId) {
+    if (!state.canRecheck) {
+      btn.disabled = true;
+      btn.textContent = "Recheck";
+      btn.title = "Read-only session cannot trigger rechecks.";
+      return;
+    }
+    const running = isCheckRunning(checkId);
+    btn.disabled = running;
+    btn.textContent = running ? "Rechecking…" : "Recheck";
+    btn.title = running
+      ? "A fresh measurement is already running for this check."
+      : "Run a fresh on-demand measurement for this check.";
+  }
+
+  function syncRecheckButtons() {
+    const buttons = els.app.querySelectorAll("button.recheck-btn[data-check-id]");
+    for (const btn of buttons) {
+      applyRecheckButtonState(btn, btn.dataset.checkId);
+    }
+  }
+
+  function setRecheckFeedback(msg, isError) {
+    if (!msg) {
+      els.recheckFeedback.hidden = true;
+      els.recheckFeedback.textContent = "";
+      els.recheckFeedback.classList.remove("is-error");
+      return;
+    }
+    els.recheckFeedback.textContent = msg;
+    els.recheckFeedback.classList.toggle("is-error", Boolean(isError));
+    els.recheckFeedback.hidden = false;
+  }
+
+  function opBadge(op) {
+    if (op.status === "running") {
+      return makeBadge("stale", "Running");
+    }
+    if (op.status === "interrupted") {
+      return makeBadge("none", "Interrupted");
+    }
+    if (op.outcome === "ok") {
+      return makeBadge("ok", "OK");
+    }
+    if (["unexpected_status", "unexpected_body", "body_too_large"].includes(op.outcome)) {
+      return makeBadge("problem", "Problem");
+    }
+    return makeBadge("unreachable", "Unreachable");
+  }
+
+  function renderRechecks(ops) {
+    state.rechecks = Array.isArray(ops) ? ops : [];
+    els.rechecks.hidden = false;
+    els.rechecksHeading.textContent = `Recent rechecks (${state.rechecks.length})`;
+    syncRecheckButtons();
+
+    const sig = JSON.stringify(state.rechecks);
+    if (sig === state.rechecksSignature) {
+      return;
+    }
+    state.rechecksSignature = sig;
+
+    if (state.rechecks.length === 0) {
+      els.rechecksEmpty.hidden = false;
+      els.rechecksTableWrap.hidden = true;
+      els.rechecksTbody.replaceChildren();
+      return;
+    }
+
+    els.rechecksEmpty.hidden = true;
+    els.rechecksTableWrap.hidden = false;
+    els.rechecksTbody.replaceChildren(...state.rechecks.map(buildRecheckRow));
+  }
+
+  function buildRecheckRow(op) {
+    const tr = document.createElement("tr");
+    tr.setAttribute("role", "row");
+
+    // 1. Check
+    const tdCheck = document.createElement("td");
+    tdCheck.setAttribute("role", "rowheader");
+    tdCheck.dataset.label = "Check";
+    const p1 = document.createElement("span");
+    p1.className = "cell-line check-primary";
+    p1.textContent = `${op.target.service} / ${op.target.check}`;
+    const p2 = document.createElement("span");
+    p2.className = "cell-sub check-secondary";
+    p2.textContent = `${op.target.host} · ${op.target.installation}`;
+    tdCheck.append(p1, p2);
+
+    // 2. Status
+    const tdStatus = document.createElement("td");
+    tdStatus.setAttribute("role", "cell");
+    tdStatus.dataset.label = "Status";
+    const bg = document.createElement("div");
+    bg.className = "badge-group";
+    bg.appendChild(opBadge(op));
+    tdStatus.appendChild(bg);
+
+    // 3. Result
+    const tdResult = document.createElement("td");
+    tdResult.setAttribute("role", "cell");
+    tdResult.dataset.label = "Result";
+    if (op.status === "running") {
+      const r1 = document.createElement("span");
+      r1.className = "cell-line muted";
+      r1.textContent = "Fresh measurement in progress…";
+      tdResult.appendChild(r1);
+    } else if (op.status === "interrupted") {
+      const r1 = document.createElement("span");
+      r1.className = "cell-line muted";
+      r1.textContent = "Interrupted before completion";
+      tdResult.appendChild(r1);
+    } else {
+      const r1 = document.createElement("span");
+      r1.className = "cell-line";
+      r1.textContent = explainOutcome(op.outcome, op.http_status);
+      const r2 = document.createElement("span");
+      r2.className = "cell-sub mono";
+      r2.textContent = op.http_status ? `HTTP ${op.http_status} · ${op.outcome}` : `No HTTP status · ${op.outcome}`;
+      tdResult.append(r1, r2);
+      if (op.fields && Object.keys(op.fields).length > 0) {
+        const r3 = document.createElement("span");
+        r3.className = "cell-sub mono";
+        r3.textContent = Object.entries(op.fields)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}=${v}`)
+          .join(" · ");
+        tdResult.appendChild(r3);
+      }
+    }
+
+    // 4. Source & initiator
+    const tdSource = document.createElement("td");
+    tdSource.setAttribute("role", "cell");
+    tdSource.dataset.label = "Source & initiator";
+    const s1 = document.createElement("span");
+    s1.className = "cell-line mono";
+    s1.textContent = op.source;
+    const s2 = document.createElement("span");
+    s2.className = "cell-sub";
+    s2.textContent = `Initiator: ${op.initiator}`;
+    tdSource.append(s1, s2);
+
+    // 5. Time
+    const tdTime = document.createElement("td");
+    tdTime.setAttribute("role", "cell");
+    tdTime.dataset.label = "Time";
+    if (op.measured_at) {
+      const t1 = document.createElement("span");
+      t1.className = "cell-line";
+      t1.appendChild(makeTimeEl(op.measured_at, "ago-with-abs"));
+      tdTime.appendChild(t1);
+    }
+    const t2 = document.createElement("span");
+    t2.className = op.measured_at ? "cell-sub" : "cell-line";
+    t2.appendChild(document.createTextNode("Requested "));
+    t2.appendChild(makeTimeEl(op.requested_at, "ago-with-abs"));
+    tdTime.appendChild(t2);
+
+    tr.append(tdCheck, tdStatus, tdResult, tdSource, tdTime);
+    return tr;
+  }
+
+  function scheduleRecheckPoll() {
+    clearTimeout(state.recheckPollTimer);
+    if (!state.authenticated) return;
+    if (!state.rechecks.some((op) => op.status === "running")) {
+      state.recheckPollTimer = null;
+      return;
+    }
+    state.recheckPollTimer = setTimeout(async () => {
+      const hadRunning = state.rechecks.some((op) => op.status === "running");
+      await fetchRechecks();
+      const stillRunning = state.rechecks.some((op) => op.status === "running");
+      if (hadRunning && !stillRunning) {
+        fetchOverview(false);
+      } else if (stillRunning) {
+        scheduleRecheckPoll();
+      }
+    }, RECHECK_POLL_MS);
+  }
+
+  async function fetchRechecks() {
+    if (!state.authenticated) return;
+    try {
+      const res = await fetch("/api/rechecks?limit=20", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+      if (res.status === 401) {
+        showSignIn("Your session ended. Sign in again.");
+        return;
+      }
+      if (!res.ok) return;
+      const payload = await res.json();
+      renderRechecks(payload.operations || []);
+      scheduleRecheckPoll();
+    } catch {
+      // Overview polling already reports server connectivity issues.
+    }
+  }
+
+  async function triggerRecheck(checkId) {
+    if (!state.authenticated || !state.canRecheck) {
+      setRecheckFeedback("This session does not have permission to run rechecks.", true);
+      return;
+    }
+    if (state.pendingRechecks.has(checkId)) {
+      return;
+    }
+    state.pendingRechecks.add(checkId);
+    setRecheckFeedback("", false);
+    syncRecheckButtons();
+
+    try {
+      const res = await fetch("/api/rechecks", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ check_id: checkId }),
+      });
+      if (res.status === 401) {
+        showSignIn("Your session ended. Sign in again.");
+        return;
+      }
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRecheckFeedback(payload.error || `Recheck failed (HTTP ${res.status}).`, true);
+        return;
+      }
+      if (payload.operation) {
+        const merged = [payload.operation, ...state.rechecks.filter((op) => op.id !== payload.operation.id)].slice(0, 20);
+        renderRechecks(merged);
+        if (payload.deduplicated) {
+          setRecheckFeedback(`Joined the active recheck for ${checkId}.`, false);
+        } else {
+          setRecheckFeedback(`Started a fresh measurement for ${checkId}.`, false);
+        }
+        announceIfChanged(`Recheck started for ${checkId}.`);
+        scheduleRecheckPoll();
+      }
+    } catch {
+      setRecheckFeedback("Could not reach Khnum to start a recheck.", true);
+    } finally {
+      state.pendingRechecks.delete(checkId);
+      syncRecheckButtons();
+    }
   }
 
   function renderUnmonitored(items) {
@@ -836,6 +1138,7 @@
 
   function renderOverview(data) {
     state.data = data;
+    state.canRecheck = data.capabilities ? Boolean(data.capabilities.can_recheck) : true;
     state.selectedScope = data.scope.id;
     renderScopes(data.scopes, data.scope.id);
 
@@ -984,6 +1287,7 @@
       state.serverOffsetMs = Date.parse(data.generated_at) - state.lastSuccessAt;
       state.pollFailed = false;
       renderOverview(data);
+      fetchRechecks();
       updateFreshnessLabel();
       scheduleNextPoll();
     } catch (err) {

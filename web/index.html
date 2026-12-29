@@ -104,12 +104,33 @@
                 <th scope="col" role="columnheader">Latest attempt</th>
                 <th scope="col" role="columnheader">Valid until</th>
                 <th scope="col" role="columnheader">Last confirmed</th>
+                <th scope="col" role="columnheader">Action</th>
               </tr>
             </thead>
             <tbody id="checks-tbody" role="rowgroup"></tbody>
           </table>
         </div>
         <p id="tz-note" class="tz-note"></p>
+      </section>
+
+      <section id="rechecks" class="section" aria-labelledby="rechecks-heading" hidden>
+        <h2 id="rechecks-heading" class="section-heading">Recent rechecks</h2>
+        <p id="recheck-feedback" class="recheck-feedback" role="status" aria-live="polite" hidden></p>
+        <p id="rechecks-empty" class="muted-note" hidden>No on-demand rechecks recorded yet. Use Recheck on a check to run a fresh measurement.</p>
+        <div id="rechecks-table-wrap" class="table-wrap" hidden>
+          <table class="data-table rechecks-table" role="table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">Check</th>
+                <th scope="col" role="columnheader">Status</th>
+                <th scope="col" role="columnheader">Result</th>
+                <th scope="col" role="columnheader">Source &amp; initiator</th>
+                <th scope="col" role="columnheader">Time</th>
+              </tr>
+            </thead>
+            <tbody id="rechecks-tbody" role="rowgroup"></tbody>
+          </table>
+        </div>
       </section>
 
       <details id="unmonitored" class="section details-card" open hidden>

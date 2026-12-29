@@ -24,13 +24,13 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 		store:  store,
 		logger: logger,
 		probe: func(ctx context.Context, spec CheckSpec) Sample {
-			obs := observeWithContext(ctx, Config{
+			obs := observeWithPolicy(ctx, Config{
 				Target:   spec.Target,
 				URL:      spec.URL,
 				Expect:   spec.Expect,
 				Timeout:  spec.Timeout,
 				ValidFor: spec.ValidFor,
-			}, spec.timeoutDur, spec.validForDur)
+			}, spec.validForDur, cfg.ProbePolicyFor(spec))
 			return Sample{
 				CheckID:    spec.ID,
 				Target:     spec.Target,

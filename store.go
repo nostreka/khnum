@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -102,6 +103,35 @@ CREATE TABLE IF NOT EXISTS observations (
 
 CREATE INDEX IF NOT EXISTS idx_observations_check_measured
 	ON observations(check_id, measured_at DESC);
+
+CREATE TABLE IF NOT EXISTS recheck_operations (
+	id TEXT PRIMARY KEY,
+	check_id TEXT NOT NULL,
+	host TEXT NOT NULL,
+	installation TEXT NOT NULL,
+	service TEXT NOT NULL,
+	check_name TEXT NOT NULL,
+	source TEXT NOT NULL,
+	revision TEXT NOT NULL,
+	initiator TEXT NOT NULL,
+	status TEXT NOT NULL,
+	requested_at TEXT NOT NULL,
+	finished_at TEXT NOT NULL DEFAULT '',
+	measured_at TEXT NOT NULL DEFAULT '',
+	received_at TEXT NOT NULL DEFAULT '',
+	valid_until TEXT NOT NULL DEFAULT '',
+	http_status INTEGER NOT NULL DEFAULT 0,
+	outcome TEXT NOT NULL DEFAULT '',
+	fields_json TEXT NOT NULL DEFAULT '',
+	accepted INTEGER,
+	reject_reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_recheck_operations_requested
+	ON recheck_operations(requested_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_recheck_operations_check_requested
+	ON recheck_operations(check_id, requested_at DESC);
 `
 
 func OpenStore(path string) (*Store, error) {
@@ -123,6 +153,10 @@ func OpenStore(path string) (*Store, error) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	if _, err := db.Exec(`UPDATE recheck_operations SET status = 'interrupted' WHERE status = 'running'`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("reconcile interrupted rechecks: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -419,16 +453,23 @@ func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
 	return out, rows.Err()
 }
 
+// SessionCapabilities describes what the current authenticated session may do.
+type SessionCapabilities struct {
+	Actor      string `json:"actor"`
+	CanRecheck bool   `json:"can_recheck"`
+}
+
 // ScopeOverview is the evaluated health answer for one selected scope at a point in time.
 type ScopeOverview struct {
-	GeneratedAt time.Time         `json:"generated_at"`
-	Scope       ScopeSummary      `json:"scope"`
-	Scopes      []ScopeOption     `json:"scopes"`
-	Verdict     string            `json:"verdict"` // "healthy", "degraded", "incomplete", "empty"
-	Healthy     bool              `json:"healthy"`
-	Counts      OverviewCounts    `json:"counts"`
-	Checks      []CheckView       `json:"checks"`
-	Unmonitored []UnmonitoredItem `json:"unmonitored"`
+	GeneratedAt  time.Time            `json:"generated_at"`
+	Scope        ScopeSummary         `json:"scope"`
+	Scopes       []ScopeOption        `json:"scopes"`
+	Verdict      string               `json:"verdict"` // "healthy", "degraded", "incomplete", "empty"
+	Healthy      bool                 `json:"healthy"`
+	Counts       OverviewCounts       `json:"counts"`
+	Checks       []CheckView          `json:"checks"`
+	Unmonitored  []UnmonitoredItem    `json:"unmonitored"`
+	Capabilities *SessionCapabilities `json:"capabilities,omitempty"`
 }
 
 type ScopeSummary struct {
@@ -595,4 +636,184 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 	}
 
 	return overview, nil
+}
+
+// RecheckOperation records one persisted on-demand check request and its result.
+type RecheckOperation struct {
+	ID           string            `json:"id"`
+	CheckID      string            `json:"check_id"`
+	Target       Target            `json:"target"`
+	Source       string            `json:"source"`
+	Revision     string            `json:"revision"`
+	Initiator    string            `json:"initiator"`
+	Status       string            `json:"status"` // "running", "completed", "interrupted"
+	RequestedAt  time.Time         `json:"requested_at"`
+	FinishedAt   *time.Time        `json:"finished_at,omitempty"`
+	MeasuredAt   *time.Time        `json:"measured_at,omitempty"`
+	ReceivedAt   *time.Time        `json:"received_at,omitempty"`
+	ValidUntil   *time.Time        `json:"valid_until,omitempty"`
+	HTTPStatus   int               `json:"http_status,omitempty"`
+	Outcome      string            `json:"outcome,omitempty"`
+	Fields       map[string]string `json:"fields,omitempty"`
+	Accepted     *bool             `json:"accepted,omitempty"`
+	RejectReason string            `json:"reject_reason,omitempty"`
+}
+
+func formatTimePtr(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return formatTime(*t)
+}
+
+func parseTimePtr(v string) (*time.Time, error) {
+	if v == "" {
+		return nil, nil
+	}
+	t, err := parseTime(v)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Store) CreateRecheckOperation(ctx context.Context, op RecheckOperation) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO recheck_operations (
+			id, check_id, host, installation, service, check_name, source, revision,
+			initiator, status, requested_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		op.ID, op.CheckID, op.Target.Host, op.Target.Installation, op.Target.Service, op.Target.Check,
+		op.Source, op.Revision, op.Initiator, op.Status, formatTime(op.RequestedAt),
+	)
+	return err
+}
+
+func (s *Store) CompleteRecheckOperation(ctx context.Context, op RecheckOperation) error {
+	var fieldsJSON string
+	if len(op.Fields) > 0 {
+		raw, err := json.Marshal(op.Fields)
+		if err != nil {
+			return err
+		}
+		fieldsJSON = string(raw)
+	}
+	var accepted sql.NullInt64
+	if op.Accepted != nil {
+		accepted.Valid = true
+		if *op.Accepted {
+			accepted.Int64 = 1
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE recheck_operations
+		SET status = ?, finished_at = ?, measured_at = ?, received_at = ?, valid_until = ?,
+			http_status = ?, outcome = ?, fields_json = ?, accepted = ?, reject_reason = ?
+		WHERE id = ?`,
+		op.Status, formatTimePtr(op.FinishedAt), formatTimePtr(op.MeasuredAt),
+		formatTimePtr(op.ReceivedAt), formatTimePtr(op.ValidUntil),
+		op.HTTPStatus, op.Outcome, fieldsJSON, accepted, op.RejectReason, op.ID,
+	)
+	return err
+}
+
+func (s *Store) GetRecheckOperation(ctx context.Context, id string) (*RecheckOperation, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, check_id, host, installation, service, check_name, source, revision,
+			initiator, status, requested_at, finished_at, measured_at, received_at, valid_until,
+			http_status, outcome, fields_json, accepted, reject_reason
+		FROM recheck_operations WHERE id = ?`, id)
+	op, err := scanRecheckOperation(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func (s *Store) ListRecheckOperations(ctx context.Context, checkID string, limit int) ([]RecheckOperation, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if checkID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, check_id, host, installation, service, check_name, source, revision,
+				initiator, status, requested_at, finished_at, measured_at, received_at, valid_until,
+				http_status, outcome, fields_json, accepted, reject_reason
+			FROM recheck_operations
+			WHERE check_id = ?
+			ORDER BY requested_at DESC, rowid DESC
+			LIMIT ?`, checkID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, check_id, host, installation, service, check_name, source, revision,
+				initiator, status, requested_at, finished_at, measured_at, received_at, valid_until,
+				http_status, outcome, fields_json, accepted, reject_reason
+			FROM recheck_operations
+			ORDER BY requested_at DESC, rowid DESC
+			LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]RecheckOperation, 0)
+	for rows.Next() {
+		op, err := scanRecheckOperation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, op)
+	}
+	return out, rows.Err()
+}
+
+func scanRecheckOperation(s interface{ Scan(...any) error }) (RecheckOperation, error) {
+	var op RecheckOperation
+	var requestedAt, finishedAt, measuredAt, receivedAt, validUntil string
+	var fieldsJSON string
+	var accepted sql.NullInt64
+	err := s.Scan(
+		&op.ID, &op.CheckID, &op.Target.Host, &op.Target.Installation, &op.Target.Service, &op.Target.Check,
+		&op.Source, &op.Revision, &op.Initiator, &op.Status, &requestedAt, &finishedAt,
+		&measuredAt, &receivedAt, &validUntil, &op.HTTPStatus, &op.Outcome, &fieldsJSON, &accepted, &op.RejectReason,
+	)
+	if err != nil {
+		return RecheckOperation{}, err
+	}
+	if op.RequestedAt, err = parseTime(requestedAt); err != nil {
+		return RecheckOperation{}, err
+	}
+	if op.FinishedAt, err = parseTimePtr(finishedAt); err != nil {
+		return RecheckOperation{}, err
+	}
+	if op.MeasuredAt, err = parseTimePtr(measuredAt); err != nil {
+		return RecheckOperation{}, err
+	}
+	if op.ReceivedAt, err = parseTimePtr(receivedAt); err != nil {
+		return RecheckOperation{}, err
+	}
+	if op.ValidUntil, err = parseTimePtr(validUntil); err != nil {
+		return RecheckOperation{}, err
+	}
+	if fieldsJSON != "" {
+		var fields map[string]string
+		if err := json.Unmarshal([]byte(fieldsJSON), &fields); err != nil {
+			return RecheckOperation{}, err
+		}
+		op.Fields = fields
+	}
+	if accepted.Valid {
+		v := accepted.Int64 != 0
+		op.Accepted = &v
+	}
+	return op, nil
 }

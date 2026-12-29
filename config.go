@@ -6,15 +6,36 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 )
 
+const (
+	defaultMaxConcurrentRechecks = 4
+	maxAllowedConcurrentRechecks = 64
+	defaultRecheckMaxTimeout     = 30 * time.Second
+	maxAllowedRecheckTimeout     = 5 * time.Minute
+	maxResponseFields            = 16
+)
+
+// RecheckLimits bounds on-demand recheck concurrency, timeout, body size and resolved target IPs.
+type RecheckLimits struct {
+	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	MaxTimeout    string   `json:"max_timeout,omitempty"`
+	MaxBodyBytes  int      `json:"max_body_bytes,omitempty"`
+	AllowedCIDRs  []string `json:"allowed_cidrs,omitempty"`
+
+	maxTimeoutDur time.Duration
+	allowedNets   []netip.Prefix
+}
+
 // PanelConfig declares trusted local checks and named scopes for `khnum serve`.
 type PanelConfig struct {
-	Scopes []ScopeSpec `json:"scopes"`
-	Checks []CheckSpec `json:"checks"`
+	Scopes  []ScopeSpec    `json:"scopes"`
+	Checks  []CheckSpec    `json:"checks"`
+	Recheck *RecheckLimits `json:"recheck,omitempty"`
 
 	checkIndex map[string]CheckSpec
 	scopeIndex map[string]ScopeSpec
@@ -39,17 +60,21 @@ type UnmonitoredItem struct {
 
 // CheckSpec declares one trusted local HTTP check with a polling interval.
 type CheckSpec struct {
-	ID       string `json:"id,omitempty"`
+	ID             string   `json:"id,omitempty"`
 	Target
-	URL      string `json:"url"`
-	Expect   string `json:"expect"`
-	Timeout  string `json:"timeout"`
-	Interval string `json:"interval"`
-	ValidFor string `json:"valid_for"`
+	URL            string   `json:"url"`
+	Expect         string   `json:"expect"`
+	ResponseFields []string `json:"response_fields,omitempty"`
+	AllowedCIDRs   []string `json:"allowed_cidrs,omitempty"`
+	MaxBodyBytes   int      `json:"max_body_bytes,omitempty"`
+	Timeout        string   `json:"timeout"`
+	Interval       string   `json:"interval"`
+	ValidFor       string   `json:"valid_for"`
 
 	timeoutDur  time.Duration
 	intervalDur time.Duration
 	validForDur time.Duration
+	allowedNets []netip.Prefix
 	revision    string
 }
 
@@ -85,6 +110,9 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 	if len(cfg.Scopes) == 0 {
 		return nil, fmt.Errorf("at least one scope is required")
 	}
+	if err := validateRecheckLimits(cfg.Recheck); err != nil {
+		return nil, fmt.Errorf("recheck: %w", err)
+	}
 
 	cfg.checkIndex = make(map[string]CheckSpec, len(cfg.Checks))
 	for i := range cfg.Checks {
@@ -97,6 +125,16 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		if interval <= 0 {
 			return nil, fmt.Errorf("check[%d]: interval must be a positive duration", i)
 		}
+		if c.MaxBodyBytes < 0 || c.MaxBodyBytes > maxBody {
+			return nil, fmt.Errorf("check[%d]: max_body_bytes must be between 1 and %d", i, maxBody)
+		}
+		if err := validateResponseFields(c.ResponseFields); err != nil {
+			return nil, fmt.Errorf("check[%d]: %w", i, err)
+		}
+		allowedNets, err := parseCIDRList(c.AllowedCIDRs)
+		if err != nil {
+			return nil, fmt.Errorf("check[%d]: %w", i, err)
+		}
 		if strings.TrimSpace(c.ID) == "" {
 			c.ID = fmt.Sprintf("%s/%s/%s/%s", c.Host, c.Installation, c.Service, c.Check)
 		} else if strings.TrimSpace(c.ID) != c.ID {
@@ -108,11 +146,13 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		c.timeoutDur = timeout
 		c.intervalDur = interval
 		c.validForDur = validFor
+		c.allowedNets = allowedNets
 		canon, _ := json.Marshal(struct {
-			Target Target `json:"target"`
-			URL    string `json:"url"`
-			Expect string `json:"expect"`
-		}{Target: c.Target, URL: c.URL, Expect: c.Expect})
+			Target         Target   `json:"target"`
+			URL            string   `json:"url"`
+			Expect         string   `json:"expect"`
+			ResponseFields []string `json:"response_fields,omitempty"`
+		}{Target: c.Target, URL: c.URL, Expect: c.Expect, ResponseFields: c.ResponseFields})
 		c.revision = fmt.Sprintf("%x", sha256.Sum256(canon))
 		cfg.checkIndex[c.ID] = *c
 	}
@@ -161,4 +201,100 @@ func (c *PanelConfig) Scope(id string) (ScopeSpec, bool) {
 func (c *PanelConfig) Check(id string) (CheckSpec, bool) {
 	ch, ok := c.checkIndex[id]
 	return ch, ok
+}
+
+func validateRecheckLimits(r *RecheckLimits) error {
+	if r == nil {
+		return nil
+	}
+	if r.MaxConcurrent < 0 || r.MaxConcurrent > maxAllowedConcurrentRechecks {
+		return fmt.Errorf("max_concurrent must be between 1 and %d", maxAllowedConcurrentRechecks)
+	}
+	if r.MaxTimeout != "" {
+		d, err := time.ParseDuration(r.MaxTimeout)
+		if err != nil || d <= 0 || d > maxAllowedRecheckTimeout {
+			return fmt.Errorf("max_timeout must be a positive duration at most %s", maxAllowedRecheckTimeout)
+		}
+		r.maxTimeoutDur = d
+	}
+	if r.MaxBodyBytes < 0 || r.MaxBodyBytes > maxBody {
+		return fmt.Errorf("max_body_bytes must be between 1 and %d", maxBody)
+	}
+	nets, err := parseCIDRList(r.AllowedCIDRs)
+	if err != nil {
+		return err
+	}
+	r.allowedNets = nets
+	return nil
+}
+
+func validateResponseFields(fields []string) error {
+	if len(fields) > maxResponseFields {
+		return fmt.Errorf("response_fields may list at most %d fields", maxResponseFields)
+	}
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if strings.TrimSpace(f) == "" || strings.TrimSpace(f) != f {
+			return fmt.Errorf("response_fields entries must be non-empty without surrounding whitespace")
+		}
+		if _, dup := seen[f]; dup {
+			return fmt.Errorf("duplicate response_fields entry %q", f)
+		}
+		seen[f] = struct{}{}
+	}
+	return nil
+}
+
+func parseCIDRList(cidrs []string) ([]netip.Prefix, error) {
+	if len(cidrs) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, raw := range cidrs {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("invalid allowed_cidrs entry %q", raw)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (c *PanelConfig) EffectiveMaxConcurrentRechecks() int {
+	if c != nil && c.Recheck != nil && c.Recheck.MaxConcurrent > 0 {
+		return c.Recheck.MaxConcurrent
+	}
+	return defaultMaxConcurrentRechecks
+}
+
+func (c *PanelConfig) EffectiveMaxRecheckTimeout() time.Duration {
+	if c != nil && c.Recheck != nil && c.Recheck.maxTimeoutDur > 0 {
+		return c.Recheck.maxTimeoutDur
+	}
+	return defaultRecheckMaxTimeout
+}
+
+func (c *PanelConfig) ProbePolicyFor(spec CheckSpec) ProbePolicy {
+	timeout := spec.timeoutDur
+	maxTimeout := c.EffectiveMaxRecheckTimeout()
+	if timeout <= 0 || timeout > maxTimeout {
+		timeout = maxTimeout
+	}
+	bodyLimit := maxBody
+	if c != nil && c.Recheck != nil && c.Recheck.MaxBodyBytes > 0 && c.Recheck.MaxBodyBytes < bodyLimit {
+		bodyLimit = c.Recheck.MaxBodyBytes
+	}
+	if spec.MaxBodyBytes > 0 && spec.MaxBodyBytes < bodyLimit {
+		bodyLimit = spec.MaxBodyBytes
+	}
+	allowed := spec.allowedNets
+	if len(allowed) == 0 && c != nil && c.Recheck != nil {
+		allowed = c.Recheck.allowedNets
+	}
+	return ProbePolicy{
+		Timeout:        timeout,
+		MaxBodyBytes:   bodyLimit,
+		ResponseFields: spec.ResponseFields,
+		AllowedCIDRs:   allowed,
+	}
 }
