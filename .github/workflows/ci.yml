@@ -1,0 +1,108 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            platform: linux-amd64
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            platform: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: '0'
+      COPYFILE_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+      - run: go test -p 4 ./...
+      - name: Build and package
+        run: |
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$stage/examples"
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath \
+            -ldflags "-s -w -X main.buildCommit=$GITHUB_SHA" \
+            -o "$stage/khnum" .
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath \
+            -ldflags "-s -w" \
+            -o "$stage/examples/khnum-probe" ./examples/probe
+          cp LICENSE README.md "$stage/"
+          cp examples/check.json examples/panel.json "$stage/examples/"
+          "$stage/khnum" version
+          tar czf "khnum-${{ matrix.platform }}.tar.gz" -C "$stage" khnum LICENSE README.md examples
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ${{ matrix.platform }}
+          path: khnum-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  cross-linux-arm64:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+      - name: Cross-build linux-arm64
+        run: |
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$stage/examples"
+          GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w -X main.buildCommit=$GITHUB_SHA" \
+            -o "$stage/khnum" .
+          GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w" \
+            -o "$stage/examples/khnum-probe" ./examples/probe
+          cp LICENSE README.md "$stage/"
+          cp examples/check.json examples/panel.json "$stage/examples/"
+          tar czf khnum-linux-arm64.tar.gz -C "$stage" khnum LICENSE README.md examples
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64
+          path: khnum-linux-arm64.tar.gz
+          if-no-files-found: error
+
+  package:
+    needs: [test, cross-linux-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          git archive --prefix=khnum/ --format=tar.gz HEAD > dist/khnum-source.tar.gz
+          cd dist
+          sha256sum khnum-linux-amd64.tar.gz khnum-linux-arm64.tar.gz khnum-darwin-arm64.tar.gz khnum-source.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: khnum
+          path: dist
+          if-no-files-found: error

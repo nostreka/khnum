@@ -36,11 +36,16 @@ type Config struct {
 }
 
 func main() {
-	if len(os.Args) >= 2 && os.Args[1] == "serve" {
-		os.Exit(runServe(os.Args[2:]))
-	}
-	if len(os.Args) >= 2 && os.Args[1] == "recheck" {
-		os.Exit(runRecheck(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "serve":
+			os.Exit(runServe(os.Args[2:]))
+		case "recheck":
+			os.Exit(runRecheck(os.Args[2:], os.Stdout, os.Stderr))
+		case "version", "-version", "--version":
+			fmt.Fprintln(os.Stdout, versionString())
+			os.Exit(0)
+		}
 	}
 	asJSON := flag.Bool("json", false, "print the observation as JSON")
 	flag.Usage = func() {
@@ -50,6 +55,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
+		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()
 	if flag.NArg() != 1 {

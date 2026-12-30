@@ -6,6 +6,20 @@ account or cloud service.
 
 ## Try it locally
 
+### From a release archive
+
+Download `khnum-<platform>.tar.gz` and `SHA256SUMS` from the GitHub Releases page,
+verify the digest, unpack, and start the bundled demo probe:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+tar xzf khnum-linux-amd64.tar.gz
+./khnum version
+./examples/khnum-probe
+```
+
+### From source
+
 From the repository root, build the binary, run the tests and start the demo
 probe server:
 
