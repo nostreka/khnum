@@ -155,3 +155,45 @@ func TestInvalidResourcesRejectWholeReport(t *testing.T) {
 		t.Fatal(o)
 	}
 }
+
+func TestResourceClockRecovery(t *testing.T) {
+	for _, scenario := range []string{"disk sender ahead", "panel clock corrected"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newReportFixture(t)
+			now := f.now
+			future := now.Add(48 * time.Hour)
+			if scenario == "disk sender ahead" {
+				if code, msg := f.send("token-a", reportJSON("a", "a-1", future, mountJSON("/", mountOK))); code != 200 {
+					t.Fatal(code, msg)
+				}
+				var count int
+				if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM resource_hourly`).Scan(&count); err != nil || count != 0 {
+					t.Errorf("future disk buckets: %d, %v", count, err)
+				}
+			} else {
+				f.now = future
+				f.measure(f.now, `{"boot":"one","cpu_percent":90,"received_bytes":10,"sent_bytes":20}`)
+				f.now = now
+			}
+			if !f.history().MeasuredAt.IsZero() {
+				t.Error("future measurement visible")
+			}
+			f.now = now.Add(time.Minute)
+			f.measure(f.now, `{"boot":"one","cpu_percent":25,"received_bytes":100,"sent_bytes":200}`)
+			v := f.history()
+			if !v.MeasuredAt.Equal(f.now) || v.Values["cpu"] != 25 || len(v.Hourly) != 1 || !v.Hourly[0].At.Equal(now.Truncate(time.Hour)) || v.Hourly[0].Values["cpu"] != 25 {
+				t.Fatalf("history after correction: %+v", v)
+			}
+			for _, key := range []string{"rx", "tx"} {
+				if _, ok := v.Values[key]; ok {
+					t.Fatalf("unexpected %s after clock correction", key)
+				}
+			}
+			f.now = f.now.Add(time.Minute)
+			f.measure(f.now, `{"boot":"one","cpu_percent":35,"received_bytes":220,"sent_bytes":380}`)
+			if got := f.history(); got.Values["rx"] != 2 || got.Values["tx"] != 3 || got.Hourly[0].Values["cpu"] != 30 {
+				t.Fatalf("second sample: %+v", got)
+			}
+		})
+	}
+}

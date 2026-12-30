@@ -70,7 +70,7 @@ type resourceView struct {
 func recordResources(ctx context.Context, tx *sql.Tx, samples []Sample, r ResourceReading) error {
 	s := samples[0]
 	at, host, install := s.MeasuredAt, s.Target.Host, s.Target.Installation
-	if !at.After(s.ReceivedAt.Add(-resourceRetention)) {
+	if at.After(s.ReceivedAt) || !at.After(s.ReceivedAt.Add(-resourceRetention)) {
 		return nil
 	}
 	var previous int64
@@ -94,8 +94,11 @@ func recordResources(ctx context.Context, tx *sql.Tx, samples []Sample, r Resour
 			values[sample.Target.Check] = float64(sample.Filesystem.AvailableBytes)
 		}
 	}
-	if err == nil {
-		elapsed := at.Sub(time.Unix(0, previous))
+	// After a backward clock correction, recover like the disk checks.
+	// A future reading is neither an ordering barrier nor a rate baseline.
+	baseline := time.Unix(0, previous)
+	if err == nil && !baseline.After(s.ReceivedAt) {
+		elapsed := at.Sub(baseline)
 		if elapsed <= 0 {
 			return nil
 		}
@@ -144,7 +147,7 @@ func (s *Store) resources(ctx context.Context, f FilesystemsSpec, now time.Time)
 	cutoff := now.Add(-resourceRetention)
 	var at int64
 	var reading, numbers []byte
-	err = tx.QueryRowContext(ctx, `SELECT measured,reading,numbers FROM resource_latest WHERE host=? AND installation=? AND measured>?`, f.Host, f.Installation, cutoff.UnixNano()).Scan(&at, &reading, &numbers)
+	err = tx.QueryRowContext(ctx, `SELECT measured,reading,numbers FROM resource_latest WHERE host=? AND installation=? AND measured>? AND measured<=?`, f.Host, f.Installation, cutoff.UnixNano(), now.UnixNano()).Scan(&at, &reading, &numbers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -160,7 +163,7 @@ func (s *Store) resources(ctx context.Context, f FilesystemsSpec, now time.Time)
 	if err = json.Unmarshal(numbers, &v.Values); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT hour,metric,total/samples FROM resource_hourly WHERE host=? AND installation=? AND hour>? ORDER BY hour`, f.Host, f.Installation, cutoff.Unix())
+	rows, err := tx.QueryContext(ctx, `SELECT hour,metric,total/samples FROM resource_hourly WHERE host=? AND installation=? AND hour>? AND hour<=? ORDER BY hour`, f.Host, f.Installation, cutoff.Unix(), now.Unix())
 	if err != nil {
 		return nil, err
 	}
