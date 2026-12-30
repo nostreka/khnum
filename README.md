@@ -283,7 +283,10 @@ delivery. Incoming signals still advance the last measurement time.
 Neither a pause nor a missing reading counts as success.
 
 The runner persists transitions and sends queued mail in order per rule
-even when the panel is down. It retries failed deliveries. SMTP acceptance
+even when the panel is down. After a failed delivery, all rules sharing the SMTP
+account wait one minute before retrying. Each failure doubles the delay up
+to 30 minutes. Success or a runner restart resets the delay. Checks and
+silence detection continue while mail waits. SMTP acceptance
 and the local acknowledgement cannot be atomic. A crash between them can
 repeat a message.
 

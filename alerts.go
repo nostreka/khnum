@@ -43,6 +43,10 @@ type alerts struct {
 	tokens map[string]string
 	now    func() time.Time
 	send   func(context.Context, EmailSpec, string, string) error
+
+	// Only the delivery loop touches the shared SMTP retry timer.
+	retryAt    time.Time
+	retryDelay time.Duration
 }
 
 const alertSchema = `
@@ -210,6 +214,9 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	if err != nil || blocked {
 		return err
 	}
+	if a.Email != nil && now.Before(a.retryAt) {
+		return nil
+	}
 	var id int64
 	var kind, at string
 	err = a.db.QueryRowContext(ctx, "SELECT id,kind,at FROM alert_queue WHERE rule=? ORDER BY id LIMIT 1", key).Scan(&id, &kind, &at)
@@ -225,8 +232,12 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	subject := fmt.Sprintf("Khnum: %s (%s)", r.ID, kind)
 	if a.Email != nil {
 		if err = a.send(ctx, *a.Email, subject, subject+"\n"+at+"\n"); err != nil {
-			return err
+			a.retryDelay = min(30*time.Minute, max(time.Minute, 2*a.retryDelay))
+			a.retryAt = a.now().Add(a.retryDelay)
+			return fmt.Errorf("retry mail in %s: %w", a.retryDelay, err)
 		}
+		a.retryAt = time.Time{}
+		a.retryDelay = 0
 	} else {
 		log.Printf("comparison %q at %s", subject, at)
 	}

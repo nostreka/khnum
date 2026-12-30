@@ -254,3 +254,83 @@ func TestSignalModesAndRestartGap(t *testing.T) {
 		t.Fatalf("unexpected notifications %v", got)
 	}
 }
+func TestSharedMailBackoff(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	a := &alerts{db: testProbeStore(t, ":memory:").db, Email: &EmailSpec{}, now: func() time.Time { return now }}
+	if _, err := a.db.Exec(alertSchema); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b", "quiet"} {
+		r := alertRule{ID: id, SignalFile: id, Failures: 1, Successes: 1, Resolve: true, silence: 48 * time.Hour}
+		if id == "quiet" {
+			r.silence = 30 * time.Second
+		}
+		a.Rules = append(a.Rules, r)
+		if err := a.signal(ctx, id, now, id == "quiet"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failure := errors.New("mail unavailable")
+	offline := true
+	attempts := 0
+	var sent []string
+	a.send = func(_ context.Context, _ EmailSpec, subject, body string) error {
+		attempts++
+		if offline {
+			return failure
+		}
+		sent = append(sent, subject)
+		return nil
+	}
+	tick := func(want int) {
+		t.Helper()
+		for _, r := range a.Rules {
+			if err := a.tick(ctx, r); err != nil && !errors.Is(err, failure) {
+				t.Fatal(err)
+			}
+		}
+		if attempts != want {
+			t.Fatalf("%v: got %d attempts, want %d", now, attempts, want)
+		}
+	}
+	tick(1)
+	for i, minutes := range []int{1, 2, 4, 8, 16, 30, 30} {
+		now = now.Add(time.Duration(minutes)*time.Minute - 2*time.Second)
+		tick(i + 1)
+		if i == 0 {
+			var n int
+			if err := a.db.QueryRow("SELECT count(*) FROM alert_queue WHERE kind='no signal'").Scan(&n); err != nil || n != 1 {
+				t.Fatalf("queued silence: %d, %v", n, err)
+			}
+			if err := a.signal(ctx, "a", now, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = now.Add(2 * time.Second)
+		tick(i + 2)
+	}
+	// After 91 minutes, another 44 half-hour intervals reach minute
+	// 1411. No further attempt is due during the first day.
+	for i := range 44 {
+		now = now.Add(30 * time.Minute)
+		tick(9 + i)
+	}
+	offline = false
+	now = now.Add(29 * time.Minute)
+	tick(52)
+	now = now.Add(time.Minute)
+	tick(55)
+	tick(56)
+	want := []string{"Khnum: a (failed)", "Khnum: b (failed)", "Khnum: quiet (no signal)", "Khnum: a (recovered)"}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("got %v", sent)
+	}
+	offline = true
+	if err := a.signal(ctx, "a", now, false); err != nil {
+		t.Fatal(err)
+	}
+	tick(57)
+	now = now.Add(time.Minute)
+	tick(58) // first retry after a successful delivery
+}
