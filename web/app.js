@@ -45,6 +45,10 @@
     expected: $("expected"),
     expectedList: $("expected-list"),
 
+    backups: $("backups"),
+    backupsSummary: $("backups-summary"),
+    backupsList: $("backups-list"),
+
     browse: $("browse"),
     searchInput: $("search-input"),
     searchNote: $("search-note"),
@@ -76,6 +80,7 @@
     rechecks: [],
     rechecksSignature: "",
     pendingRechecks: new Set(),
+    openBackups: new Set(),
     awaitedRecheck: "",
     lastSignature: "",
     lastSuccessAt: 0,
@@ -303,7 +308,11 @@
 
   // Up to three names of the resources behind the given checks.
   function namesOf(resources) {
-    const names = [...new Set(resources.map(resourceName))];
+    return joinNames(resources.map(resourceName));
+  }
+
+  function joinNames(all) {
+    const names = [...new Set(all)];
     const more = names.length - 3;
     return names.slice(0, 3).join(", ") + (more > 0 ? t(` and ${more} more`, ` i jeszcze ${more}`) : "");
   }
@@ -322,7 +331,17 @@
     );
   }
 
+  function lateBackupNames(data) {
+    const names = data.backups ? data.backups.services.filter((s) => s.state === "none" || s.state === "partial").map((s) => s.name) : [];
+    return joinNames(names);
+  }
+
   function verdictHeadingText(data) {
+    if (data.backups && data.counts.problems === 0) {
+      const late = lateBackupNames(data);
+      if (late) return t(`No fresh copy: ${late}`, `Brak świeżej kopii: ${late}`);
+      if (data.backups.unknown && data.counts.gaps === 0) return t("The state of the backups is unknown", "Nie wiem, jaki jest stan kopii");
+    }
     switch (data.verdict) {
       case "healthy":
         return t("Everything checked is working", "Wszystko, co sprawdzam, działa");
@@ -348,6 +367,13 @@
     const parts = [];
     if (c.required > 0) {
       parts.push(t(`Current checks: ${c.current} of ${c.required}.`, `Aktualne kontrole: ${c.current} z ${c.required}.`));
+    }
+    const late = lateBackupNames(data);
+    if (late && c.problems > 0) {
+      parts.push(t(`No fresh copy: ${late}.`, `Brak świeżej kopii: ${late}.`));
+    }
+    if (data.backups && data.backups.unknown && (late || c.problems > 0 || c.gaps > 0)) {
+      parts.push(t("The state of the backups is unknown.", "Nie wiem, jaki jest teraz stan kopii."));
     }
     const gaps = checkedResources(data, isGap);
     if (data.verdict === "degraded" && gaps.length > 0) {
@@ -394,6 +420,8 @@
     els.outsideList.replaceChildren();
     els.expected.hidden = true;
     els.expectedList.replaceChildren();
+    els.backups.hidden = true;
+    els.backupsList.replaceChildren();
     els.browse.hidden = true;
     els.browseList.replaceChildren();
     els.resource.hidden = true;
@@ -803,6 +831,121 @@
     els.expectedList.replaceChildren(...rows);
   }
 
+  function copyLine(c) {
+    const kind = { ok: "ok", failed: "stale", waiting: "none", overdue: "problem", missing: "problem" }[c.state];
+    const text = el("div", "row-text");
+    const copy = el("span", `copy-state copy-${kind}`);
+    if (c.last_success_at) {
+      copy.append(c.state === "overdue" ? t("No fresh copy. Last one ", "Brak świeżej kopii. Ostatnia: ") : t("Copied ", "Kopia: "), makeTimeEl(c.last_success_at, "ago-with-abs"));
+    } else {
+      copy.append(c.state === "missing" ? t("Never copied", "Nigdy nie zrobiono kopii") : t("Waiting for the first copy", "Czeka na pierwszą kopię"));
+    }
+    text.append(el("span", "", c.destination), copy);
+    if (c.last_run_at && c.last_run_at !== c.last_success_at) {
+      text.append(el("span", "attention-unknown", t("The latest run failed ", "Ostatnie zlecenie się nie udało: "), makeTimeEl(c.last_run_at, "ago-with-abs")));
+    }
+    const proof = el("span", "attention-meta");
+    if (c.proven_at) {
+      proof.append(t("Last successful restore test: ", "Ostatnie udane próbne odtworzenie: "), makeTimeEl(c.proven_at, "ago-with-abs"));
+    } else {
+      proof.append(t("Restoring was never tested", "Odtworzenia nigdy nie sprawdzono"));
+    }
+    if (c.restore_failed_at) {
+      proof.append(t(" · A later test failed ", " · Późniejsza próba się nie udała: "), makeTimeEl(c.restore_failed_at, "ago-with-abs"));
+    }
+    text.append(proof);
+    const icon = el("span", `status-icon status-${kind}`);
+    icon.appendChild(createIcon(kind, 16));
+    return el("li", "copy-row", icon, text);
+  }
+
+  function backupRow(s) {
+    const copies = s.sources.flatMap((source) => source.copies);
+    const latePlaces = [...new Set(copies.filter((c) => c.state === "overdue" || c.state === "missing").map((c) => c.destination))].join(", ");
+    const [kind, status] = {
+      none: ["problem", t("Some data has no fresh copy anywhere", "Część danych nie ma nigdzie świeżej kopii")],
+      partial: ["problem", t(`No fresh copy in: ${latePlaces}. Fresh elsewhere`, `Brak świeżej kopii w: ${latePlaces}. Gdzie indziej jest świeża`)],
+      failed: ["stale", t("Copies are fresh, but the latest run failed", "Kopie są świeże, ale ostatnie zlecenie się nie udało")],
+      waiting: ["none", t("Waiting for the first copy", "Czeka na pierwszą kopię")],
+      ok: ["ok", t("Fresh in every required place", "Świeża we wszystkich miejscach")],
+    }[s.state];
+    const unproven = copies.filter((c) => !c.proven_at).length;
+    const proof =
+      unproven === 0 ? "" : unproven === copies.length ? t(" · restoring never tested", " · odtworzenia nigdy nie sprawdzono") : t(" · restoring tested only in part", " · odtworzenie sprawdzone częściowo");
+    const icon = el("span", `status-icon status-${kind}`);
+    icon.appendChild(createIcon(kind, 18));
+    const summary = el(
+      "summary",
+      "row-link",
+      icon,
+      el("span", "row-text", el("span", "row-name", s.name), el("span", "row-status", status + proof)),
+      el("span", "row-time", s.machine),
+      el("span", "row-chevron", "›")
+    );
+    summary.dataset.resource = `backup:${s.id}`;
+    const box = el(
+      "details",
+      "backup",
+      summary,
+      ...s.sources.map((source) => el("div", "backup-source", s.sources.length > 1 || source.name !== s.name ? el("p", "impact-title", source.name) : "", el("ul", "rows", ...source.copies.map(copyLine))))
+    );
+    return keepOpen(box, s.id);
+  }
+
+  // Polling rebuilds the list, so an opened row opens again.
+  function keepOpen(box, id) {
+    box.open = state.openBackups.has(id);
+    box.addEventListener("toggle", () => state.openBackups[box.open ? "add" : "delete"](id));
+    return box;
+  }
+
+  // Services with nothing to say share one row, so the others stand out.
+  function healthyBackups(services) {
+    const icon = el("span", "status-icon status-ok");
+    icon.appendChild(createIcon("ok", 18));
+    const name = t(`Services with every copy fresh: ${services.length}`, `Usługi z kompletem świeżych kopii: ${services.length}`);
+    const summary = el("summary", "row-link", icon, el("span", "row-text", el("span", "row-name", name)), el("span", "row-time"), el("span", "row-chevron", "›"));
+    summary.dataset.resource = "backup:";
+    return keepOpen(el("details", "backup", summary, ...services.map(backupRow)), "");
+  }
+
+  function backupErrorText(error) {
+    switch (error) {
+      case "no_token":
+        return t("Khnum has no access token for the list.", "Khnum nie ma tokenu dostępu do listy.");
+      case "invalid_list":
+        return t("The list is incomplete.", "Lista jest niepełna.");
+      case "old_list":
+        return t("The source returns an old list.", "Źródło zwraca starą listę.");
+      default:
+        return `${explainOutcome(error)}.`;
+    }
+  }
+
+  function renderBackups(data) {
+    const b = data.backups;
+    els.backups.hidden = !b;
+    if (!b) return;
+    const c = b.counts;
+    const summary = [];
+    if (b.unknown) {
+      summary.push(b.read_at ? t("The current state is unknown. Below is the last one read ", "Nie wiem, jak jest teraz. Poniżej ostatni odczyt: ") : t("The list of backups was never read.", "Listy kopii jeszcze nie odczytano."));
+      if (b.read_at) summary.push(makeTimeEl(b.read_at, "ago-with-abs"), ".");
+      if (b.error) summary.push(` ${backupErrorText(b.error)}`);
+      summary.push(" ");
+    }
+    if (c.copies > 0) {
+      summary.push(
+        t(`Fresh: ${c.fresh} of ${c.copies} required copies.`, `Świeże: ${c.fresh} z ${c.copies} wymaganych kopii.`),
+        c.unproven > 0 ? t(` Restoring was never tested for ${c.unproven}.`, ` Bez żadnego próbnego odtworzenia: ${c.unproven}.`) : ""
+      );
+    }
+    els.backupsSummary.replaceChildren(...summary);
+    els.backupsList.hidden = b.services.length === 0;
+    const healthy = b.services.filter((s) => s.state === "ok");
+    els.backupsList.replaceChildren(...b.services.filter((s) => s.state !== "ok").map(backupRow), ...(healthy.length > 0 ? [healthyBackups(healthy)] : []));
+  }
+
   // Without a query the list shows the scope. A query searches every scope.
   function renderBrowse() {
     const all = [...state.resources.values()];
@@ -920,7 +1063,7 @@
   function renderDetails(data) {
     keepFocus(() => {
       if (state.selectedResource) {
-        for (const s of [els.attention, els.outside, els.expected, els.browse]) {
+        for (const s of [els.attention, els.outside, els.expected, els.backups, els.browse]) {
           s.hidden = true;
         }
         renderResource(data);
@@ -929,6 +1072,7 @@
       els.resource.hidden = true;
       renderAttention(data);
       renderExpected(data);
+      renderBackups(data);
       renderBrowse();
     });
   }
@@ -1144,6 +1288,7 @@
       unmonitored: data.unmonitored,
       resources: data.resources,
       incidents: data.incidents,
+      backups: data.backups && { ...data.backups, read_at: data.backups.unknown && data.backups.read_at, observed_at: "" },
       maintenance: data.maintenance,
     });
     if (sig !== state.lastSignature) {

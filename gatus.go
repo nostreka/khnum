@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -118,22 +119,30 @@ func fetchGatusFeed(ctx context.Context, feed GatusFeedSpec) ([]byte, string) {
 	if maxBytes <= 0 || maxBytes > maxGatusBody {
 		maxBytes = defaultGatusMaxBody
 	}
+	return fetchFeed(ctx, feed.URL, "", feed.timeoutDur, feed.allowedNets, maxBytes)
+}
+
+// fetchFeed reads one trusted JSON source without following redirects.
+func fetchFeed(ctx context.Context, source, bearer string, timeout time.Duration, allowed []netip.Prefix, maxBytes int) ([]byte, string) {
 	transport := newSafeTransport(ProbePolicy{
-		Timeout:      feed.timeoutDur,
-		AllowedCIDRs: feed.allowedNets,
+		Timeout:      timeout,
+		AllowedCIDRs: allowed,
 	})
 	defer transport.CloseIdleConnections()
 
 	client := http.Client{
-		Timeout:       feed.timeoutDur,
+		Timeout:       timeout,
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feed.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, "read_error"
 	}
 	req.Header.Set("Accept", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, errDisallowedAddress) {
