@@ -632,6 +632,16 @@ New disk observations expire after 24 hours or earlier at the shared
 observation limit. Pre-upgrade history and the latest check state are preserved. Cleanup runs at startup and hourly. Repeated and out-of-order
 reports cannot change a mean.
 
+To let another program, such as a dashboard, read these numbers, name a token
+file in the panel configuration as `"metrics_token_file": "/run/khnum/metrics-token"`.
+The token opens `GET /api/machines` and `GET /api/resources` and nothing else,
+also when people sign in through OIDC. Khnum reads the file for every request.
+`GET /api/machines` lists every machine under `filesystems` with its last
+report: `state`, `measured_at`, `valid_until`, CPU, memory, uptime and the
+space on each mount. Numbers stay after they expire, so compare `valid_until`
+with `now` before showing them as current. A machine without `measured_at`
+has not reported.
+
 Silence alone never proves a shutdown. Set `sleeps` on a machine that
 regularly sleeps. A sleep or shutdown hook can explicitly report the
 transition with `khnum disk -state sleeping -send FILE` or
