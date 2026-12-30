@@ -82,22 +82,25 @@ func runRunner(args []string) int {
 	alertsPath := fs.String("alerts", "", "optional local alert rules file")
 	path := fs.String("list", "", "trusted probe list to watch")
 	db := fs.String("db", "runner.db", "dedicated runner database")
-	origin := fs.String("panel", "", "HTTPS panel origin or loopback HTTP origin")
-	tokenFile := fs.String("token-file", "", "runner token file")
+	origin := fs.String("panel", "", "optional HTTPS panel origin or loopback HTTP origin")
+	tokenFile := fs.String("token-file", "", "runner token file (required with -panel)")
 	allowed := fs.String("allow", "", "comma-separated allowed destination CIDRs")
-	if fs.Parse(args) != nil || fs.NArg() != 0 || *path == "" || *allowed == "" || *tokenFile == "" || *db == "" {
+	if fs.Parse(args) != nil || fs.NArg() != 0 || *path == "" || *allowed == "" || *db == "" || (*origin == "") != (*tokenFile == "") {
 		fs.Usage()
 		return 2
 	}
-	u, err := url.Parse(*origin)
-	if !httpsOrigin(*origin) && !(err == nil && u.Scheme == "http" && isLoopbackHost(u.Hostname()) && *origin == "http://"+u.Host) {
-		log.Print("invalid panel origin")
-		return 2
-	}
-	token, err := loadCLIToken(*tokenFile)
-	if err != nil {
-		log.Print(err)
-		return 2
+	var token string
+	if *origin != "" {
+		u, err := url.Parse(*origin)
+		if !httpsOrigin(*origin) && !(err == nil && u.Scheme == "http" && isLoopbackHost(u.Hostname()) && *origin == "http://"+u.Host) {
+			log.Print("invalid panel origin")
+			return 2
+		}
+		token, err = loadCLIToken(*tokenFile)
+		if err != nil {
+			log.Print(err)
+			return 2
+		}
 	}
 	networks, err := parseCIDRList(strings.Split(*allowed, ","))
 	if err != nil {
@@ -206,7 +209,7 @@ func (r *runner) run(ctx context.Context, period time.Duration) error {
 			err = errors.New("changed probes require a different revision")
 		}
 		if err == nil && (active == nil || !bytes.Equal(active.data, next.data)) {
-			if err = writePrivateFile(r.loaded, next.data); err == nil {
+			if err = writeFileWithMode(r.loaded, next.data, 0o640); err == nil {
 				if stop != nil {
 					stop()
 					stop = nil
@@ -259,6 +262,10 @@ func (r *runner) serveGeneration(ctx context.Context, g *generation, period time
 	s.alerts = r.alerts
 	go func() { defer close(done); s.Run(ctx) }()
 	defer func() { <-done }()
+	if r.origin == "" {
+		<-ctx.Done()
+		return
+	}
 	for ctx.Err() == nil {
 		more, err := r.forward(ctx, g)
 		if err != nil && ctx.Err() == nil {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -259,5 +260,50 @@ func TestRunnerClockCorrection(t *testing.T) {
 	var count int
 	if err := panel.db.QueryRow("SELECT count(*) FROM observations").Scan(&count); err != nil || count != 2 {
 		t.Fatalf("panel received %d observations: %v", count, err)
+	}
+}
+
+func TestRunnerLocalModeAndLoadedFileMode(t *testing.T) {
+	if code := runRunner([]string{"-list", "x", "-allow", "127.0.0.1/32", "-panel", "https://example.org"}); code != 2 {
+		t.Fatalf("expected usage error when -token-file is missing, got %d", code)
+	}
+	if code := runRunner([]string{"-list", "x", "-allow", "127.0.0.1/32", "-token-file", "t"}); code != 2 {
+		t.Fatalf("expected usage error when -panel is missing, got %d", code)
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	dir := t.TempDir()
+	source := filepath.Join(dir, "probes.json")
+	dbPath := filepath.Join(dir, "runner.db")
+	list := fmt.Sprintf(`{"version":1,"runner":"wepwawet","revision":"sha256:1","checks":[{"id":"route/a","host":"node","installation":"main","check":"route/a","url":%q,"statuses":["204"],"timeout":"1s","interval":"40ms","valid_for":"1m"}]}`, target.URL)
+	if err := os.WriteFile(source, []byte(list), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := testProbeStore(t, dbPath)
+	r := runner{
+		source:  source,
+		loaded:  dbPath + ".loaded.json",
+		store:   store,
+		allowed: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.run(ctx, 20*time.Millisecond) }()
+	defer func() { cancel(); <-done }()
+
+	awaitProbe(t, func() bool {
+		states, err := store.AllStates(t.Context())
+		return err == nil && states["route/a"].LatestOutcome == "ok"
+	})
+	info, err := os.Stat(r.loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o640 {
+		t.Fatalf("loaded list mode = %04o, want 0640", mode)
 	}
 }
