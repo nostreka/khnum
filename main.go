@@ -38,6 +38,8 @@ type Config struct {
 func main() {
 	if len(os.Args) >= 2 {
 		switch os.Args[1] {
+		case "runner":
+			os.Exit(runRunner(os.Args[2:]))
 		case "serve":
 			os.Exit(runServe(os.Args[2:]))
 		case "recheck":
@@ -53,10 +55,11 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  khnum [-json] FILE")
-		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH] [-probe-list FILE -probe-token-file PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
+		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS -panel ORIGIN -token-file PATH [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
@@ -91,6 +94,8 @@ func main() {
 
 func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listPath := fs.String("probe-list", "", "trusted runner list file")
+	probeToken := fs.String("probe-token-file", "", "runner bearer token file")
 	configPath := fs.String("config", "", "path to trusted local panel config JSON")
 	dbPath := fs.String("db", "khnum.db", "path to SQLite database file")
 	remoteOrigin := fs.String("remote-origin", "", "serve only OIDC sessions behind this HTTPS origin")
@@ -101,7 +106,7 @@ func runServe(args []string) int {
 		return 2
 	}
 	if *configPath == "" || fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH] [-probe-list FILE -probe-token-file PATH]")
 		return 2
 	}
 	if err := validateLoopbackAddr(*listenAddr); err != nil {
@@ -113,7 +118,7 @@ func runServe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	cfg, err := ParsePanelConfig(data)
+	cfg, receiver, err := panelWithRunner(data, *listPath, *probeToken)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -132,6 +137,9 @@ func runServe(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if receiver != nil {
+		srv.mux.HandleFunc("POST /api/probes/v1", receiver.handle(store, srv.now))
 	}
 	if *remoteOrigin != "" {
 		if *tokenFile != "" || *readOnlyTokenFile != "" {
@@ -234,9 +242,11 @@ func runServe(args []string) int {
 	}
 }
 
-func writeTokenFile(path, token string) error {
+func writeTokenFile(path, token string) error { return writePrivateFile(path, []byte(token+"\n")) }
+
+func writePrivateFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".khnum-token-*")
+	tmp, err := os.CreateTemp(dir, ".khnum-*")
 	if err != nil {
 		return err
 	}
@@ -251,7 +261,7 @@ func writeTokenFile(path, token string) error {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := tmp.WriteString(token + "\n"); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}

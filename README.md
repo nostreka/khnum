@@ -178,6 +178,78 @@ Exit 1 from the single-check CLI also covers `read_error` and `body_too_large`.
 Exit 2 indicates a usage, configuration or output error. Diagnostics go to
 stderr.
 
+## Native HTTP and TCP checks
+
+Panel `checks` and standalone runners also accept the following definitions.
+Use `statuses` to accept any listed code or inclusive range. With no body
+condition, the response headers suffice (including a 204 or an expected 401).
+Redirects are evaluated in place. `expect_json` requires every named top-level
+scalar to match its trimmed string representation. It defaults to HTTP 200.
+Use either `expect_json` or the existing `expect` rule. Only names explicitly
+listed in `response_fields` are saved and exposed in the latest attempt,
+including on a mismatch. Choose non-sensitive fields. A TCP check connects
+and closes without sending application data. HTTP options do not apply to TCP.
+HTTPS verifies certificates with the system trust store. Install private CAs
+on the machine running the check.
+
+### Standalone runner
+
+Save this trusted local file as `probes.json` on both machines. For local
+panel checks alone, copy the entries into `checks` and include their IDs in
+a scope instead.
+
+```json
+{
+  "version": 1, "runner": "west", "revision": "r1",
+  "checks": [
+    {"id":"web", "host":"edge", "installation":"main", "check":"route",
+     "url":"https://www.example.org/", "statuses":["200-399","401"],
+     "timeout":"5s", "interval":"1m", "valid_for":"3m"},
+    {"id":"api", "host":"app", "installation":"main", "check":"health",
+     "url":"https://api.example.org/health",
+     "expect_json":{"db":"ok","queue":"ok"}, "response_fields":["db","queue"],
+     "timeout":"5s", "interval":"1m", "valid_for":"3m"},
+    {"id":"mail", "host":"mail", "installation":"main", "check":"listener",
+     "url":"tcp://mail.example.org:25",
+     "timeout":"5s", "interval":"1m", "valid_for":"3m"}
+  ]
+}
+```
+
+Provision the same dedicated random bearer token in a private `runner.token`
+file on each machine. Use separate databases. Replace the documentation
+networks below with the target networks. The panel config may be `{}` if
+only the generated `runner/west` scope is needed.
+
+```sh
+./khnum serve -config panel.json -db panel.db \
+  -probe-list probes.json -probe-token-file runner.token
+./khnum runner -list probes.json -db runner.db -token-file runner.token \
+  -allow 192.0.2.0/24,2001:db8::/32 -panel https://monitor.example.org
+```
+
+Use the HTTPS reverse proxy and remote origin described above for a remote
+panel. Plain HTTP is supported only on loopback. `POST /api/probes/v1` accepts
+one configured runner with its own token. The panel verifies the list revision
+and check definitions, derives targets and lifetimes locally, and never runs
+these probes itself. A panel token cannot submit results.
+
+Replace the list atomically with a new revision and restart the panel with
+the matching file. Give each check a unique stable ID. A v1 list holds up to
+1024 checks and may be empty. Per-check `allowed_cidrs` can narrow the runner
+allowlist. Every resolved address must be allowed. The runner checks the file
+every two seconds and saves the accepted list atomically in `<db>.loaded.json`
+(mode 0600). Compare its `runner` and `revision` with the requested values
+to confirm loading. Check process liveness and fresh observations separately.
+A missing or invalid update leaves the last good list active across restarts.
+
+During a panel outage the runner keeps measuring. It retries in order from
+SQLite, retaining original measurement times and skipping retired definitions.
+Retries cannot renew freshness or duplicate a measurement. Each database
+retains the latest 100,000 new observation rows across checks, trimming every
+256 inserts. Older undelivered results beyond that window expire. Existing
+history from before this upgrade and current check state are preserved.
+
 ## Poll Gatus status feeds
 
 A panel configuration can declare read-only Gatus `/api/v1/endpoints/statuses`

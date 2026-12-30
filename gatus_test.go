@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,14 +115,14 @@ func TestGatusStore(t *testing.T) {
 		t.Fatalf("stale: %+v", stale)
 	}
 	received = received.Add(time.Second)
-	if record(old, "duplicate_sample") != stale {
+	if !reflect.DeepEqual(record(old, "duplicate_sample"), stale) {
 		t.Fatal("refetch refreshed state")
 	}
 	fresh := record(`{"timestamp":"2026-01-01T12:00:00Z","success":true}`, "")
 	if fresh.ProblemOpen || fresh.LatestOutcome != "ok" {
 		t.Fatalf("fresh: %+v", fresh)
 	}
-	if record(`{"timestamp":"2026-01-01T11:59:59Z","success":false}`, "late_sample") != fresh {
+	if !reflect.DeepEqual(record(`{"timestamp":"2026-01-01T11:59:59Z","success":false}`, "late_sample"), fresh) {
 		t.Fatal("late failure replaced current state")
 	}
 }

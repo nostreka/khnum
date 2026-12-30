@@ -51,14 +51,7 @@ func NewRecheckManager(baseCtx context.Context, cfg *PanelConfig, store *Store, 
 		inFlight: make(map[string]*inFlightRecheck),
 	}
 	m.probe = func(ctx context.Context, spec CheckSpec) Observation {
-		policy := cfg.ProbePolicyFor(spec)
-		return observeWithPolicy(ctx, Config{
-			Target:   spec.Target,
-			URL:      spec.URL,
-			Expect:   spec.Expect,
-			Timeout:  spec.Timeout,
-			ValidFor: spec.ValidFor,
-		}, spec.validForDur, policy)
+		return observeCheck(ctx, spec, cfg.ProbePolicyFor(spec))
 	}
 	return m
 }
@@ -185,6 +178,7 @@ func (m *RecheckManager) run(spec CheckSpec, op RecheckOperation, authorize func
 		ValidFor:   spec.validForDur,
 		Status:     obs.Status,
 		Outcome:    obs.Outcome,
+		Fields:     obs.Fields,
 	})
 
 	finished := m.now().UTC()

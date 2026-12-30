@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,13 +23,14 @@ const (
 
 var errDisallowedAddress = errors.New("resolved target address is not allowed")
 
-// ProbePolicy configures DNS/IP verification, size caps and allowed response fields for HTTP checks.
+// ProbePolicy configures DNS/IP verification, size caps and allowed response fields for checks.
 type ProbePolicy struct {
 	Timeout        time.Duration
 	MaxBodyBytes   int
 	ResponseFields []string
 	AllowedCIDRs   []netip.Prefix
 	LookupIPAddr   func(ctx context.Context, host string) ([]net.IPAddr, error)
+	RootCAs        *x509.CertPool // nil uses the system roots
 }
 
 type Observation struct {
@@ -64,22 +67,21 @@ func observeWithContext(ctx context.Context, c Config, timeout, validFor time.Du
 }
 
 func observeWithPolicy(ctx context.Context, c Config, validFor time.Duration, policy ProbePolicy) Observation {
-	if policy.MaxBodyBytes <= 0 || policy.MaxBodyBytes > maxBody {
-		policy.MaxBodyBytes = maxBody
-	}
-	transport := newSafeTransport(policy)
-	defer transport.CloseIdleConnections()
-
-	client := http.Client{
-		Timeout:       policy.Timeout,
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := newProbeClient(policy)
+	defer client.CloseIdleConnections()
 	o := Observation{Target: c.Target, Source: c.URL, Started: time.Now().UTC()}
-	o.Status, o.Outcome, o.Fields = readHTTPPolicy(ctx, &client, c.URL, c.Expect, policy)
+	o.Status, o.Outcome, o.Fields = readHTTPPolicy(ctx, client, c.URL, c.Expect, policy)
 	o.Received = time.Now().UTC()
 	o.ValidUntil = o.Received.Add(validFor)
 	return o
+}
+
+func newProbeClient(policy ProbePolicy) *http.Client {
+	return &http.Client{
+		Timeout:       policy.Timeout,
+		Transport:     newSafeTransport(policy),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 func newSafeTransport(policy ProbePolicy) *http.Transport {
@@ -94,6 +96,7 @@ func newSafeTransport(policy ProbePolicy) *http.Transport {
 	return &http.Transport{
 		DisableKeepAlives: true,
 		Proxy:             nil,
+		TLSClientConfig:   &tls.Config{RootCAs: policy.RootCAs},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -189,51 +192,61 @@ func readHTTPContext(ctx context.Context, client *http.Client, source, expect st
 }
 
 func readHTTPPolicy(ctx context.Context, client *http.Client, source, expect string, policy ProbePolicy) (int, string, map[string]string) {
-	limit := policy.MaxBodyBytes
-	if limit <= 0 || limit > maxBody {
-		limit = maxBody
-	}
+	return readCheckHTTP(ctx, client, CheckSpec{URL: source, Expect: expect}, policy)
+}
+
+// getHTTP returns either a response or the outcome that explains why there is none.
+func getHTTP(ctx context.Context, client *http.Client, source string) (*http.Response, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return 0, "read_error", nil
+		return nil, "read_error"
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, failure(err), nil
+		return nil, failure(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, "unexpected_status", nil
+	return resp, ""
+}
+
+// readBody returns the bounded body, or a non-empty outcome when it cannot be used.
+func readBody(resp *http.Response, limit int) ([]byte, string) {
+	if limit <= 0 || limit > maxBody {
+		limit = maxBody
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		return resp.StatusCode, failure(err), nil
+		return nil, failure(err)
 	}
 	if len(body) > limit {
-		return resp.StatusCode, "body_too_large", nil
+		return nil, "body_too_large"
 	}
-	if len(policy.ResponseFields) == 0 {
-		if strings.TrimSpace(string(body)) != expect {
-			return resp.StatusCode, "unexpected_body", nil
-		}
-		return resp.StatusCode, "ok", nil
-	}
+	return body, ""
+}
 
-	fields, ok := extractAllowedResponseFields(body, policy.ResponseFields)
-	if !ok {
-		return resp.StatusCode, "unexpected_body", nil
+// matchBody compares the whole body with expect or, when response fields are
+// declared, the "status" field (otherwise the first declared field).
+func matchBody(body []byte, expect string, responseFields []string) (string, map[string]string) {
+	if len(responseFields) == 0 {
+		if strings.TrimSpace(string(body)) != expect {
+			return "unexpected_body", nil
+		}
+		return "ok", nil
 	}
-	expectKey := policy.ResponseFields[0]
-	for _, k := range policy.ResponseFields {
+	fields, ok := extractAllowedResponseFields(body, responseFields)
+	if !ok {
+		return "unexpected_body", nil
+	}
+	expectKey := responseFields[0]
+	for _, k := range responseFields {
 		if k == "status" {
 			expectKey = "status"
 			break
 		}
 	}
 	if val, present := fields[expectKey]; !present || val != expect {
-		return resp.StatusCode, "unexpected_body", fields
+		return "unexpected_body", fields
 	}
-	return resp.StatusCode, "ok", fields
+	return "ok", fields
 }
 
 func extractAllowedResponseFields(body []byte, allowed []string) (map[string]string, bool) {
