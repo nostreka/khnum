@@ -847,11 +847,14 @@
     const proof = el("span", "attention-meta");
     if (c.proven_at) {
       proof.append(t("Last successful restore test: ", "Ostatnie udane próbne odtworzenie: "), makeTimeEl(c.proven_at, "ago-with-abs"));
-    } else {
+    } else if (!c.restore_failed_at) {
       proof.append(t("Restoring was never tested", "Odtworzenia nigdy nie sprawdzono"));
     }
     if (c.restore_failed_at) {
-      proof.append(t(" · A later test failed ", " · Późniejsza próba się nie udała: "), makeTimeEl(c.restore_failed_at, "ago-with-abs"));
+      proof.append(
+        c.proven_at ? t(" · A later test failed ", " · Późniejsza próba się nie udała: ") : t("The restore test failed ", "Próbne odtworzenie się nie udało: "),
+        makeTimeEl(c.restore_failed_at, "ago-with-abs")
+      );
     }
     text.append(proof);
     const icon = el("span", `status-icon status-${kind}`);
@@ -870,8 +873,15 @@
       ok: ["ok", t("Fresh in every required place", "Świeża we wszystkich miejscach")],
     }[s.state];
     const unproven = copies.filter((c) => !c.proven_at).length;
+    const tested = copies.some((c) => c.proven_at || c.restore_failed_at);
     const proof =
-      unproven === 0 ? "" : unproven === copies.length ? t(" · restoring never tested", " · odtworzenia nigdy nie sprawdzono") : t(" · restoring tested only in part", " · odtworzenie sprawdzone częściowo");
+      unproven === 0
+        ? ""
+        : !tested
+        ? t(" · restoring never tested", " · odtworzenia nigdy nie sprawdzono")
+        : unproven === copies.length
+        ? t(" · no restore test succeeded", " · żadna próba odtworzenia się nie udała")
+        : t(" · restoring proven only in part", " · odtworzenie potwierdzone częściowo");
     const icon = el("span", `status-icon status-${kind}`);
     icon.appendChild(createIcon(kind, 18));
     const summary = el(
@@ -937,7 +947,7 @@
     if (c.copies > 0) {
       summary.push(
         t(`Fresh: ${c.fresh} of ${c.copies} required copies.`, `Świeże: ${c.fresh} z ${c.copies} wymaganych kopii.`),
-        c.unproven > 0 ? t(` Restoring was never tested for ${c.unproven}.`, ` Bez żadnego próbnego odtworzenia: ${c.unproven}.`) : ""
+        c.unproven > 0 ? t(` Without a successful restore test: ${c.unproven}.`, ` Bez udanego próbnego odtworzenia: ${c.unproven}.`) : ""
       );
     }
     els.backupsSummary.replaceChildren(...summary);

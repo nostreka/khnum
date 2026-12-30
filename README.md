@@ -264,11 +264,11 @@ The source lists every copy that must exist, also one that was never made:
 - A late copy makes the verdict `degraded`. A failed run beside a copy that is
   still fresh and a restore that was never tested are shown, but need no
   attention by themselves.
-- When the list cannot be read, is empty, incomplete or old, Khnum keeps the
-  last one and reports the state as unknown. It never calls a copy late
+- As soon as the list cannot be read, is empty, incomplete or old, Khnum keeps
+  the last one and reports the state as unknown. It never calls a copy late
   because the source is gone.
 - One message goes out per late copy, also across restarts, and another one
-  only after that copy recovered. Losing the source for longer than
+  only after that copy succeeded again and became late once more. Losing the source for longer than
   `overdue_after` is reported once as well. The mail server must offer STARTTLS.
 - `names` maps `deployment/unit`, `deployment`, `deployment/backup`, `source`,
   `target` and `destination` values to what people call them.

@@ -179,7 +179,7 @@ func (b *BackupsSpec) serviceName(c BackupCopy) string {
 type BackupsView struct {
 	ReadAt     *time.Time          `json:"read_at"`
 	ObservedAt *time.Time          `json:"observed_at"`
-	Unknown    bool                `json:"unknown"` // the list cannot be read or is old
+	Unknown    bool                `json:"unknown"` // the latest read failed or the list is old
 	Error      string              `json:"error,omitempty"`
 	Counts     BackupCounts        `json:"counts"`
 	Services   []BackupServiceView `json:"services"`
@@ -189,7 +189,7 @@ type BackupCounts struct {
 	Copies    int `json:"copies"`
 	Fresh     int `json:"fresh"`
 	Attention int `json:"attention"`
-	Unproven  int `json:"unproven"`
+	Unproven  int `json:"unproven"` // no restore test ever succeeded
 }
 
 type BackupServiceView struct {
@@ -230,7 +230,7 @@ func (b *BackupsSpec) unknownAfter() time.Duration { return 3 * b.intervalDur }
 // list. Later copies are unknown, so a lost source never turns a fresh copy overdue.
 func (b *BackupsSpec) EvaluateBackups(feed BackupFeedState, copies []BackupCopy, now time.Time) *BackupsView {
 	view := &BackupsView{ReadAt: timePtr(feed.ReadAt), ObservedAt: timePtr(feed.ObservedAt), Error: feed.Error, Services: []BackupServiceView{}}
-	view.Unknown = feed.ReadAt.IsZero() || now.Sub(feed.ReadAt) > b.unknownAfter()
+	view.Unknown = feed.Error != "" || now.Sub(feed.ObservedAt) > b.unknownAfter()
 	services := map[string]*BackupServiceView{}
 	sources := map[string]map[string]*BackupSourceView{}
 	for _, c := range copies {

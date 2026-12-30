@@ -159,6 +159,39 @@ func TestLateCopyIsReportedOnce(t *testing.T) {
 	b.wantMails(3)
 }
 
+// Catches: a gap that opened while the source was unreachable, hidden by the
+// notification about the gap before it.
+func TestNewGapAfterAnOutageIsReported(t *testing.T) {
+	b := newBackupBench(t)
+	b.copies = []BackupCopy{mailCopy("inbox", "far", backupStart)}
+	b.poll(27 * time.Hour)
+	b.wantMails(1)
+	b.failure = "timeout"
+	b.poll(28 * time.Hour)
+	b.failure = ""
+	b.copies = []BackupCopy{mailCopy("inbox", "far", backupStart.Add(30*time.Hour))} // succeeded unseen, late again
+	b.poll(75 * time.Hour)
+	b.poll(75*time.Hour + 5*time.Minute)
+	b.wantMails(2)
+	if !strings.Contains(b.mails[1].body, "2030-01-11 18:00 UTC") {
+		t.Fatalf("second gap:\n%s", b.mails[1].body)
+	}
+}
+
+// Catches: a first restore test that failed shown as never tested.
+func TestFirstRestoreTestThatFailed(t *testing.T) {
+	b := newBackupBench(t)
+	c := mailCopy("inbox", "far", backupStart)
+	c.LastReadbackAt, c.LastReadbackOutcome = backupStart, "failed"
+	b.copies = []BackupCopy{c}
+	b.poll(0)
+	view := b.view()
+	row := view.Services[0].Sources[0].Copies[0]
+	if row.ProvenAt != nil || row.RestoreFailedAt == nil || view.Counts.Unproven != 1 {
+		t.Fatalf("failed restore test: %+v %+v", row, view.Counts)
+	}
+}
+
 // Catches: a missing copy, a partial success, a failed run beside a fresh copy
 // and a missing restore proof shown as the same thing.
 func TestBackupStatesStayApart(t *testing.T) {
@@ -226,7 +259,16 @@ func TestLostBackupSourceIsUnknown(t *testing.T) {
 	}
 
 	b.copies = nil // an empty list is no proof that nothing is required
-	b.poll(10 * time.Minute)
+	b.poll(5 * time.Minute)
+	if view := b.view(); !view.Unknown || view.Error != "invalid_list" || view.Counts.Fresh != 1 {
+		t.Fatalf("the first bad reading after a good one: %+v", view)
+	}
+	b.copies = []BackupCopy{mailCopy("inbox", "near", backupStart)}
+	b.poll(6 * time.Minute)
+	b.now = b.now.Add(16 * time.Minute) // no poll finished since
+	if !b.view().Unknown {
+		t.Fatal("an old list still counts as current")
+	}
 	b.failure = "timeout"
 	b.poll(25 * time.Hour)
 	view := b.view()

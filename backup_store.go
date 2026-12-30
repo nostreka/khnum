@@ -34,8 +34,8 @@ func (s *Store) RecordBackupFailure(ctx context.Context, at time.Time, reason st
 }
 
 // RecordBackupList replaces the known list with a newer one. A copy keeps the
-// time it was first required and, while it lasts, the fact that somebody was
-// told about it. A copy no longer required is forgotten.
+// time it was first required and, until its next success, the fact that somebody
+// was told about it. A copy no longer required is forgotten.
 func (s *Store) RecordBackupList(ctx context.Context, at, observedAt time.Time, copies []BackupCopy) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -56,7 +56,11 @@ func (s *Store) RecordBackupList(ctx context.Context, at, observedAt time.Time, 
 	for _, c := range copies {
 		c.FirstSeenAt = at
 		if old, found := previous[c.id()]; found {
-			c.FirstSeenAt, c.NotifiedAt = old.FirstSeenAt, old.NotifiedAt
+			c.FirstSeenAt = old.FirstSeenAt
+			// A newer success ended the reported gap, even if nobody saw it fresh.
+			if !c.LastSuccessAt.After(old.LastSuccessAt) {
+				c.NotifiedAt = old.NotifiedAt
+			}
 		}
 		raw, err := json.Marshal(c)
 		if err != nil {
