@@ -28,8 +28,8 @@ func measureMount(mount string) MountReading {
 	mounts := parseMountinfo(string(table))
 	if openErr != nil {
 		reading.Outcome = mountNotMounted
-		for _, path := range mounts {
-			if path == mount {
+		for _, entry := range mounts {
+			if entry.mountPoint == mount {
 				reading.Outcome = mountUnmeasured
 			}
 		}
@@ -48,7 +48,8 @@ func measureMount(mount string) MountReading {
 	if id == "" {
 		return reading
 	}
-	if mounts[id] != mount {
+	entry, ok := mounts[id]
+	if !ok || entry.mountPoint != mount {
 		reading.Outcome = mountNotMounted
 		return reading
 	}
@@ -60,8 +61,14 @@ func measureMount(mount string) MountReading {
 	if unit == 0 {
 		unit = uint64(st.Bsize)
 	}
-	usage := &FilesystemUsage{TotalBytes: st.Blocks * unit, FreeBytes: st.Bfree * unit, AvailableBytes: st.Bavail * unit,
-		InodesTotal: st.Files, InodesFree: st.Ffree}
+	usage := &FilesystemUsage{
+		SharedSpace:    zfsSharedSpace(entry.fsType, entry.source),
+		TotalBytes:     st.Blocks * unit,
+		FreeBytes:      st.Bfree * unit,
+		AvailableBytes: st.Bavail * unit,
+		InodesTotal:    st.Files,
+		InodesFree:     st.Ffree,
+	}
 	if usage.InodesFree > usage.InodesTotal {
 		usage.InodesTotal, usage.InodesFree = 0, 0 // nonsense from some network filesystems
 	}
@@ -71,14 +78,32 @@ func measureMount(mount string) MountReading {
 	return reading
 }
 
-// parseMountinfo maps mount IDs to mount points.
-func parseMountinfo(table string) map[string]string {
+type mountEntry struct {
+	mountPoint string
+	fsType     string
+	source     string
+}
+
+// parseMountinfo maps mount IDs to mount points, filesystem types and sources.
+func parseMountinfo(table string) map[string]mountEntry {
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-	mounts := make(map[string]string)
+	mounts := make(map[string]mountEntry)
 	for line := range strings.Lines(table) {
-		if fields := strings.Fields(line); len(fields) > 4 {
-			mounts[fields[0]] = unescape.Replace(fields[4])
+		fields := strings.Fields(line)
+		if len(fields) <= 4 {
+			continue
 		}
+		entry := mountEntry{mountPoint: unescape.Replace(fields[4])}
+		for i := 6; i < len(fields); i++ {
+			if fields[i] == "-" {
+				if i+2 < len(fields) {
+					entry.fsType = unescape.Replace(fields[i+1])
+					entry.source = unescape.Replace(fields[i+2])
+				}
+				break
+			}
+		}
+		mounts[fields[0]] = entry
 	}
 	return mounts
 }

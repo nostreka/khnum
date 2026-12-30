@@ -41,6 +41,7 @@ type FilesystemsSpec struct {
 // root and Available does not. A filesystem without a fixed number of inodes
 // has zero InodesTotal.
 type FilesystemUsage struct {
+	SharedSpace    string `json:"shared_space,omitempty"`
 	TotalBytes     uint64 `json:"total_bytes"`
 	FreeBytes      uint64 `json:"free_bytes"`
 	AvailableBytes uint64 `json:"available_bytes"`
@@ -49,7 +50,7 @@ type FilesystemUsage struct {
 }
 
 func (u *FilesystemUsage) valid() bool {
-	return u != nil && u.TotalBytes > 0 && u.TotalBytes <= math.MaxInt64 && u.InodesTotal <= math.MaxInt64 &&
+	return u != nil && len(u.SharedSpace) <= 256 && u.TotalBytes > 0 && u.TotalBytes <= math.MaxInt64 && u.InodesTotal <= math.MaxInt64 &&
 		u.FreeBytes <= u.TotalBytes && u.AvailableBytes <= u.TotalBytes && u.InodesFree <= u.InodesTotal
 }
 
@@ -61,10 +62,11 @@ type MountReading struct {
 
 // FilesystemReport is what one installation says about its own mounts.
 type FilesystemReport struct {
-	Host         string         `json:"host"`
-	Installation string         `json:"installation"`
-	MeasuredAt   time.Time      `json:"measured_at"`
-	Filesystems  []MountReading `json:"filesystems"`
+	Resources    *ResourceReading `json:"resources,omitempty"`
+	Host         string           `json:"host"`
+	Installation string           `json:"installation"`
+	MeasuredAt   time.Time        `json:"measured_at"`
+	Filesystems  []MountReading   `json:"filesystems"`
 }
 
 // FilesystemReceipt says what the panel did with one reading.
@@ -162,6 +164,16 @@ func (f *FilesystemsSpec) samples(report FilesystemReport, received time.Time) (
 	if measuredAt.After(received) && measuredAt.Sub(received) <= maxClockSkew {
 		measuredAt = received
 	}
+	if report.Resources != nil && (!report.Resources.valid() || measuredAt.After(received)) {
+		return nil, fmt.Errorf("invalid resource reading or future timestamp")
+	}
+	transition := ""
+	if r := report.Resources; r != nil && (r.State == "sleeping" || r.State == "stopped") {
+		if len(report.Filesystems) > 0 {
+			return nil, fmt.Errorf("a power transition cannot include disk readings")
+		}
+		transition = r.State
+	}
 	readings := make(map[string]MountReading, len(report.Filesystems))
 	for _, r := range report.Filesystems {
 		if _, dup := readings[r.Mount]; dup {
@@ -186,6 +198,9 @@ func (f *FilesystemsSpec) samples(report FilesystemReport, received time.Time) (
 		r, found := readings[spec.mount]
 		if !found {
 			r.Outcome = mountUnmeasured
+			if transition != "" {
+				r.Outcome = transition
+			}
 		}
 		delete(readings, spec.mount)
 		out = append(out, Sample{CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
@@ -226,15 +241,35 @@ func (s *Server) handleFilesystemReport(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	tx, err := s.store.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeJSONError(w, 500, "could not start report")
+		return
+	}
+	defer tx.Rollback()
+	accepted := true
 	receipts := make([]FilesystemReceipt, 0, len(samples))
 	for _, sample := range samples {
-		result, err := s.store.RecordSample(r.Context(), sample)
+		result, err := recordSampleTx(r.Context(), tx, sample)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "could not record the report")
 			return
 		}
+		accepted = accepted && result.Accepted
 		receipts = append(receipts, FilesystemReceipt{Mount: sample.Target.Check, Accepted: result.Accepted,
 			RejectReason: result.RejectReason, ValidUntil: sample.MeasuredAt.Add(sample.ValidFor)})
+	}
+	if accepted {
+		// A legacy disk-only report also establishes contact after sleep.
+		var reading ResourceReading
+		if report.Resources != nil {
+			reading = *report.Resources
+		}
+		err = recordResources(r.Context(), tx, samples, reading)
+	}
+	if err != nil || tx.Commit() != nil {
+		writeJSONError(w, 500, "could not save report")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"filesystems": receipts})
 }
