@@ -434,6 +434,13 @@
     els.signinFooter.textContent = isLoopbackHostname(window.location.hostname)
       ? `Local panel · ${host}`
       : `Connected to ${host}`;
+    if (document.body.hasAttribute("data-remote")) {
+      $("signin-title").textContent = message || "Sign in to Khnum";
+      els.signinForm.hidden = true;
+      $("remote-login").hidden = false;
+      $("remote-login").focus();
+      return;
+    }
     if (message) {
       setTokenError(message);
     } else {

@@ -21,7 +21,8 @@ import (
 const sessionCookieName = "khnum_session"
 
 type sessionRecord struct {
-	createdAt  time.Time
+	access     string
+	expires    time.Time
 	actor      string
 	canRecheck bool
 }
@@ -32,8 +33,9 @@ type Principal struct {
 	CanRecheck bool
 }
 
-// Server serves the loopback-only health panel and authenticated JSON API.
+// Server serves the health panel and authenticated JSON API.
 type Server struct {
+	remote        *remoteAuth
 	cfg           *PanelConfig
 	store         *Store
 	rechecks      *RecheckManager
@@ -142,7 +144,22 @@ func (s *Server) routes() {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
-		if !isAllowedBrowserRequest(r) {
+		if s.remote != nil {
+			if !s.remote.allowed(r) {
+				writeJSONError(w, 403, "foreign browser request rejected")
+				return
+			}
+			if r.Method == http.MethodGet {
+				switch r.URL.Path {
+				case "/oidc/login":
+					s.remote.login(w, r)
+					return
+				case "/oidc/callback":
+					s.callback(w, r)
+					return
+				}
+			}
+		} else if !isAllowedBrowserRequest(r) {
 			writeJSONError(w, http.StatusForbidden, "foreign or cross-origin browser request rejected")
 			return
 		}
@@ -217,6 +234,13 @@ func (s *Server) matchToken(candidate string) (actor string, canRecheck bool, ok
 }
 
 func (s *Server) authenticate(r *http.Request) (Principal, bool) {
+	if s.remote != nil {
+		c, err := r.Cookie(remoteCookie)
+		if err != nil {
+			return Principal{}, false
+		}
+		return s.remotePrincipal(r.Context(), c.Value)
+	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		s.mu.RLock()
 		rec, ok := s.sessions[c.Value]
@@ -244,6 +268,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if s.remote != nil {
+		_, _ = io.WriteString(w, strings.Replace(string(indexHTML), "<body>", `<body data-remote>`, 1))
+		return
+	}
 	_, _ = w.Write(indexHTML)
 }
 
@@ -258,6 +286,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.remote != nil {
+		writeJSONError(w, 403, "OIDC sign-in required")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -301,7 +333,6 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.sessions[sid] = sessionRecord{
-		createdAt:  s.now(),
 		actor:      actor,
 		canRecheck: canRecheck,
 	}
@@ -326,19 +357,27 @@ func (s *Server) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+	name := sessionCookieName
+	if s.remote != nil {
+		name = remoteCookie
+	}
+	if c, err := r.Cookie(name); err == nil {
 		s.mu.Lock()
 		delete(s.sessions, c.Value)
 		s.mu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
+	if s.remote != nil {
+		setRemoteCookie(w, name, "", -1)
+	} else {
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
 	if strings.Contains(r.Header.Get("Accept"), "application/json") || strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
 		return
@@ -464,7 +503,15 @@ func (s *Server) handleAPITriggerRecheck(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	op, dedup, err := s.rechecks.Trigger(body.CheckID, principal.Actor)
+	var authorize func(context.Context) bool
+	if s.remote != nil {
+		cookie, _ := r.Cookie(remoteCookie) // authenticated above
+		authorize = func(ctx context.Context) bool {
+			p, ok := s.remotePrincipal(ctx, cookie.Value)
+			return ok && p.CanRecheck && p.Actor == principal.Actor
+		}
+	}
+	op, dedup, err := s.rechecks.Trigger(body.CheckID, principal.Actor, authorize)
 	if err != nil {
 		switch {
 		case errors.Is(err, errUnknownCheck):

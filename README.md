@@ -1,7 +1,7 @@
 # Khnum
 
 Khnum runs trusted, locally defined HTTP health checks from the CLI or through
-a loopback-only local panel backed by SQLite. It needs no external database,
+a panel backed by SQLite. Local use needs no external database,
 account or cloud service.
 
 ## Try it locally
@@ -105,10 +105,41 @@ four scopes:
   explained by sleep or maintenance reports `expected`. Nothing needs
   attention, but the scope is not `healthy` either.
 - **Loopback and browser protection**: `khnum serve` refuses non-loopback
-  listen addresses, requires a valid `HttpOnly; SameSite=Strict` session cookie
-  or `Authorization: Bearer` token, rejects foreign `Host`, `Origin` and
+  listen addresses. Local mode requires a valid `HttpOnly; SameSite=Strict` session cookie
+  or `Authorization: Bearer` token. It rejects foreign `Host`, `Origin` and
   cross-origin/same-site `Sec-Fetch-Site` requests, never follows redirects and
   never accepts target URLs from the browser or API.
+
+### Remote panel with Zitadel
+
+Keep the listener on loopback behind a trusted HTTPS reverse proxy. Preserve
+the original Host, serve the panel at the root of a dedicated origin, and
+exclude callback query strings, cookies and authorization headers from logs.
+Register a confidential web client with authorization code flow, PKCE (S256),
+client secret basic and the exact callback `https://panel.example.org/oidc/callback`.
+Use a dedicated project with role keys `read` and `recheck`.
+
+Set `KHNUM_ISSUER` (e.g. `https://id.example.org`), `KHNUM_CLIENT_ID`,
+`KHNUM_CLIENT_SECRET_FILE` (path to a protected file), `KHNUM_SUBJECT`
+(the allowed user's immutable subject) and `KHNUM_ORG_ID` (the organization
+granting roles). Use HTTPS origins without a trailing slash.
+
+```sh
+khnum serve -config examples/panel.json -remote-origin https://panel.example.org
+```
+
+Remote mode disables local tokens and uses a secure, HTTP-only session cookie.
+Every API request requires an active token with the `read` grant in Zitadel's
+introspection response. Starting a recheck also requires `recheck`, verified
+again immediately before the probe. A failed verification blocks access.
+Only operators with filesystem access can change sources via the trusted
+configuration file and restart. Neither role grants configuration access.
+
+Tokens stay in memory. History identifies the caller by OIDC subject.
+Sessions end at the earlier ID or access token expiry, at panel sign-out
+or on restart. Panel sign-out leaves the provider's SSO session intact.
+For emergency checks use `khnum -json examples/check.json` with a trusted
+check file on the host. This works independently of the server and Zitadel.
 
 ## Define a check
 
