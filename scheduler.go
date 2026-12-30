@@ -26,13 +26,7 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 		logger:     logger,
 		fetchGatus: fetchGatusFeed,
 		probe: func(ctx context.Context, spec CheckSpec) Sample {
-			obs := observeWithPolicy(ctx, Config{
-				Target:   spec.Target,
-				URL:      spec.URL,
-				Expect:   spec.Expect,
-				Timeout:  spec.Timeout,
-				ValidFor: spec.ValidFor,
-			}, spec.validForDur, cfg.ProbePolicyFor(spec))
+			obs := observeCheck(ctx, spec, cfg.ProbePolicyFor(spec))
 			return Sample{
 				CheckID:    spec.ID,
 				Target:     spec.Target,
@@ -43,16 +37,17 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 				ValidFor:   spec.validForDur,
 				Status:     obs.Status,
 				Outcome:    obs.Outcome,
+				Fields:     obs.Fields,
 			}
 		},
 	}
 }
 
-// Run starts one polling loop per declared HTTP check and Gatus feed and blocks until ctx is canceled.
+// Run starts one polling loop per declared local check and Gatus feed and blocks until ctx is canceled.
 func (s *Scheduler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, spec := range s.cfg.Checks {
-		if spec.fromGatus {
+		if spec.fromGatus || spec.runner != "" {
 			continue
 		}
 		spec := spec

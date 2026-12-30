@@ -15,6 +15,7 @@ import (
 // Sample represents one observation recorded for a declared check.
 // ValidUntil is always derived from MeasuredAt + ValidFor, never from ReceivedAt.
 type Sample struct {
+	Fields     map[string]string
 	CheckID    string
 	Target     Target
 	Source     string
@@ -34,6 +35,7 @@ type RecordResult struct {
 
 // CheckState holds the persisted latest state, last confirmed state, and open problem for a check.
 type CheckState struct {
+	LatestFields            map[string]string
 	CheckID                 string
 	Target                  Target
 	Source                  string
@@ -156,6 +158,10 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	if err := initProbeStorage(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.Exec(`UPDATE recheck_operations SET status = 'interrupted' WHERE status = 'running'`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("reconcile interrupted rechecks: %w", err)
@@ -224,6 +230,10 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		existing = nil
 	}
 
+	// A retry after a lost runner acknowledgement must not append another row.
+	if existing != nil && strings.HasPrefix(sample.Revision, "runner:") && !measuredAt.After(existing.LatestMeasuredAt) {
+		return RecordResult{RejectReason: "already_received"}, nil
+	}
 	existingInFuture := existing != nil && existing.LatestMeasuredAt.After(receivedAt)
 	if existing != nil && !existingInFuture {
 		// For Gatus-backed samples, a gap stores the poll time in LatestMeasuredAt while
@@ -273,6 +283,7 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		LatestValidUntil: validUntil,
 		LatestStatus:     sample.Status,
 		LatestOutcome:    sample.Outcome,
+		LatestFields:     sample.Fields,
 	}
 	if existing != nil {
 		next.LastConfirmedOutcome = existing.LastConfirmedOutcome
@@ -334,7 +345,7 @@ func loadCheckStateTx(ctx context.Context, q interface {
 		SELECT check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
 		FROM check_state WHERE check_id = ?`, checkID)
 	st, err := scanCheckState(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -348,6 +359,7 @@ func loadCheckStateTx(ctx context.Context, q interface {
 
 func scanCheckState(s interface{ Scan(...any) error }) (CheckState, error) {
 	var st CheckState
+	var fields string
 	var latestMeasured, latestReceived, latestValid string
 	var lastConfAt, lastConfValid string
 	var probOpen int
@@ -357,9 +369,12 @@ func scanCheckState(s interface{ Scan(...any) error }) (CheckState, error) {
 		&st.Source, &st.Revision,
 		&latestMeasured, &latestReceived, &latestValid, &st.LatestStatus, &st.LatestOutcome,
 		&st.LastConfirmedOutcome, &st.LastConfirmedStatus, &lastConfAt, &lastConfValid,
-		&probOpen, &st.ProblemOutcome, &st.ProblemStatus, &probOpened, &probLastSeen,
+		&probOpen, &st.ProblemOutcome, &st.ProblemStatus, &probOpened, &probLastSeen, &fields,
 	)
 	if err != nil {
+		return CheckState{}, err
+	}
+	if err := json.Unmarshal([]byte(fields), &st.LatestFields); err != nil {
 		return CheckState{}, err
 	}
 	if st.LatestMeasuredAt, err = parseTime(latestMeasured); err != nil {
@@ -392,13 +407,14 @@ func upsertCheckStateTx(ctx context.Context, tx *sql.Tx, st CheckState) error {
 	if st.ProblemOpen {
 		probOpen = 1
 	}
+	fields, _ := json.Marshal(st.LatestFields)
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO check_state (
 			check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(check_id) DO UPDATE SET
 			host=excluded.host,
 			installation=excluded.installation,
@@ -419,13 +435,13 @@ func upsertCheckStateTx(ctx context.Context, tx *sql.Tx, st CheckState) error {
 			problem_outcome=excluded.problem_outcome,
 			problem_status=excluded.problem_status,
 			problem_opened_at=excluded.problem_opened_at,
-			problem_last_seen_at=excluded.problem_last_seen_at`,
+			problem_last_seen_at=excluded.problem_last_seen_at, fields_json=excluded.fields_json`,
 		st.CheckID, st.Target.Host, st.Target.Installation, st.Target.Service, st.Target.Check,
 		st.Source, st.Revision,
 		formatTime(st.LatestMeasuredAt), formatTime(st.LatestReceivedAt), formatTime(st.LatestValidUntil),
 		st.LatestStatus, st.LatestOutcome,
 		st.LastConfirmedOutcome, st.LastConfirmedStatus, formatTime(st.LastConfirmedAt), formatTime(st.LastConfirmedValidUntil),
-		probOpen, st.ProblemOutcome, st.ProblemStatus, formatTime(st.ProblemOpenedAt), formatTime(st.ProblemLastSeenAt),
+		probOpen, st.ProblemOutcome, st.ProblemStatus, formatTime(st.ProblemOpenedAt), formatTime(st.ProblemLastSeenAt), string(fields),
 	)
 	return err
 }
@@ -435,16 +451,27 @@ func insertObservationTx(ctx context.Context, tx *sql.Tx, s Sample, measuredAt, 
 	if accepted {
 		acc = 1
 	}
-	_, err := tx.ExecContext(ctx, `
+	fields, _ := json.Marshal(s.Fields)
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO observations (
 			check_id, host, installation, service, check_name, source, revision,
-			measured_at, received_at, valid_until, http_status, outcome, accepted, reject_reason
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			measured_at, received_at, valid_until, http_status, outcome, accepted, reject_reason, fields_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.CheckID, s.Target.Host, s.Target.Installation, s.Target.Service, s.Target.Check,
 		s.Source, s.Revision,
 		formatTime(measuredAt), formatTime(receivedAt), formatTime(validUntil),
-		s.Status, s.Outcome, acc, reason,
+		s.Status, s.Outcome, acc, reason, string(fields),
 	)
+	if err != nil {
+		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	if id%256 == 0 {
+		_, err = tx.ExecContext(ctx, `DELETE FROM observations WHERE id > (SELECT preserved FROM probe_history) AND id <= ?`, id-historyLimit)
+	}
 	return err
 }
 
@@ -454,7 +481,7 @@ func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
 		SELECT check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
 		FROM check_state`)
 	if err != nil {
 		return nil, err
@@ -518,11 +545,12 @@ type OverviewCounts struct {
 }
 
 type AttemptView struct {
-	Outcome    string    `json:"outcome"`
-	HTTPStatus int       `json:"http_status,omitempty"`
-	MeasuredAt time.Time `json:"measured_at"`
-	ReceivedAt time.Time `json:"received_at"`
-	ValidUntil time.Time `json:"valid_until"`
+	Fields     map[string]string `json:"fields,omitempty"`
+	Outcome    string            `json:"outcome"`
+	HTTPStatus int               `json:"http_status,omitempty"`
+	MeasuredAt time.Time         `json:"measured_at"`
+	ReceivedAt time.Time         `json:"received_at"`
+	ValidUntil time.Time         `json:"valid_until"`
 }
 
 type ConfirmedView struct {
@@ -539,6 +567,7 @@ type ProblemView struct {
 }
 
 type CheckView struct {
+	Runner        string         `json:"runner,omitempty"`
 	ID            string         `json:"id"`
 	Target        Target         `json:"target"`
 	Source        string         `json:"source"`
@@ -570,7 +599,8 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		Target:      spec.Target,
 		Source:      spec.URL,
 		Resource:    spec.resource,
-		Recheckable: !spec.fromGatus,
+		Recheckable: !spec.fromGatus && spec.runner == "",
+		Runner:      spec.runner,
 	}
 	if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
 		cv.Gap = strPtr("never_observed")
@@ -578,6 +608,7 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 	}
 
 	cv.Latest = &AttemptView{
+		Fields:     st.LatestFields,
 		Outcome:    st.LatestOutcome,
 		HTTPStatus: st.LatestStatus,
 		MeasuredAt: st.LatestMeasuredAt.UTC(),

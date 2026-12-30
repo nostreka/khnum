@@ -95,19 +95,21 @@ type UnmonitoredItem struct {
 	Reason       string `json:"reason"`
 }
 
-// CheckSpec declares one trusted local HTTP check with a polling interval.
+// CheckSpec declares one trusted local HTTP or TCP check with a polling interval.
 // Without a service it checks the machine itself.
 type CheckSpec struct {
 	ID string `json:"id,omitempty"`
 	Target
-	URL            string   `json:"url"`
-	Expect         string   `json:"expect"`
-	ResponseFields []string `json:"response_fields,omitempty"`
-	AllowedCIDRs   []string `json:"allowed_cidrs,omitempty"`
-	MaxBodyBytes   int      `json:"max_body_bytes,omitempty"`
-	Timeout        string   `json:"timeout"`
-	Interval       string   `json:"interval"`
-	ValidFor       string   `json:"valid_for"`
+	URL            string            `json:"url"` // http://, https:// or tcp://host:port
+	Expect         string            `json:"expect,omitempty"`
+	Statuses       []string          `json:"statuses,omitempty"`    // accepted codes or ranges, e.g. "204", "200-399"
+	ExpectJSON     map[string]string `json:"expect_json,omitempty"` // top-level scalars that must all match
+	ResponseFields []string          `json:"response_fields,omitempty"`
+	AllowedCIDRs   []string          `json:"allowed_cidrs,omitempty"`
+	MaxBodyBytes   int               `json:"max_body_bytes,omitempty"`
+	Timeout        string            `json:"timeout"`
+	Interval       string            `json:"interval"`
+	ValidFor       string            `json:"valid_for"`
 
 	timeoutDur  time.Duration
 	intervalDur time.Duration
@@ -116,17 +118,32 @@ type CheckSpec struct {
 	revision    string
 	resource    string
 	fromGatus   bool
+	runner      string
 }
 
 func validateCheckFields(t Target, rawURL, expect, timeoutStr, validForStr string) (time.Duration, time.Duration, error) {
-	for _, v := range []string{t.Host, t.Installation, t.Check, expect} {
-		if strings.TrimSpace(v) == "" {
-			return 0, 0, fmt.Errorf("host, installation, check and expect are required")
-		}
+	if strings.TrimSpace(expect) == "" {
+		return 0, 0, fmt.Errorf("expect is required")
 	}
+	if err := validateHTTPURL(rawURL); err != nil {
+		return 0, 0, err
+	}
+	return validateCheckCommon(t, expect, timeoutStr, validForStr)
+}
+
+func validateHTTPURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return 0, 0, fmt.Errorf("expected an HTTP(S) URL without credentials, query or fragment")
+		return fmt.Errorf("expected an HTTP(S) URL without credentials, query or fragment")
+	}
+	return nil
+}
+
+func validateCheckCommon(t Target, expect, timeoutStr, validForStr string) (time.Duration, time.Duration, error) {
+	for _, v := range []string{t.Host, t.Installation, t.Check} {
+		if strings.TrimSpace(v) == "" {
+			return 0, 0, fmt.Errorf("host, installation and check are required")
+		}
 	}
 	timeout, _ := time.ParseDuration(timeoutStr)
 	validFor, _ := time.ParseDuration(validForStr)
@@ -141,11 +158,24 @@ func validateCheckFields(t Target, rawURL, expect, timeoutStr, validForStr strin
 
 // ParsePanelConfig validates a trusted local panel configuration file.
 func ParsePanelConfig(data []byte) (*PanelConfig, error) {
+	return parsePanelConfig(data, nil)
+}
+
+func parsePanelConfig(data []byte, list *probeList) (*PanelConfig, error) {
 	var cfg PanelConfig
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF {
 		return nil, fmt.Errorf("expected one JSON panel config with known fields")
+	}
+	if list != nil {
+		scope := ScopeSpec{ID: "runner/" + list.Runner, Name: list.Runner}
+		for _, c := range list.Checks {
+			c.runner = list.Runner
+			cfg.Checks = append(cfg.Checks, c)
+			scope.Checks = append(scope.Checks, c.ID)
+		}
+		cfg.Scopes = append(cfg.Scopes, scope)
 	}
 	if cfg.Language == "" {
 		cfg.Language = "en"
@@ -178,7 +208,7 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 	cfg.checkIndex = make(map[string]CheckSpec, len(cfg.Checks))
 	for i := range cfg.Checks {
 		c := &cfg.Checks[i]
-		timeout, validFor, err := validateCheckFields(c.Target, c.URL, c.Expect, c.Timeout, c.ValidFor)
+		timeout, validFor, err := validateCheckSpec(*c)
 		if err != nil {
 			return nil, fmt.Errorf("check[%d]: %w", i, err)
 		}
@@ -212,12 +242,19 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		c.validForDur = validFor
 		c.allowedNets = allowedNets
 		canon, _ := json.Marshal(struct {
-			Target         Target   `json:"target"`
-			URL            string   `json:"url"`
-			Expect         string   `json:"expect"`
-			ResponseFields []string `json:"response_fields,omitempty"`
-		}{Target: c.Target, URL: c.URL, Expect: c.Expect, ResponseFields: c.ResponseFields})
+			Target         Target            `json:"target"`
+			URL            string            `json:"url"`
+			Expect         string            `json:"expect"`
+			ResponseFields []string          `json:"response_fields,omitempty"`
+			Statuses       []string          `json:"statuses,omitempty"`
+			ExpectJSON     map[string]string `json:"expect_json,omitempty"`
+		}{Target: c.Target, URL: c.URL, Expect: c.Expect, ResponseFields: c.ResponseFields, Statuses: c.Statuses, ExpectJSON: c.ExpectJSON})
 		c.revision = fmt.Sprintf("%x", sha256.Sum256(canon))
+		if c.runner != "" {
+			// Include all settings so queued results cannot acquire a different lifetime.
+			definition, _ := json.Marshal(c)
+			c.revision = fmt.Sprintf("runner:%q:%x", c.runner, sha256.Sum256(definition))
+		}
 		cfg.checkIndex[c.ID] = *c
 	}
 
