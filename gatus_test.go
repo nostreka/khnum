@@ -1,6 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -117,5 +123,164 @@ func TestGatusStore(t *testing.T) {
 	}
 	if record(`{"timestamp":"2026-01-01T11:59:59Z","success":false}`, "late_sample") != fresh {
 		t.Fatal("late failure replaced current state")
+	}
+}
+
+func TestGatusFeedConfigValidation(t *testing.T) {
+	valid := `{
+		"scopes": [{"id": "s", "name": "S", "checks": ["web-gatus"]}],
+		"checks": [],
+		"gatus_feeds": [{
+			"url": "https://monitor.example.org/api/v1/endpoints/statuses",
+			"timeout": "5s",
+			"interval": "1m",
+			"bindings": [{
+				"id": "web-gatus",
+				"key": "apps_web",
+				"host": "edge-01",
+				"installation": "edge-01-a",
+				"service": "web",
+				"check": "gatus",
+				"valid_for": "3m"
+			}]
+		}]
+	}`
+	cfg, err := ParsePanelConfig([]byte(valid))
+	if err != nil {
+		t.Fatalf("valid config failed: %v", err)
+	}
+	spec, ok := cfg.Check("web-gatus")
+	if !ok || !spec.fromGatus || spec.revision != "gatus:apps_web" {
+		t.Fatalf("unexpected spec: %+v ok=%v", spec, ok)
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"query in url", `{"scopes":[{"id":"s","name":"S","checks":["w"]}],"checks":[],"gatus_feeds":[{"url":"https://monitor.example.org/api?x=1","timeout":"5s","interval":"1m","bindings":[{"id":"w","key":"k","host":"h","installation":"i","service":"svc","check":"c","valid_for":"3m"}]}]}`},
+		{"empty bindings", `{"scopes":[{"id":"s","name":"S","checks":[]}],"checks":[],"gatus_feeds":[{"url":"https://monitor.example.org/api","timeout":"5s","interval":"1m","bindings":[]}]}`},
+		{"duplicate key", `{"scopes":[{"id":"s","name":"S","checks":["a","b"]}],"checks":[],"gatus_feeds":[{"url":"https://monitor.example.org/api","timeout":"5s","interval":"1m","bindings":[{"id":"a","key":"k","host":"h1","installation":"i1","service":"s1","check":"c","valid_for":"3m"},{"id":"b","key":"k","host":"h2","installation":"i2","service":"s2","check":"c","valid_for":"3m"}]}]}`},
+		{"duplicate check id with http check", `{"scopes":[{"id":"s","name":"S","checks":["dup"]}],"checks":[{"id":"dup","host":"h1","installation":"i1","service":"s1","check":"http","url":"https://app.example.org/health","expect":"ok","timeout":"1s","interval":"1m","valid_for":"3m"}],"gatus_feeds":[{"url":"https://monitor.example.org/api","timeout":"5s","interval":"1m","bindings":[{"id":"dup","key":"k","host":"h2","installation":"i2","service":"s2","check":"gatus","valid_for":"3m"}]}]}`},
+		{"oversized max_body_bytes", `{"scopes":[{"id":"s","name":"S","checks":["w"]}],"checks":[],"gatus_feeds":[{"url":"https://monitor.example.org/api","timeout":"5s","interval":"1m","max_body_bytes":99999999,"bindings":[{"id":"w","key":"k","host":"h","installation":"i","service":"svc","check":"c","valid_for":"3m"}]}]}`},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParsePanelConfig([]byte(tc.raw)); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestGatusFeedSchedulerAndOverview(t *testing.T) {
+	measuredWeb := time.Now().UTC().Add(-20 * time.Second).Truncate(time.Second)
+	measuredDisk := time.Now().UTC().Add(-40 * time.Second).Truncate(time.Second)
+
+	var failFeed atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failFeed.Load() {
+			http.Error(w, "upstream down", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[
+			{"key":"apps_web","results":[{"timestamp":%q,"success":true,"status":200}]},
+			{"key":"hosts_storage","results":[{"timestamp":%q,"success":false}]}
+		]`, measuredWeb.Format(time.RFC3339), measuredDisk.Format(time.RFC3339))
+	}))
+	defer ts.Close()
+
+	rawCfg := fmt.Sprintf(`{
+		"scopes": [{"id": "pilot", "name": "Pilot", "checks": ["web-gatus", "disk-gatus", "missing-gatus"]}],
+		"checks": [],
+		"gatus_feeds": [{
+			"url": %q,
+			"timeout": "2s",
+			"interval": "1m",
+			"bindings": [
+				{"id": "web-gatus", "key": "apps_web", "host": "edge-01", "installation": "edge-01-a", "service": "web", "check": "gatus", "valid_for": "3m"},
+				{"id": "disk-gatus", "key": "hosts_storage", "host": "db-01", "installation": "db-01-a", "service": "storage", "check": "disks", "valid_for": "15m"},
+				{"id": "missing-gatus", "key": "apps_missing", "host": "edge-02", "installation": "edge-02-a", "service": "worker", "check": "gatus", "valid_for": "3m"}
+			]
+		}]
+	}`, ts.URL)
+
+	cfg, err := ParsePanelConfig([]byte(rawCfg))
+	if err != nil {
+		t.Fatalf("ParsePanelConfig: %v", err)
+	}
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	sched := NewScheduler(cfg, store, nil)
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+
+	srv, err := NewServer(cfg, store, "test-token", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	getOverview := func() ScopeOverview {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090/api/overview?scope=pilot", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("overview status %d: %s", rec.Code, rec.Body.String())
+		}
+		var ov ScopeOverview
+		if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		return ov
+	}
+
+	ov := getOverview()
+	if ov.Verdict != "degraded" || ov.Counts.Required != 3 || ov.Counts.Problems != 1 || ov.Counts.Gaps != 1 {
+		t.Fatalf("unexpected overview counts/verdict: %+v", ov.Counts)
+	}
+	byID := map[string]CheckView{}
+	for _, c := range ov.Checks {
+		byID[c.ID] = c
+	}
+	web := byID["web-gatus"]
+	if web.Recheckable || web.Gap != nil || web.Latest == nil || web.Latest.Outcome != "ok" || web.Latest.HTTPStatus != 200 || !web.Latest.MeasuredAt.Equal(measuredWeb) {
+		t.Fatalf("unexpected web-gatus view: %+v", web)
+	}
+	disk := byID["disk-gatus"]
+	if disk.Recheckable || disk.Problem == nil || disk.Problem.Outcome != "gatus_failed" || !disk.Latest.MeasuredAt.Equal(measuredDisk) {
+		t.Fatalf("unexpected disk-gatus view: %+v", disk)
+	}
+	missing := byID["missing-gatus"]
+	if missing.Gap == nil || *missing.Gap != "unreachable" || missing.Latest == nil || missing.Latest.Outcome != "gatus_missing_endpoint" {
+		t.Fatalf("unexpected missing-gatus view: %+v", missing)
+	}
+
+	// On-demand recheck must be rejected for read-only Gatus checks.
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8090/api/rechecks", bytes.NewBufferString(`{"check_id":"web-gatus"}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for Gatus recheck, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Feed outage marks checks unreachable while preserving last confirmed failure.
+	failFeed.Store(true)
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+	ov2 := getOverview()
+	byID2 := map[string]CheckView{}
+	for _, c := range ov2.Checks {
+		byID2[c.ID] = c
+	}
+	disk2 := byID2["disk-gatus"]
+	if disk2.Gap == nil || *disk2.Gap != "unreachable" || disk2.Problem == nil || disk2.Problem.Outcome != "gatus_failed" || disk2.LastConfirmed == nil || disk2.LastConfirmed.Outcome != "gatus_failed" {
+		t.Fatalf("feed outage lost last confirmed failure: %+v", disk2)
 	}
 }

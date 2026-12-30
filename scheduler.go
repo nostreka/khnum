@@ -7,12 +7,13 @@ import (
 	"time"
 )
 
-// Scheduler periodically executes trusted local checks and records their samples in SQLite.
+// Scheduler periodically executes trusted local checks and Gatus feed polls, recording samples in SQLite.
 type Scheduler struct {
-	cfg    *PanelConfig
-	store  *Store
-	probe  func(ctx context.Context, spec CheckSpec) Sample
-	logger *log.Logger
+	cfg        *PanelConfig
+	store      *Store
+	probe      func(ctx context.Context, spec CheckSpec) Sample
+	fetchGatus func(ctx context.Context, feed GatusFeedSpec) ([]byte, string)
+	logger     *log.Logger
 }
 
 func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler {
@@ -20,9 +21,10 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 		logger = log.Default()
 	}
 	return &Scheduler{
-		cfg:    cfg,
-		store:  store,
-		logger: logger,
+		cfg:        cfg,
+		store:      store,
+		logger:     logger,
+		fetchGatus: fetchGatusFeed,
 		probe: func(ctx context.Context, spec CheckSpec) Sample {
 			obs := observeWithPolicy(ctx, Config{
 				Target:   spec.Target,
@@ -46,10 +48,13 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 	}
 }
 
-// Run starts one polling loop per declared check and blocks until ctx is canceled.
+// Run starts one polling loop per declared HTTP check and Gatus feed and blocks until ctx is canceled.
 func (s *Scheduler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, spec := range s.cfg.Checks {
+		if spec.fromGatus {
+			continue
+		}
 		spec := spec
 		wg.Add(1)
 		go func() {
@@ -57,7 +62,77 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.runCheckLoop(ctx, spec)
 		}()
 	}
+	for _, feed := range s.cfg.GatusFeeds {
+		feed := feed
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.runGatusLoop(ctx, feed)
+		}()
+	}
 	wg.Wait()
+}
+
+func (s *Scheduler) runGatusLoop(ctx context.Context, feed GatusFeedSpec) {
+	s.runGatusOnce(ctx, feed)
+	ticker := time.NewTicker(feed.intervalDur)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runGatusOnce(ctx, feed)
+		}
+	}
+}
+
+func (s *Scheduler) runGatusOnce(ctx context.Context, feed GatusFeedSpec) {
+	data, errOutcome := s.fetchGatus(ctx, feed)
+	if ctx.Err() != nil {
+		return
+	}
+	received := time.Now().UTC()
+	recordGap := func(b GatusBinding, outcome string) {
+		sample := Sample{
+			CheckID:    b.CheckID,
+			Target:     b.Target,
+			Source:     feed.URL,
+			Revision:   "gatus:" + b.Key,
+			MeasuredAt: received,
+			ReceivedAt: received,
+			ValidFor:   b.ValidFor,
+			Outcome:    outcome,
+		}
+		if _, err := s.store.RecordSample(ctx, sample); err != nil {
+			s.logger.Printf("record gatus gap %s: %v", b.CheckID, err)
+		}
+	}
+	if errOutcome != "" {
+		for _, b := range feed.bindings {
+			recordGap(b, errOutcome)
+		}
+		return
+	}
+	readings, err := ReadGatus(data, feed.URL, received, feed.bindings)
+	if err != nil {
+		s.logger.Printf("read gatus feed %s: %v", feed.URL, err)
+		for _, b := range feed.bindings {
+			recordGap(b, "read_error")
+		}
+		return
+	}
+	for _, r := range readings {
+		if r.Sample != nil {
+			if _, err := s.store.RecordSample(ctx, *r.Sample); err != nil {
+				s.logger.Printf("record gatus sample %s: %v", r.Binding.CheckID, err)
+			}
+			continue
+		}
+		if r.Gap != "" {
+			recordGap(r.Binding, "gatus_"+r.Gap)
+		}
+	}
 }
 
 func (s *Scheduler) runCheckLoop(ctx context.Context, spec CheckSpec) {

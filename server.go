@@ -516,6 +516,8 @@ func (s *Server) handleAPITriggerRecheck(w http.ResponseWriter, r *http.Request)
 		switch {
 		case errors.Is(err, errUnknownCheck):
 			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, errCheckNotRecheckable):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, errTooManyRechecks):
 			writeJSONError(w, http.StatusTooManyRequests, err.Error())
 		default:

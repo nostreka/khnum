@@ -527,6 +527,7 @@ type CheckView struct {
 	Problem       *ProblemView   `json:"problem"`
 
 	Resource       string        `json:"resource"`
+	Recheckable    bool          `json:"recheckable"`
 	Expected       *ExpectedView `json:"expected"`
 	NeedsAttention bool          `json:"needs_attention"`
 
@@ -544,10 +545,11 @@ func strPtr(v string) *string {
 // viewCheck describes the stored state of one check at time `now`.
 func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckView {
 	cv := &CheckView{
-		ID:       spec.ID,
-		Target:   spec.Target,
-		Source:   spec.URL,
-		Resource: spec.resource,
+		ID:          spec.ID,
+		Target:      spec.Target,
+		Source:      spec.URL,
+		Resource:    spec.resource,
+		Recheckable: !spec.fromGatus,
 	}
 	if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
 		cv.Gap = strPtr("never_observed")

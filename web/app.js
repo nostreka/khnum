@@ -300,6 +300,16 @@
         return "Resolved target address is not allowed";
       case "read_error":
         return "Could not read from the source";
+      case "gatus_failed":
+        return "Gatus reported a failed check without a specific cause";
+      case "gatus_missing_endpoint":
+        return "Gatus endpoint is missing from the status feed";
+      case "gatus_no_results":
+        return "Gatus endpoint has no recorded results yet";
+      case "gatus_invalid_result":
+        return "Gatus returned an incomplete result";
+      case "gatus_ambiguous_result":
+        return "Gatus returned conflicting results at the same timestamp";
       default:
         return "No result recorded yet";
     }
@@ -679,7 +689,7 @@
 
   function buildCheckDetails(ch) {
     const box = el("div", "check-details");
-    box.appendChild(el("div", "check-details-title", el("span", "check-primary", ch.target.check), ...checkBadges(ch), makeRecheckButton(ch.id)));
+    box.appendChild(el("div", "check-details-title", el("span", "check-primary", ch.target.check), ...checkBadges(ch), makeRecheckButton(ch.id, ch.recheckable !== false)));
 
     if (ch.problem) {
       box.appendChild(
@@ -1043,7 +1053,7 @@
     const tdAction = document.createElement("td");
     tdAction.setAttribute("role", "cell");
     tdAction.dataset.label = "Action";
-    tdAction.appendChild(makeRecheckButton(ch.id));
+    tdAction.appendChild(makeRecheckButton(ch.id, ch.recheckable !== false));
 
     tr.append(tdCheck, tdStatus, tdLatest, tdValid, tdConf, tdAction);
     return tr;
@@ -1054,17 +1064,28 @@
     return state.rechecks.some((op) => op.check_id === checkId && op.status === "running");
   }
 
-  function makeRecheckButton(checkId) {
+  function makeRecheckButton(checkId, recheckable = true) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn btn-secondary btn-sm recheck-btn";
     btn.dataset.checkId = checkId;
+    btn.dataset.recheckable = recheckable ? "true" : "false";
     applyRecheckButtonState(btn, checkId);
-    btn.addEventListener("click", () => triggerRecheck(checkId));
+    btn.addEventListener("click", () => {
+      if (btn.dataset.recheckable !== "false") {
+        triggerRecheck(checkId);
+      }
+    });
     return btn;
   }
 
   function applyRecheckButtonState(btn, checkId) {
+    if (btn.dataset.recheckable === "false") {
+      btn.disabled = true;
+      btn.textContent = "Read-only";
+      btn.title = "Read-only feed check cannot be rechecked on demand.";
+      return;
+    }
     if (!state.canRecheck) {
       btn.disabled = true;
       btn.textContent = "Recheck";

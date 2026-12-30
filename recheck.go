@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	errUnknownCheck    = errors.New("unknown check")
-	errTooManyRechecks = errors.New("too many concurrent rechecks")
+	errUnknownCheck        = errors.New("unknown check")
+	errCheckNotRecheckable = errors.New("check does not support on-demand recheck")
+	errTooManyRechecks     = errors.New("too many concurrent rechecks")
 )
 
 type inFlightRecheck struct {
@@ -78,6 +79,9 @@ func (m *RecheckManager) Trigger(checkID, initiator string, authorize func(conte
 	spec, ok := m.cfg.Check(checkID)
 	if !ok {
 		return RecheckOperation{}, false, fmt.Errorf("%w %q", errUnknownCheck, checkID)
+	}
+	if spec.fromGatus {
+		return RecheckOperation{}, false, fmt.Errorf("%w %q", errCheckNotRecheckable, checkID)
 	}
 	if initiator == "" {
 		return RecheckOperation{}, false, fmt.Errorf("initiator is required")

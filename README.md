@@ -177,18 +177,41 @@ Exit 1 from the single-check CLI also covers `read_error` and `body_too_large`.
 Exit 2 indicates a usage, configuration or output error. Diagnostics go to
 stderr.
 
-## Test Gatus snapshots offline
+## Poll Gatus status feeds
 
-Run `go test -run Gatus -v .` to exercise the sample adapter without a running
-Gatus instance. The CLI and scheduler still run local HTTP checks only.
+A panel configuration can declare read-only Gatus `/api/v1/endpoints/statuses`
+feeds under `gatus_feeds`. Each binding maps an exact Gatus endpoint `key` to a
+check ID, target (`host`, `installation`, `service`, `check`), and `valid_for`
+duration, and can be listed in any scope's `checks`:
 
-`ReadGatus` takes a JSON array from `/api/v1/endpoints/statuses`, a public
-source identifier, the receipt time and explicit bindings. Each endpoint key
-maps to one check ID and one host, installation, service and check tuple.
-The newest result by source timestamp determines the sample. A failed check
-without details reports `gatus_failed` without guessing a cause. Missing
-endpoints, empty histories and incomplete results produce gaps. Only samples
-go to `RecordSample`, so fetching a snapshot again cannot renew a result.
+```json
+"gatus_feeds": [
+  {
+    "url": "https://monitor.example.org/api/v1/endpoints/statuses",
+    "timeout": "5s",
+    "interval": "1m",
+    "bindings": [
+      {
+        "id": "web-gatus",
+        "key": "apps_web",
+        "host": "edge-01",
+        "installation": "edge-01-a",
+        "service": "web",
+        "check": "gatus",
+        "valid_for": "3m"
+      }
+    ]
+  }
+]
+```
+
+The newest result by source timestamp determines the sample; re-fetching the
+same snapshot never renews `valid_for`. A failed check without details reports
+`gatus_failed` without guessing a cause. Missing endpoints, empty histories,
+incomplete results, and unreachable feeds produce gaps while keeping the last
+confirmed failure visible. Feed-backed checks are read-only and do not support
+on-demand rechecks. Run `go test -run Gatus -v .` to exercise the adapter and
+feed polling offline.
 
 ## Describe dependencies and planned outages
 
