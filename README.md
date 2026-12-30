@@ -255,7 +255,7 @@ The source lists every copy that must exist, also one that was never made:
 
 - Data of an application has `deployment`, `unit` and `backup`. Data of the
   platform itself has `source` instead. Leave out times that do not exist.
-- `outcome` and `completed_at` describe the latest run, `last_success_at` the
+- `outcome` (`succeeded` or `failed`) and `completed_at` describe the latest run, `last_success_at` the
   latest copy that exists. `last_verified_at` is the latest restore test that
   succeeded and `last_readback_at` the latest one that finished.
 - A copy is late when its last success, or for a new copy the moment Khnum

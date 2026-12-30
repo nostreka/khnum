@@ -205,6 +205,8 @@ func TestBackupStatesStayApart(t *testing.T) {
 	failedRun.Outcome, failedRun.CompletedAt = "failed", now
 	failedRestore := mailCopy("data", "near", now)
 	failedRestore.LastVerifiedAt, failedRestore.LastReadbackAt, failedRestore.LastReadbackOutcome = backupStart, now, "failed"
+	slowReport := proven
+	slowReport.CompletedAt = now.Add(time.Second) // times may differ although the run succeeded
 	late := mailCopy("data", "far", backupStart)
 	never := mailCopy("data", "near", time.Time{})
 
@@ -219,7 +221,7 @@ func TestBackupStatesStayApart(t *testing.T) {
 		named("failed-run", failedRun),
 		named("failed-restore", failedRestore),
 		named("unproven", mailCopy("data", "near", now)),
-		named("proven", proven),
+		named("proven", proven), named("slow-report", slowReport),
 		{Target: "app-01", Source: "platform-db", Destination: "near", Outcome: "succeeded", CompletedAt: now, LastSuccessAt: now, LastVerifiedAt: now},
 	}
 	b.poll(at)
@@ -236,12 +238,15 @@ func TestBackupStatesStayApart(t *testing.T) {
 	if view.Services[0].Name != "never" || view.Services[1].Name != "partial" {
 		t.Errorf("what needs attention must come first: %+v", view.Services)
 	}
+	if services["failed-run"].Sources[0].Copies[0].LastFailedAt == nil || services["slow-report"].Sources[0].Copies[0].LastFailedAt != nil {
+		t.Error("only a failed run may be shown as failed")
+	}
 	first := func(name string) BackupCopyView { return services[name].Sources[0].Copies[0] }
 	if first("never").State != copyMissing || first("unproven").ProvenAt != nil || first("proven").ProvenAt == nil ||
 		first("failed-restore").RestoreFailedAt == nil || first("proven").RestoreFailedAt != nil {
 		t.Errorf("copies: %+v", services)
 	}
-	if view.Unknown || view.Counts != (BackupCounts{Copies: 8, Fresh: 6, Attention: 2, Unproven: 5}) {
+	if view.Unknown || view.Counts != (BackupCounts{Copies: 9, Fresh: 7, Attention: 2, Unproven: 5}) {
 		t.Errorf("counts: %+v", view.Counts)
 	}
 }

@@ -149,7 +149,7 @@ func (b *BackupsSpec) copyState(c BackupCopy, asOf time.Time) string {
 		return copyWaiting
 	case asOf.Sub(c.LastSuccessAt) > b.overdueDur:
 		return copyOverdue
-	case c.Outcome != "succeeded":
+	case c.Outcome == "failed":
 		return copyFailed
 	default:
 		return copyOK
@@ -209,7 +209,7 @@ type BackupCopyView struct {
 	Destination   string     `json:"destination"`
 	State         string     `json:"state"`
 	LastSuccessAt *time.Time `json:"last_success_at"`
-	LastRunAt     *time.Time `json:"last_run_at"`
+	LastFailedAt  *time.Time `json:"last_failed_at"` // set only while the latest run failed
 	ProvenAt      *time.Time `json:"proven_at"`
 	// RestoreFailedAt is set only while no later restore succeeded.
 	RestoreFailedAt *time.Time `json:"restore_failed_at"`
@@ -249,7 +249,10 @@ func (b *BackupsSpec) EvaluateBackups(feed BackupFeedState, copies []BackupCopy,
 			sources[id][c.Backup] = source
 		}
 		row := BackupCopyView{Destination: b.name(c.Destination), State: b.copyState(c, feed.ObservedAt),
-			LastSuccessAt: timePtr(c.LastSuccessAt), LastRunAt: timePtr(c.CompletedAt), ProvenAt: timePtr(c.LastVerifiedAt)}
+			LastSuccessAt: timePtr(c.LastSuccessAt), ProvenAt: timePtr(c.LastVerifiedAt)}
+		if c.Outcome == "failed" {
+			row.LastFailedAt = timePtr(c.CompletedAt)
+		}
 		if c.LastReadbackOutcome == "failed" && c.LastReadbackAt.After(c.LastVerifiedAt) {
 			row.RestoreFailedAt = timePtr(c.LastReadbackAt)
 		}

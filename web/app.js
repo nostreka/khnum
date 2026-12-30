@@ -841,8 +841,8 @@
       copy.append(c.state === "missing" ? t("Never copied", "Nigdy nie zrobiono kopii") : t("Waiting for the first copy", "Czeka na pierwszą kopię"));
     }
     text.append(el("span", "", c.destination), copy);
-    if (c.last_run_at && c.last_run_at !== c.last_success_at) {
-      text.append(el("span", "attention-unknown", t("The latest run failed ", "Ostatnie zlecenie się nie udało: "), makeTimeEl(c.last_run_at, "ago-with-abs")));
+    if (c.last_failed_at) {
+      text.append(el("span", "attention-unknown", t("The latest run failed ", "Ostatnie zlecenie się nie udało: "), makeTimeEl(c.last_failed_at, "ago-with-abs")));
     }
     const proof = el("span", "attention-meta");
     if (c.proven_at) {
