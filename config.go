@@ -35,12 +35,13 @@ type RecheckLimits struct {
 
 // PanelConfig declares trusted local checks, Gatus feeds and named scopes for `khnum serve`.
 type PanelConfig struct {
-	Language   string          `json:"language,omitempty"` // panel language: "en" (default) or "pl"
-	Scopes     []ScopeSpec     `json:"scopes"`
-	Checks     []CheckSpec     `json:"checks"`
-	GatusFeeds []GatusFeedSpec `json:"gatus_feeds,omitempty"`
-	Recheck    *RecheckLimits  `json:"recheck,omitempty"`
-	Backups    *BackupsSpec    `json:"backups,omitempty"`
+	Language    string           `json:"language,omitempty"` // panel language: "en" (default) or "pl"
+	Scopes      []ScopeSpec      `json:"scopes"`
+	Checks      []CheckSpec      `json:"checks"`
+	GatusFeeds  []GatusFeedSpec  `json:"gatus_feeds,omitempty"`
+	Recheck     *RecheckLimits   `json:"recheck,omitempty"`
+	Backups     *BackupsSpec     `json:"backups,omitempty"`
+	Deployments *DeploymentsSpec `json:"deployments,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`
@@ -49,6 +50,7 @@ type PanelConfig struct {
 	scopeIndex  map[string]ScopeSpec
 	resources   map[string]*resource
 	resourceIDs []string
+	deployedAs  map[string]string // deployed unit to resource
 }
 
 // GatusFeedSpec declares one read-only Gatus /api/v1/endpoints/statuses feed to poll.
@@ -159,6 +161,11 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 	if cfg.Backups != nil {
 		if err := cfg.Backups.validate(); err != nil {
 			return nil, fmt.Errorf("backups: %w", err)
+		}
+	}
+	if cfg.Deployments != nil {
+		if err := cfg.Deployments.validate(); err != nil {
+			return nil, fmt.Errorf("deployments: %w", err)
 		}
 	}
 

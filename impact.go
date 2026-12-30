@@ -20,6 +20,7 @@ type ResourceSpec struct {
 	DependsOn    []string     `json:"depends_on,omitempty"`
 	Sleeps       string       `json:"sleeps,omitempty"`
 	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
+	Deployment   string       `json:"deployment,omitempty"` // "deployment/unit" that runs the service
 }
 
 // Diagnostic points to a place or a manual step outside Khnum.
@@ -168,6 +169,7 @@ func (c *PanelConfig) buildResources() error {
 		}
 	}
 	declared := make(map[string]bool)
+	c.deployedAs = make(map[string]string)
 	for i, spec := range c.Resources {
 		k := resolve(spec.Host, spec.Installation, spec.Service)
 		id := resourceID(k)
@@ -177,6 +179,12 @@ func (c *PanelConfig) buildResources() error {
 		declared[id] = true
 		spec.Installation = k.installation
 		c.resources[id].ResourceSpec = spec
+		if unit := spec.Deployment; unit != "" {
+			if c.Deployments == nil || spec.Service == "" || c.deployedAs[unit] != "" {
+				return fmt.Errorf("resource[%d]: deployment needs a service, a deployments list and a unit no other resource names", i)
+			}
+			c.deployedAs[unit] = id
+		}
 		for _, dep := range spec.DependsOn {
 			if c.resources[dep] == nil || dep == id {
 				return fmt.Errorf("resource[%d]: depends_on must name another known resource, got %q", i, dep)

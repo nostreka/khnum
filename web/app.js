@@ -49,6 +49,10 @@
     backupsSummary: $("backups-summary"),
     backupsList: $("backups-list"),
 
+    deployments: $("deployments"),
+    deploymentsSummary: $("deployments-summary"),
+    deploymentsList: $("deployments-list"),
+
     browse: $("browse"),
     searchInput: $("search-input"),
     searchNote: $("search-note"),
@@ -336,12 +340,38 @@
     return joinNames(names);
   }
 
+  function unitNames(data, unitState) {
+    return joinNames(data.deployments ? data.deployments.units.filter((u) => u.state === unitState).map((u) => u.name) : []);
+  }
+
+  // What backups and deployments add to the verdict, the most urgent first.
+  function sideFindings(data) {
+    const late = lateBackupNames(data);
+    const degraded = unitNames(data, "degraded");
+    const unseen = unitNames(data, "unknown");
+    return {
+      problems: [
+        degraded && t(`Containers are not healthy: ${degraded}`, `Kontenery nie działają prawidłowo: ${degraded}`),
+        late && t(`No fresh copy: ${late}`, `Brak świeżej kopii: ${late}`),
+      ].filter(Boolean),
+      gaps: [
+        data.backups && data.backups.unknown && t("The state of the backups is unknown", "Nie wiem, jaki jest stan kopii"),
+        data.deployments && data.deployments.unknown && t("The state of the deployments is unknown", "Nie wiem, jaki jest stan wdrożeń"),
+        unseen && t(`Not known whether it runs: ${unseen}`, `Nie wiem, czy działa: ${unseen}`),
+      ].filter(Boolean),
+    };
+  }
+
+  // The finding that serves as the heading, unless the checks have a worse one.
+  function headingFinding(data) {
+    if (data.counts.problems > 0) return "";
+    const side = sideFindings(data);
+    return side.problems[0] || (data.counts.gaps === 0 && side.gaps[0]) || "";
+  }
+
   function verdictHeadingText(data) {
-    if (data.backups && data.counts.problems === 0) {
-      const late = lateBackupNames(data);
-      if (late) return t(`No fresh copy: ${late}`, `Brak świeżej kopii: ${late}`);
-      if (data.backups.unknown && data.counts.gaps === 0) return t("The state of the backups is unknown", "Nie wiem, jaki jest stan kopii");
-    }
+    const finding = headingFinding(data);
+    if (finding) return finding;
     switch (data.verdict) {
       case "healthy":
         return t("Everything checked is working", "Wszystko, co sprawdzam, działa");
@@ -368,13 +398,9 @@
     if (c.required > 0) {
       parts.push(t(`Current checks: ${c.current} of ${c.required}.`, `Aktualne kontrole: ${c.current} z ${c.required}.`));
     }
-    const late = lateBackupNames(data);
-    if (late && c.problems > 0) {
-      parts.push(t(`No fresh copy: ${late}.`, `Brak świeżej kopii: ${late}.`));
-    }
-    if (data.backups && data.backups.unknown && (late || c.problems > 0 || c.gaps > 0)) {
-      parts.push(t("The state of the backups is unknown.", "Nie wiem, jaki jest teraz stan kopii."));
-    }
+    const side = sideFindings(data);
+    const heading = headingFinding(data);
+    parts.push(...[...side.problems, ...side.gaps].filter((text) => text !== heading).map((text) => `${text}.`));
     const gaps = checkedResources(data, isGap);
     if (data.verdict === "degraded" && gaps.length > 0) {
       parts.push(t(`No current data: ${namesOf(gaps)}.`, `Brak świeżych danych: ${namesOf(gaps)}.`));
@@ -422,6 +448,8 @@
     els.expectedList.replaceChildren();
     els.backups.hidden = true;
     els.backupsList.replaceChildren();
+    els.deployments.hidden = true;
+    els.deploymentsList.replaceChildren();
     els.browse.hidden = true;
     els.browseList.replaceChildren();
     els.resource.hidden = true;
@@ -956,6 +984,100 @@
     els.backupsList.replaceChildren(...b.services.filter((s) => s.state !== "ok").map(backupRow), ...(healthy.length > 0 ? [healthyBackups(healthy)] : []));
   }
 
+  const shortRevision = (sha) => (sha ? sha.slice(0, 8) : "");
+
+  // The chosen version, the started one, the containers and real use are four
+  // separate facts from two sources. One never stands in for another.
+  function deploymentFacts(u) {
+    const line = (kind, title, ...content) => {
+      const icon = el("span", `status-icon status-${kind}`);
+      icon.appendChild(createIcon(kind, 16));
+      return el("li", "copy-row", icon, el("div", "row-text", el("span", "", title), el("span", "attention-meta", ...content)));
+    };
+    const chosen = [shortRevision(u.chosen_revision) || t("unknown", "nieznana")];
+    if (u.chosen_at) chosen.push(t(" · chosen ", " · wybrana "), makeTimeEl(u.chosen_at, "ago-with-abs"));
+    if (u.frozen) chosen.push(t(" · held at this version", " · wstrzymana na tej wersji"));
+
+    let running = [shortRevision(u.running_revision), t(" · nothing newer waits", " · nic nowszego nie czeka")];
+    if (!u.running_revision) running = [t("Not started yet", "Jeszcze nie uruchomiono")];
+    else if (u.pending) running = [shortRevision(u.running_revision), t(" · older than the chosen one", " · inna niż wybrana")];
+    else if (u.chosen_revision && u.running_revision !== u.chosen_revision) running = [shortRevision(u.running_revision), t(" · the chosen one changes nothing here", " · wybrana nic tu nie zmienia")];
+    if (u.failed) running.push(t(" · the latest operation failed", " · ostatnia operacja się nie udała"));
+
+    const [healthKind, health] = {
+      healthy: ["ok", t("Healthy", "Działają prawidłowo")],
+      degraded: ["problem", t("Not healthy", "Nie działają prawidłowo")],
+      unreachable: ["stale", t("Unknown, no contact with the machine", "Nie wiadomo, brak kontaktu z maszyną")],
+    }[u.health] || [u.running_revision ? "stale" : "none", t("Unknown", "Nie wiadomo")];
+    const seen = u.health_at ? [t(" · seen ", " · odczyt "), makeTimeEl(u.health_at, "ago-with-abs")] : [];
+
+    const r = u.resource && state.resources.get(u.resource);
+    const checked = r && r.checks.length > 0;
+    const use = checked ? resourceStatus(r) : { kind: "none", text: t("Khnum does not check this", "Khnum tego nie sprawdza") };
+    const measured = checked && use.ch.latest ? [t(" · checked ", " · sprawdzone "), makeTimeEl(use.ch.latest.measured_at, "ago-with-abs")] : [];
+    return el(
+      "ul",
+      "rows",
+      line("none", t("Chosen version", "Wybrana wersja"), ...chosen),
+      line(u.failed ? "stale" : u.pending ? "none" : "ok", t("Started version", "Uruchomiona wersja"), ...running),
+      line(healthKind, t("Containers", "Kontenery"), health, ...seen),
+      line(use.kind, t("Can it be used", "Czy da się z niej korzystać"), use.text, ...measured)
+    );
+  }
+
+  function deploymentRow(u) {
+    const [kind, status] = {
+      degraded: ["problem", t("Containers are not healthy", "Kontenery nie działają prawidłowo")],
+      unknown: ["stale", t("Not known whether it runs", "Nie wiem, czy działa")],
+      failed: ["stale", u.running_revision ? t("The latest operation failed, containers are healthy", "Ostatnia operacja się nie udała, kontenery działają") : t("Starting it failed", "Uruchomienie się nie udało")],
+      pending: ["none", t("The chosen version does not run yet", "Wybrana wersja jeszcze nie działa")],
+      ok: ["ok", t("The chosen version runs, containers are healthy", "Działa wybrana wersja, kontenery w porządku")],
+    }[u.state];
+    const icon = el("span", `status-icon status-${kind}`);
+    icon.appendChild(createIcon(kind, 18));
+    const summary = el(
+      "summary",
+      "row-link",
+      icon,
+      el("span", "row-text", el("span", "row-name", u.name), el("span", "row-status", status)),
+      el("span", "row-time", u.machine),
+      el("span", "row-chevron", "›")
+    );
+    summary.dataset.resource = `deployment:${u.id}`;
+    const link = u.resource ? el("p", "", resourceLink(u.resource, "resource-link", t("Open the service", "Otwórz usługę"))) : "";
+    return keepOpen(el("details", "backup", summary, el("div", "backup-source", deploymentFacts(u), link)), summary.dataset.resource);
+  }
+
+  function runningDeployments(units) {
+    const icon = el("span", "status-icon status-ok");
+    icon.appendChild(createIcon("ok", 18));
+    const name = t(`Running the chosen version: ${units.length}`, `Działa wybrana wersja: ${units.length}`);
+    const summary = el("summary", "row-link", icon, el("span", "row-text", el("span", "row-name", name)), el("span", "row-time"), el("span", "row-chevron", "›"));
+    summary.dataset.resource = "deployment:";
+    return keepOpen(el("details", "backup", summary, ...units.map(deploymentRow)), summary.dataset.resource);
+  }
+
+  function deploymentsUnknownText(d) {
+    if (!d.unknown) return [];
+    const text = d.read_at
+      ? [t("The current state is unknown. Below is the last one read ", "Nie wiem, jak jest teraz. Poniżej ostatni odczyt: "), makeTimeEl(d.read_at, "ago-with-abs"), "."]
+      : [t("The list of deployments was never read.", "Listy wdrożeń jeszcze nie odczytano.")];
+    return [...text, d.error ? ` ${backupErrorText(d.error)}` : "", " "];
+  }
+
+  function renderDeployments(data) {
+    const d = data.deployments;
+    els.deployments.hidden = !d;
+    if (!d) return;
+    els.deploymentsSummary.replaceChildren(
+      ...deploymentsUnknownText(d),
+      t("Healthy containers do not prove that a service can be used.", "Działające kontenery nie dowodzą, że z usługi da się korzystać.")
+    );
+    const ok = d.units.filter((u) => u.state === "ok");
+    els.deploymentsList.hidden = d.units.length === 0;
+    els.deploymentsList.replaceChildren(...d.units.filter((u) => u.state !== "ok").map(deploymentRow), ...(ok.length > 0 ? [runningDeployments(ok)] : []));
+  }
+
   // Without a query the list shows the scope. A query searches every scope.
   function renderBrowse() {
     const all = [...state.resources.values()];
@@ -1036,6 +1158,10 @@
     } else {
       body.push(card(unmonitored ? unmonitored.reason : r.kind === "machine" ? t("The machine itself is not checked.", "Samej maszyny nie sprawdzam.") : t("Nothing checks this service.", "Tej usługi nic nie sprawdza.")));
     }
+    const unit = data.deployments && data.deployments.units.find((u) => u.resource === id);
+    if (unit) {
+      body.push(block(t("Deployment", "Wdrożenie"), ...(data.deployments.unknown ? [el("p", "attention-unknown", ...deploymentsUnknownText(data.deployments))] : []), card(deploymentFacts(unit))));
+    }
     if (r.sleeps) {
       body.push(block(t("Expected sleep", "Oczekiwane uśpienie"), card(r.sleeps)));
     }
@@ -1073,7 +1199,7 @@
   function renderDetails(data) {
     keepFocus(() => {
       if (state.selectedResource) {
-        for (const s of [els.attention, els.outside, els.expected, els.backups, els.browse]) {
+        for (const s of [els.attention, els.outside, els.expected, els.backups, els.deployments, els.browse]) {
           s.hidden = true;
         }
         renderResource(data);
@@ -1083,6 +1209,7 @@
       renderAttention(data);
       renderExpected(data);
       renderBackups(data);
+      renderDeployments(data);
       renderBrowse();
     });
   }
@@ -1299,6 +1426,7 @@
       resources: data.resources,
       incidents: data.incidents,
       backups: data.backups && { ...data.backups, read_at: data.backups.unknown && data.backups.read_at, observed_at: "" },
+      deployments: data.deployments && { ...data.deployments, read_at: data.deployments.unknown && data.deployments.read_at, observed_at: "" },
       maintenance: data.maintenance,
     });
     if (sig !== state.lastSignature) {

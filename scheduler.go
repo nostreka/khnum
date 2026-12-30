@@ -77,6 +77,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 			NewBackupWatcher(s.cfg, s.store, s.logger).Run(ctx)
 		}()
 	}
+	if s.cfg.Deployments != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pollDeployments(ctx, s.cfg.Deployments, s.store, s.logger)
+		}()
+	}
 	wg.Wait()
 }
 

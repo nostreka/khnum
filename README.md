@@ -273,6 +273,56 @@ The source lists every copy that must exist, also one that was never made:
 - `names` maps `deployment/unit`, `deployment`, `deployment/backup`, `source`,
   `target` and `destination` values to what people call them.
 
+## Tell a deployment from a working service
+
+`deployments` polls one JSON list of deployed units and shows it beside the
+checks:
+
+```json
+"deployments": {
+  "url": "https://deployer.example.org/fleet",
+  "token_file": "/run/khnum/fleet-reader",
+  "timeout": "10s",
+  "interval": "1m",
+  "names": { "mail": "Mail", "app-01": "Application server" }
+}
+```
+
+```json
+{
+  "observed_at": "2030-01-10T12:00:00Z",
+  "deployments": [
+    {
+      "deployment": "mail", "desired_at": "2030-01-10T11:00:00Z",
+      "units": [
+        {
+          "unit": "main", "target": "app-01", "state": "active",
+          "desired_sha": "5f0c…", "live_sha": "81ab…", "revision_drift": true, "frozen": false,
+          "current_health": { "status": "healthy", "observed_at": "2030-01-10T11:59:40Z" }
+        }
+      ]
+    }
+  ],
+  "problems": [{ "code": "operation_failed", "deployment": "mail", "resource": "unit/main" }]
+}
+```
+
+- Add `"deployment": "mail/main"` to a service under `resources` to show the
+  unit on its page and the result of its checks with the unit.
+- The chosen version, the started version, the state of the containers and
+  whether the service can be used stay separate. Only checks answer the last
+  one. For a unit without a checked service Khnum says that it does not know.
+- `revision_drift` says that the chosen version changes the unit and does not
+  run yet. A differing `live_sha` alone does not.
+- Containers that are `degraded` make the verdict `degraded`. Any other status
+  than `healthy` means nobody knows and makes it `incomplete`. A version that
+  waits or failed to start is shown, but is no outage.
+- Units with the state `retired` are left out.
+- As soon as the list cannot be read, is empty, incomplete or old, Khnum keeps
+  the last one and reports the state as unknown.
+- `names` maps `deployment/unit`, `deployment` and `target` values to what
+  people call them.
+
 ## Describe dependencies and planned outages
 
 A panel configuration can add `resources` and `maintenance`. Machines and

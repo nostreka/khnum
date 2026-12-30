@@ -422,6 +422,14 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		overview.addBackups(s.cfg.Backups.EvaluateBackups(feed, copies, s.now()))
 	}
+	if s.cfg.Deployments != nil {
+		feed, err := s.store.Deployments(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not read deployment state")
+			return
+		}
+		overview.addDeployments(s.cfg.EvaluateDeployments(feed, s.now()))
+	}
 	overview.Capabilities = &SessionCapabilities{
 		Actor:      principal.Actor,
 		CanRecheck: principal.CanRecheck,

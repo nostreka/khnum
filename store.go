@@ -151,7 +151,7 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL + backupSchemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + backupSchemaSQL + deploymentSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -491,6 +491,7 @@ type ScopeOverview struct {
 	Incidents   []IncidentView    `json:"incidents"`
 	Maintenance []MaintenanceView `json:"maintenance"`
 	Backups     *BackupsView      `json:"backups,omitempty"`
+	Deployments *DeploymentsView  `json:"deployments,omitempty"`
 
 	Capabilities *SessionCapabilities `json:"capabilities,omitempty"`
 }
