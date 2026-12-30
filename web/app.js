@@ -46,7 +46,6 @@
     expectedList: $("expected-list"),
 
     browse: $("browse"),
-    search: $("search"),
     searchInput: $("search-input"),
     searchNote: $("search-note"),
     browseList: $("browse-list"),
@@ -622,6 +621,7 @@
 
   function resourceRow(r, secondary) {
     const status = resourceStatus(r);
+    const partly = r.checks.length > 0 && unmonitoredEntry(r) ? t(" · partly checked", " · sprawdzane częściowo") : "";
     const icon = el("span", `status-icon status-${status.kind}`);
     icon.appendChild(createIcon(status.kind, 18));
     const time = el("span", "row-time");
@@ -633,7 +633,7 @@
         r.id,
         "row-link",
         icon,
-        el("span", "row-text", el("span", "row-name", resourceName(r)), el("span", "row-status", status.text + (secondary || ""))),
+        el("span", "row-text", el("span", "row-name", resourceName(r)), el("span", "row-status", status.text + partly + (secondary || ""))),
         time,
         el("span", "row-chevron", "›")
       )
@@ -813,7 +813,6 @@
     };
     const found = all.filter((r) => (words.length > 0 ? matches(r) : r.in_scope));
     els.browse.hidden = false;
-    els.search.hidden = words.length === 0 && all.length <= 8;
     els.searchNote.textContent = words.length > 0 && found.length === 0 ? t("Nothing matches.", "Nic nie pasuje.") : "";
 
     const hosts = new Map();
@@ -880,6 +879,7 @@
     const unmonitored = unmonitoredEntry(r);
     if (r.checks.length > 0) {
       body.push(card(...checkDetails(r.checks)));
+      if (unmonitored) body.push(block(t("Not covered by the checks", "Czego kontrola nie obejmuje"), card(unmonitored.reason)));
     } else {
       body.push(card(unmonitored ? unmonitored.reason : r.kind === "machine" ? t("The machine itself is not checked.", "Samej maszyny nie sprawdzam.") : t("Nothing checks this service.", "Tej usługi nic nie sprawdza.")));
     }
