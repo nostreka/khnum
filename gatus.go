@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -106,4 +111,54 @@ func latestGatus(raw json.RawMessage, b GatusBinding, source string, received ti
 		MeasuredAt: latest.Timestamp.UTC(), ReceivedAt: received.UTC(), ValidFor: b.ValidFor,
 		Status: latest.Status, Outcome: outcome,
 	}, ""
+}
+
+func fetchGatusFeed(ctx context.Context, feed GatusFeedSpec) ([]byte, string) {
+	maxBytes := feed.maxBodyBytes
+	if maxBytes <= 0 || maxBytes > maxGatusBody {
+		maxBytes = defaultGatusMaxBody
+	}
+	transport := newSafeTransport(ProbePolicy{
+		Timeout:      feed.timeoutDur,
+		AllowedCIDRs: feed.allowedNets,
+	})
+	defer transport.CloseIdleConnections()
+
+	client := http.Client{
+		Timeout:       feed.timeoutDur,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feed.URL, nil)
+	if err != nil {
+		return nil, "read_error"
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, errDisallowedAddress) {
+			return nil, "disallowed_address"
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, "timeout"
+		}
+		return nil, "read_error"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "read_error"
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil {
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, "timeout"
+		}
+		return nil, "read_error"
+	}
+	if len(body) > maxBytes {
+		return nil, "read_error"
+	}
+	return body, ""
 }

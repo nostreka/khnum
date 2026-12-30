@@ -18,6 +18,8 @@ const (
 	defaultRecheckMaxTimeout     = 30 * time.Second
 	maxAllowedRecheckTimeout     = 5 * time.Minute
 	maxResponseFields            = 16
+	defaultGatusMaxBody          = 4 << 20
+	maxGatusBody                 = 16 << 20
 )
 
 // RecheckLimits bounds on-demand recheck concurrency, timeout, body size and resolved target IPs.
@@ -31,11 +33,12 @@ type RecheckLimits struct {
 	allowedNets   []netip.Prefix
 }
 
-// PanelConfig declares trusted local checks and named scopes for `khnum serve`.
+// PanelConfig declares trusted local checks, Gatus feeds and named scopes for `khnum serve`.
 type PanelConfig struct {
-	Scopes  []ScopeSpec    `json:"scopes"`
-	Checks  []CheckSpec    `json:"checks"`
-	Recheck *RecheckLimits `json:"recheck,omitempty"`
+	Scopes     []ScopeSpec     `json:"scopes"`
+	Checks     []CheckSpec     `json:"checks"`
+	GatusFeeds []GatusFeedSpec `json:"gatus_feeds,omitempty"`
+	Recheck    *RecheckLimits  `json:"recheck,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`
@@ -44,6 +47,30 @@ type PanelConfig struct {
 	scopeIndex  map[string]ScopeSpec
 	resources   map[string]*resource
 	resourceIDs []string
+}
+
+// GatusFeedSpec declares one read-only Gatus /api/v1/endpoints/statuses feed to poll.
+type GatusFeedSpec struct {
+	URL          string             `json:"url"`
+	Timeout      string             `json:"timeout"`
+	Interval     string             `json:"interval"`
+	AllowedCIDRs []string           `json:"allowed_cidrs,omitempty"`
+	MaxBodyBytes int                `json:"max_body_bytes,omitempty"`
+	Bindings     []GatusBindingSpec `json:"bindings"`
+
+	timeoutDur   time.Duration
+	intervalDur  time.Duration
+	allowedNets  []netip.Prefix
+	maxBodyBytes int
+	bindings     []GatusBinding
+}
+
+// GatusBindingSpec maps one Gatus endpoint key in a feed to a panel check.
+type GatusBindingSpec struct {
+	ID string `json:"id,omitempty"`
+	Target
+	Key      string `json:"key"`
+	ValidFor string `json:"valid_for"`
 }
 
 // ScopeSpec groups required checks and known unmonitored items under one name.
@@ -83,6 +110,7 @@ type CheckSpec struct {
 	allowedNets []netip.Prefix
 	revision    string
 	resource    string
+	fromGatus   bool
 }
 
 func validateCheckFields(t Target, rawURL, expect, timeoutStr, validForStr string) (time.Duration, time.Duration, error) {
@@ -165,6 +193,82 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		}{Target: c.Target, URL: c.URL, Expect: c.Expect, ResponseFields: c.ResponseFields})
 		c.revision = fmt.Sprintf("%x", sha256.Sum256(canon))
 		cfg.checkIndex[c.ID] = *c
+	}
+
+	for i := range cfg.GatusFeeds {
+		f := &cfg.GatusFeeds[i]
+		u, err := url.Parse(f.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("gatus_feed[%d]: expected an HTTP(S) URL without credentials, query or fragment", i)
+		}
+		timeout, _ := time.ParseDuration(f.Timeout)
+		interval, _ := time.ParseDuration(f.Interval)
+		if timeout <= 0 || interval <= 0 {
+			return nil, fmt.Errorf("gatus_feed[%d]: timeout and interval must be positive durations", i)
+		}
+		if f.MaxBodyBytes < 0 || f.MaxBodyBytes > maxGatusBody {
+			return nil, fmt.Errorf("gatus_feed[%d]: max_body_bytes must be between 1 and %d", i, maxGatusBody)
+		}
+		maxBytes := f.MaxBodyBytes
+		if maxBytes == 0 {
+			maxBytes = defaultGatusMaxBody
+		}
+		allowedNets, err := parseCIDRList(f.AllowedCIDRs)
+		if err != nil {
+			return nil, fmt.Errorf("gatus_feed[%d]: %w", i, err)
+		}
+		if len(f.Bindings) == 0 {
+			return nil, fmt.Errorf("gatus_feed[%d]: at least one binding is required", i)
+		}
+		f.timeoutDur = timeout
+		f.intervalDur = interval
+		f.allowedNets = allowedNets
+		f.maxBodyBytes = maxBytes
+		f.bindings = make([]GatusBinding, 0, len(f.Bindings))
+		seenKeys := make(map[string]bool, len(f.Bindings))
+		seenTargets := make(map[Target]bool, len(f.Bindings))
+		for j := range f.Bindings {
+			b := &f.Bindings[j]
+			for _, field := range []string{b.Key, b.Host, b.Installation, b.Service, b.Check} {
+				if strings.TrimSpace(field) == "" {
+					return nil, fmt.Errorf("gatus_feed[%d].binding[%d]: key, host, installation, service and check are required", i, j)
+				}
+			}
+			validFor, _ := time.ParseDuration(b.ValidFor)
+			if validFor <= 0 {
+				return nil, fmt.Errorf("gatus_feed[%d].binding[%d]: valid_for must be a positive duration", i, j)
+			}
+			if strings.TrimSpace(b.ID) == "" {
+				b.ID = fmt.Sprintf("%s/%s/%s/%s", b.Host, b.Installation, b.Service, b.Check)
+			} else if strings.TrimSpace(b.ID) != b.ID {
+				return nil, fmt.Errorf("gatus_feed[%d].binding[%d]: id must not have surrounding whitespace", i, j)
+			}
+			if _, dup := cfg.checkIndex[b.ID]; dup {
+				return nil, fmt.Errorf("duplicate check id %q", b.ID)
+			}
+			if seenKeys[b.Key] || seenTargets[b.Target] {
+				return nil, fmt.Errorf("gatus_feed[%d].binding[%d]: duplicate key or target for %q", i, j, b.ID)
+			}
+			seenKeys[b.Key] = true
+			seenTargets[b.Target] = true
+			f.bindings = append(f.bindings, GatusBinding{
+				Key:      b.Key,
+				CheckID:  b.ID,
+				Target:   b.Target,
+				ValidFor: validFor,
+			})
+			spec := CheckSpec{
+				ID:          b.ID,
+				Target:      b.Target,
+				URL:         f.URL,
+				ValidFor:    b.ValidFor,
+				validForDur: validFor,
+				revision:    "gatus:" + b.Key,
+				fromGatus:   true,
+			}
+			cfg.Checks = append(cfg.Checks, spec)
+			cfg.checkIndex[spec.ID] = spec
+		}
 	}
 
 	cfg.scopeIndex = make(map[string]ScopeSpec, len(cfg.Scopes))
