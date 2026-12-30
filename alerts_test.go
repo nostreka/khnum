@@ -1,0 +1,256 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSignalIncidents(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runner.db")
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	var messages []string
+	offline := false
+	r := alertRule{ID: "job", Failures: 1, Successes: 2, Resolve: true, SignalFile: "job.token", silence: time.Hour, reminder: 3 * time.Hour}
+	a := &alerts{Rules: []alertRule{r}, Email: &EmailSpec{}, now: func() time.Time { return now }, send: func(_ context.Context, _ EmailSpec, subject, body string) error {
+		if offline {
+			return errors.New("unavailable")
+		}
+		messages = append(messages, subject)
+		return nil
+	}}
+	restart := func() {
+		if a.db != nil {
+			if err := a.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.db = testProbeStore(t, path).db
+		if _, err := a.db.Exec(alertSchema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func(n int) {
+		t.Helper()
+		err := a.tick(ctx, a.Rules[0])
+		if (err != nil) != offline || len(messages) != n {
+			t.Fatalf("tick: %v, got %v, want %d messages", err, messages, n)
+		}
+	}
+	signal := func(ok bool) {
+		t.Helper()
+		if err := a.signal(ctx, r.ID, now, ok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restart()
+	tick(0)
+	now = now.Add(50 * time.Minute)
+	restart()
+	tick(0)
+	now = now.Add(10 * time.Minute)
+	tick(1)
+	now = now.Add(time.Minute)
+	signal(true)
+	tick(1)
+	now = now.Add(time.Hour)
+	tick(1) // silence breaks the recovery streak
+	signal(true)
+	tick(1)
+	now = now.Add(time.Minute)
+	signal(true)
+	tick(2)
+	now = now.Add(time.Minute)
+	signal(false)
+	offline = true
+	tick(2)
+	restart()
+	if !errors.Is(a.signal(ctx, r.ID, now, true), errSignalReplay) {
+		t.Fatal("replayed success")
+	}
+	if !errors.Is(a.signal(ctx, r.ID, now.Add(-time.Hour), true), errSignalReplay) {
+		t.Fatal("old success")
+	}
+	now = now.Add(time.Minute)
+	signal(true)
+	now = now.Add(time.Minute)
+	signal(true)
+	offline = false
+	tick(3)
+	restart()
+	tick(4)
+	tick(4)
+	now = now.Add(time.Minute)
+	signal(false)
+	tick(5)
+	a.Rules[0].Paused = true
+	now = now.Add(4 * time.Hour)
+	tick(5)
+	restart()
+	a.Rules[0].Paused = false
+	tick(6)
+	restart()
+	tick(6)
+	want := []string{"Khnum: job (no signal)", "Khnum: job (recovered)", "Khnum: job (failed)", "Khnum: job (recovered)", "Khnum: job (failed)", "Khnum: job (reminder: no signal)"}
+	if !slices.Equal(messages, want) {
+		t.Fatalf("got %v", messages)
+	}
+}
+
+func TestAlertGates(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	var roots, children, independent int
+	status := "ok"
+	bad := true
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			roots++
+			fmt.Fprintf(w, `{"status":%q,"jobs":[]}`, status)
+		case "/child":
+			children++
+			if bad {
+				w.WriteHeader(503)
+			}
+		case "/independent":
+			independent++
+		}
+	}))
+	defer target.Close()
+	list := filepath.Join(dir, "list")
+	var checks string
+	for i, name := range []string{"root", "child", "independent"} {
+		path := "/"
+		if i != 0 {
+			checks += ","
+			path += name
+		}
+		checks += fmt.Sprintf(`{"id":%q,"host":"app","installation":"prod","check":%q,"url":%q,"statuses":["200"],"timeout":"1s","interval":"1m","valid_for":"3m"}`, name, name, target.URL+path)
+	}
+	if err := os.WriteFile(list, fmt.Appendf(nil, `{"version":1,"runner":"west","revision":"r1","checks":[%s]}`, checks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "alerts")
+	if err := os.WriteFile(file, []byte(`{"rules":[
+ {"id":"available","check":"root","require":{"status":["ok"],"lists":["jobs"]},"failures":1,"successes":1,"resolve":true},
+ {"id":"jobs","check":"root","when":{"status":["ok"]},"require":{"empty":["jobs"]},"failures":1,"successes":1},
+ {"id":"dependent","gate":"root","when":{"status":["ok"]},"check":"child","failures":2,"successes":1,"resolve":true,"reminder":"1h"},
+ {"id":"other","gate":"root","when":{"status":["ok","paused"]},"check":"independent","failures":1,"successes":1}
+ ]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := testProbeStore(t, ":memory:")
+	a, err := readAlerts(file, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	var messages []string
+	a.send = func(_ context.Context, _ EmailSpec, subject, body string) error {
+		messages = append(messages, subject)
+		return nil
+	}
+	r := runner{alerts: a, store: store, allowed: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}}
+	g, err := r.load(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewScheduler(g.cfg, store, nil)
+	scheduler.alerts = a
+	cycle := func() {
+		t.Helper()
+		scheduler.runOnce(ctx, g.cfg.Checks[0])
+		for _, rule := range a.Rules {
+			if err := a.tick(ctx, rule); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cycle()
+	cycle()
+	if len(messages) != 0 {
+		t.Fatal("comparison sent mail")
+	}
+	a.Email = &EmailSpec{}
+	cycle()
+	cycle()
+	status = "paused"
+	now = now.Add(2 * time.Hour)
+	cycle()
+	cycle()
+	if roots != 6 || children != 4 || independent != 6 {
+		t.Fatalf("requests %d %d %d", roots, children, independent)
+	}
+	bad = false
+	status = "ok"
+	cycle()
+	want := []string{"Khnum: dependent (unexpected_status)", "Khnum: available (condition failed)", "Khnum: available (recovered)", "Khnum: dependent (recovered)"}
+	if !slices.Equal(messages, want) {
+		t.Fatalf("got %v", messages)
+	}
+}
+func TestSignalModesAndRestartGap(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "alerts")
+	tokenPath := filepath.Join(dir, "token")
+	token, err := generateRandomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`{"listen":"127.0.0.1:0","rules":[{"id":"job","failures":1,"successes":1,"silence":"1h","resolve":true,"signal_token_file":%q}]}`, tokenPath)
+	if err = os.WriteFile(file, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := readAlerts(file, testProbeStore(t, ":memory:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	a.now = func() time.Time { return now }
+	h := signalHandler(a.tokens, a.now, a.signal)
+	post := func(at time.Time, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/signals/v1/job", strings.NewReader(fmt.Sprintf(`{"measured_at":%q,"success":true}`, at.Format(time.RFC3339Nano))))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("got %d, want %d", w.Code, want)
+		}
+	}
+	post(now.Add(-2*time.Hour), 409)
+	post(now, 204)
+	a.Email = &EmailSpec{}
+	post(now, 409)
+	now = now.Add(2 * time.Hour)
+	post(now, 204) // a fresh result arrives before the first timer tick
+	var got []string
+	a.send = func(_ context.Context, _ EmailSpec, subject, body string) error {
+		got = append(got, subject)
+		return nil
+	}
+	for range 3 {
+		if err := a.tick(t.Context(), a.Rules[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(got, []string{"Khnum: job (no signal)", "Khnum: job (recovered)"}) {
+		t.Fatalf("unexpected notifications %v", got)
+	}
+}

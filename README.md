@@ -250,6 +250,86 @@ retains the latest 100,000 new observation rows across checks, trimming every
 256 inserts. Older undelivered results beyond that window expire. Existing
 history from before this upgrade and current check state are preserved.
 
+### Local runner alerts
+
+Add `-alerts alerts.json` to the runner command. This private file stays on
+the runner and is read at startup. Restart the runner after changing rules
+or incoming tokens. Use one process per database. Probe list reloads must
+still provide the checks named here.
+
+```json
+{
+  "listen": "127.0.0.1:8098",
+  "rules": [
+    {"id":"site", "check":"web", "failures":3, "successes":2,
+     "reminder":"24h", "resolve":true},
+    {"id":"import", "signal_token_file":"/run/khnum/import.token",
+     "silence":"9h", "failures":1, "successes":1, "resolve":true}
+  ]
+}
+```
+
+With no `email`, the runner logs comparison decisions locally. To deliver,
+add a top-level `email` object with the same SMTP fields as the backup
+example below. Use separate credentials for each purpose. Comparison and
+mail have independent counters and queues. Keep rule IDs stable across
+restarts and use new IDs for unrelated replacements.
+
+A rule opens after `failures` consecutive failures and closes after
+`successes` consecutive successes. Set `resolve` to send a recovery and
+`reminder` for the minimum time between messages about an open incident.
+Both are optional. Set `paused` to true to freeze a rule's counters and
+delivery. Incoming signals still advance the last measurement time.
+Neither a pause nor a missing reading counts as success.
+
+The runner persists transitions and sends queued mail in order per rule
+even when the panel is down. It retries failed deliveries. SMTP acceptance
+and the local acknowledgement cannot be atomic. A crash between them can
+repeat a message.
+
+**Job reports.** Use a distinct random bearer token file per job. The
+listener requires a loopback address. For remote senders put it behind an
+HTTPS reverse proxy. POST to `/api/signals/v1/import` with
+`Authorization: Bearer <job token>` and just these two JSON fields
+(maximum 4096 bytes), using the actual completion time in RFC 3339:
+
+```json
+{"measured_at":"2030-01-10T12:00:00Z","success":false}
+```
+
+A 204 confirms storage. Unknown sources and wrong tokens return 401,
+malformed or future reports 400, and expired, repeated or out-of-order
+reports 409. Both modes share the replay check. Silence opens an incident
+once the last measurement reaches the configured age, starting at first
+monitoring if no report has arrived. Only actual successes can resolve it.
+
+**Dependent probes.** For example, with a `summary` HTTP check accepting
+status 200 and a separate `worker` check at the same interval, add these
+rules to evaluate a single summary response per cycle:
+
+```json
+[
+  {"id":"availability","check":"summary","failures":2,"successes":1,
+   "require":{"status":["ok","late"],"lists":["pending"]},"resolve":true},
+  {"id":"backlog","check":"summary","failures":2,"successes":1,
+   "when":{"status":["ok","late"],"lists":["pending"]},
+   "require":{"empty":["pending"]},"resolve":true},
+  {"id":"worker-health","gate":"summary","check":"worker",
+   "when":{"status":["ok","late","paused"]},"failures":2,"successes":1}
+]
+```
+
+A gate must pass its probe. `when` further restricts the gate or, without
+a gate, the check itself. A skipped step keeps its counters and incident
+without retries, reminders or recovery until a fresh eligible reading.
+`require` adds conditions to the check's success criteria. `status` matches
+the JSON status string, `lists` requires arrays and `empty` requires empty
+arrays. Only declared scalar response fields are forwarded. A dependent
+check can have one direct gate and runs once if any of its rules needs it.
+For authenticated GETs, map exact HTTPS URLs to bearer token file paths in
+the top-level `bearer_files` object.
+
+
 ## Poll Gatus status feeds
 
 A panel configuration can declare read-only Gatus `/api/v1/endpoints/statuses`

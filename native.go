@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -131,7 +132,7 @@ func probeHTTP(ctx context.Context, spec CheckSpec, policy ProbePolicy) (int, st
 }
 
 func readCheckHTTP(ctx context.Context, client *http.Client, spec CheckSpec, policy ProbePolicy) (int, string, map[string]string) {
-	resp, outcome := getHTTP(ctx, client, spec.URL)
+	resp, outcome := getHTTP(ctx, client, spec.URL, policy.bearerFile)
 	if resp == nil {
 		return 0, outcome, nil
 	}
@@ -140,10 +141,15 @@ func readCheckHTTP(ctx context.Context, client *http.Client, spec CheckSpec, pol
 		return resp.StatusCode, "unexpected_status", nil
 	}
 	statusOnly := len(spec.Statuses) > 0 && spec.Expect == "" && len(spec.ExpectJSON) == 0
-	if statusOnly && len(policy.ResponseFields) == 0 {
+	if policy.document == nil && statusOnly && len(policy.ResponseFields) == 0 {
 		return resp.StatusCode, "ok", nil
 	}
 	body, outcome := readBody(resp, policy.MaxBodyBytes)
+	if policy.document != nil && outcome == "" {
+		if err := json.Unmarshal(body, policy.document); err != nil {
+			*policy.document = nil
+		}
+	}
 	if !statusOnly && len(spec.ExpectJSON) == 0 {
 		if outcome != "" {
 			return resp.StatusCode, outcome, nil
