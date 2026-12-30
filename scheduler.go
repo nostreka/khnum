@@ -70,6 +70,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.runGatusLoop(ctx, feed)
 		}()
 	}
+	if s.cfg.Backups != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			NewBackupWatcher(s.cfg, s.store, s.logger).Run(ctx)
+		}()
+	}
 	wg.Wait()
 }
 

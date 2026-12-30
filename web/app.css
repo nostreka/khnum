@@ -577,6 +577,39 @@ a {
 .status-problem + .row-text .row-status { color: var(--bad); }
 .status-stale + .row-text .row-status { color: var(--gap); }
 
+.backup + .backup,
+.backup > .backup {
+  border-top: 1px solid var(--line);
+}
+
+.backup > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.backup > summary::-webkit-details-marker {
+  display: none;
+}
+
+.backup[open] > summary > .row-chevron {
+  transform: rotate(90deg);
+}
+
+.backup-source {
+  padding: 0 var(--s4) var(--s3) calc(18px + var(--s3) + var(--s4));
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.copy-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: var(--s2);
+  padding: var(--s1) 0;
+}
+
+.copy-problem { color: var(--bad); }
+
 .impact .row-link,
 .resource-card .row-link {
   padding-left: 0;
@@ -746,4 +779,8 @@ a {
   .attention-row {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+#backups-list {
+  overflow: hidden;
 }

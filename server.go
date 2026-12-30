@@ -414,6 +414,14 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	if s.cfg.Backups != nil {
+		feed, copies, err := s.store.Backups(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not read backup state")
+			return
+		}
+		overview.addBackups(s.cfg.Backups.EvaluateBackups(feed, copies, s.now()))
+	}
 	overview.Capabilities = &SessionCapabilities{
 		Actor:      principal.Actor,
 		CanRecheck: principal.CanRecheck,

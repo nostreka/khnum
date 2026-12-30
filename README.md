@@ -213,6 +213,66 @@ confirmed failure visible. Feed-backed checks are read-only and do not support
 on-demand rechecks. Run `go test -run Gatus -v .` to exercise the adapter and
 feed polling offline.
 
+## Show which data really has a copy
+
+`backups` polls one JSON list of required copies, shows it in the panel and,
+with `email`, reports a late copy once:
+
+```json
+"backups": {
+  "url": "https://backups.example.org/coverage",
+  "token_file": "/run/khnum/backup-reader",
+  "timeout": "10s",
+  "interval": "5m",
+  "overdue_after": "26h",
+  "names": { "mail": "Mail", "mail/inbox": "Messages", "offsite": "Off-site storage" },
+  "email": {
+    "host": "smtp.example.org", "port": 587,
+    "username": "khnum", "password_file": "/run/khnum/smtp-password",
+    "from": "Khnum <khnum@example.org>", "to": "admin@example.org",
+    "panel_url": "https://panel.example.org"
+  }
+}
+```
+
+The source lists every copy that must exist, also one that was never made:
+
+```json
+{
+  "observed_at": "2030-01-10T12:00:00Z",
+  "backup_coverage": [
+    {
+      "target": "app-01", "deployment": "mail", "unit": "main", "backup": "inbox",
+      "destination": "offsite",
+      "outcome": "succeeded", "completed_at": "2030-01-10T00:12:00Z",
+      "last_success_at": "2030-01-10T00:12:00Z",
+      "last_verified_at": "2030-01-02T09:00:00Z",
+      "last_readback_at": "2030-01-02T09:00:00Z", "last_readback_outcome": "succeeded"
+    }
+  ]
+}
+```
+
+- Data of an application has `deployment`, `unit` and `backup`. Data of the
+  platform itself has `source` instead. Leave out times that do not exist.
+- `outcome` (`succeeded` or `failed`) and `completed_at` describe the latest run, `last_success_at` the
+  latest copy that exists. `last_verified_at` is the latest restore test that
+  succeeded and `last_readback_at` the latest one that finished.
+- A copy is late when its last success, or for a new copy the moment Khnum
+  first saw it, is older than `overdue_after`. The default of 26 hours leaves
+  daily copies room to start and finish at slightly different times.
+- A late copy makes the verdict `degraded`. A failed run beside a copy that is
+  still fresh and a restore that was never tested are shown, but need no
+  attention by themselves.
+- As soon as the list cannot be read, is empty, incomplete or old, Khnum keeps
+  the last one and reports the state as unknown. It never calls a copy late
+  because the source is gone.
+- One message goes out per late copy, also across restarts, and another one
+  only after that copy succeeded again and became late once more. Losing the source for longer than
+  `overdue_after` is reported once as well. The mail server must offer STARTTLS.
+- `names` maps `deployment/unit`, `deployment`, `deployment/backup`, `source`,
+  `target` and `destination` values to what people call them.
+
 ## Describe dependencies and planned outages
 
 A panel configuration can add `resources` and `maintenance`. Machines and
