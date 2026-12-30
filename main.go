@@ -46,7 +46,7 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  khnum [-json] FILE")
-		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH] [-read-only-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "  khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
@@ -84,6 +84,7 @@ func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to trusted local panel config JSON")
 	dbPath := fs.String("db", "khnum.db", "path to SQLite database file")
+	remoteOrigin := fs.String("remote-origin", "", "serve only OIDC sessions behind this HTTPS origin")
 	listenAddr := fs.String("listen", "127.0.0.1:8090", "loopback listen address")
 	tokenFile := fs.String("token-file", "", "optional path to write the session token (mode 0600)")
 	readOnlyTokenFile := fs.String("read-only-token-file", "", "optional path to write a read-only session token (mode 0600)")
@@ -91,7 +92,7 @@ func runServe(args []string) int {
 		return 2
 	}
 	if *configPath == "" || fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-token-file PATH] [-read-only-token-file PATH]")
+		fmt.Fprintln(os.Stderr, "Usage: khnum serve -config FILE [-db PATH] [-listen 127.0.0.1:8090] [-remote-origin HTTPS_ORIGIN] [-token-file PATH] [-read-only-token-file PATH]")
 		return 2
 	}
 	if err := validateLoopbackAddr(*listenAddr); err != nil {
@@ -122,6 +123,18 @@ func runServe(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if *remoteOrigin != "" {
+		if *tokenFile != "" || *readOnlyTokenFile != "" {
+			fmt.Fprintln(os.Stderr, "remote mode does not accept local token flags")
+			return 2
+		}
+		client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		srv.remote, err = configureRemote(ctx, *remoteOrigin, client)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
 	}
 	rechecks := NewRecheckManager(ctx, cfg, store, nil)
 	srv.SetRecheckManager(rechecks)
@@ -175,7 +188,7 @@ func runServe(args []string) int {
 	fmt.Fprintf(os.Stderr, "khnum panel listening on http://%s\n", ln.Addr().String())
 	if *tokenFile != "" {
 		fmt.Fprintf(os.Stderr, "session token written to %s\n", *tokenFile)
-	} else {
+	} else if srv.remote == nil {
 		fmt.Fprintf(os.Stderr, "session token: %s\n", srv.Token())
 	}
 

@@ -74,7 +74,7 @@ func generateOperationID() (string, error) {
 // operation for the same checkID (deduplicating double clicks and concurrent requests).
 // The probe runs in the server lifecycle context so closing the caller's tab or
 // HTTP connection does not cancel the operation.
-func (m *RecheckManager) Trigger(checkID, initiator string) (RecheckOperation, bool, error) {
+func (m *RecheckManager) Trigger(checkID, initiator string, authorize func(context.Context) bool) (RecheckOperation, bool, error) {
 	spec, ok := m.cfg.Check(checkID)
 	if !ok {
 		return RecheckOperation{}, false, fmt.Errorf("%w %q", errUnknownCheck, checkID)
@@ -121,11 +121,11 @@ func (m *RecheckManager) Trigger(checkID, initiator string) (RecheckOperation, b
 	m.wg.Add(1)
 	m.mu.Unlock()
 
-	go m.run(spec, op)
+	go m.run(spec, op, authorize)
 	return op, false, nil
 }
 
-func (m *RecheckManager) run(spec CheckSpec, op RecheckOperation) {
+func (m *RecheckManager) run(spec CheckSpec, op RecheckOperation, authorize func(context.Context) bool) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.inFlight, spec.ID)
@@ -134,6 +134,16 @@ func (m *RecheckManager) run(spec CheckSpec, op RecheckOperation) {
 		m.wg.Done()
 	}()
 
+	if authorize != nil && !authorize(m.baseCtx) {
+		finished := m.now().UTC()
+		op.Status = "interrupted"
+		op.RejectReason = "authorization_failed"
+		op.FinishedAt = &finished
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.store.CompleteRecheckOperation(ctx, op)
+		return
+	}
 	timeout := m.cfg.ProbePolicyFor(spec).Timeout
 	probeCtx, cancel := context.WithTimeout(m.baseCtx, timeout)
 	defer cancel()
