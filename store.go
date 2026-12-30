@@ -24,6 +24,7 @@ type Sample struct {
 	ValidFor   time.Duration
 	Status     int
 	Outcome    string
+	Filesystem *FilesystemUsage // numbers of an "ok" filesystem reading
 }
 
 // RecordResult reports whether a sample updated the current check state.
@@ -43,6 +44,7 @@ type CheckState struct {
 	LatestValidUntil        time.Time
 	LatestStatus            int
 	LatestOutcome           string
+	LatestFilesystem        *FilesystemUsage
 	LastConfirmedOutcome    string
 	LastConfirmedStatus     int
 	LastConfirmedAt         time.Time
@@ -133,6 +135,17 @@ CREATE INDEX IF NOT EXISTS idx_recheck_operations_requested
 
 CREATE INDEX IF NOT EXISTS idx_recheck_operations_check_requested
 	ON recheck_operations(check_id, requested_at DESC);
+
+CREATE TABLE IF NOT EXISTS filesystem_measurements (
+	check_id TEXT NOT NULL,
+	measured_at TEXT NOT NULL,
+	total_bytes INTEGER NOT NULL,
+	free_bytes INTEGER NOT NULL,
+	available_bytes INTEGER NOT NULL,
+	inodes_total INTEGER NOT NULL,
+	inodes_free INTEGER NOT NULL,
+	PRIMARY KEY (check_id, measured_at)
+) WITHOUT ROWID;
 `
 
 func OpenStore(path string) (*Store, error) {
@@ -168,7 +181,7 @@ func (s *Store) Close() error {
 
 func isConfirmedOutcome(outcome string) bool {
 	switch outcome {
-	case "ok", "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large":
+	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large":
 		return true
 	default:
 		return false
@@ -444,12 +457,29 @@ func insertObservationTx(ctx context.Context, tx *sql.Tx, s Sample, measuredAt, 
 		formatTime(measuredAt), formatTime(receivedAt), formatTime(validUntil),
 		s.Status, s.Outcome, acc, reason,
 	)
+	if u := s.Filesystem; err == nil && u != nil {
+		// A repeated reading keeps the numbers that came first.
+		_, err = tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO filesystem_measurements (
+				check_id, measured_at, total_bytes, free_bytes, available_bytes, inodes_total, inodes_free
+			) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			s.CheckID, formatTime(measuredAt), u.TotalBytes, u.FreeBytes, u.AvailableBytes, u.InodesTotal, u.InodesFree)
+	}
 	return err
 }
 
 // AllStates returns all persisted check states keyed by check_id.
 func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	filesystems, err := latestFilesystemsTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
@@ -466,7 +496,32 @@ func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
 		if err != nil {
 			return nil, err
 		}
+		st.LatestFilesystem = filesystems[st.CheckID]
 		out[st.CheckID] = st
+	}
+	return out, rows.Err()
+}
+
+// latestFilesystemsTx returns the numbers behind the latest readings. A reading
+// that failed has none, so older numbers never stand in for it.
+func latestFilesystemsTx(ctx context.Context, tx *sql.Tx) (map[string]*FilesystemUsage, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT m.check_id, m.total_bytes, m.free_bytes, m.available_bytes, m.inodes_total, m.inodes_free
+		FROM filesystem_measurements m
+		JOIN check_state s ON s.check_id = m.check_id AND s.latest_measured_at = m.measured_at
+		WHERE s.latest_outcome = 'ok'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]*FilesystemUsage)
+	for rows.Next() {
+		var id string
+		var u FilesystemUsage
+		if err := rows.Scan(&id, &u.TotalBytes, &u.FreeBytes, &u.AvailableBytes, &u.InodesTotal, &u.InodesFree); err != nil {
+			return nil, err
+		}
+		out[id] = &u
 	}
 	return out, rows.Err()
 }
@@ -517,11 +572,12 @@ type OverviewCounts struct {
 }
 
 type AttemptView struct {
-	Outcome    string    `json:"outcome"`
-	HTTPStatus int       `json:"http_status,omitempty"`
-	MeasuredAt time.Time `json:"measured_at"`
-	ReceivedAt time.Time `json:"received_at"`
-	ValidUntil time.Time `json:"valid_until"`
+	Outcome    string           `json:"outcome"`
+	HTTPStatus int              `json:"http_status,omitempty"`
+	MeasuredAt time.Time        `json:"measured_at"`
+	ReceivedAt time.Time        `json:"received_at"`
+	ValidUntil time.Time        `json:"valid_until"`
+	Filesystem *FilesystemUsage `json:"filesystem,omitempty"`
 }
 
 type ConfirmedView struct {
@@ -541,7 +597,8 @@ type CheckView struct {
 	ID            string         `json:"id"`
 	Target        Target         `json:"target"`
 	Source        string         `json:"source"`
-	Gap           *string        `json:"gap"` // null, "never_observed", "unreachable", "stale", "future"
+	Mount         string         `json:"mount,omitempty"` // set for a reported filesystem
+	Gap           *string        `json:"gap"`             // null, "never_observed", "unreachable", "stale", "future"
 	Latest        *AttemptView   `json:"latest"`
 	LastConfirmed *ConfirmedView `json:"last_confirmed"`
 	Problem       *ProblemView   `json:"problem"`
@@ -568,8 +625,9 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		ID:          spec.ID,
 		Target:      spec.Target,
 		Source:      spec.URL,
+		Mount:       spec.mount,
 		Resource:    spec.resource,
-		Recheckable: !spec.fromGatus,
+		Recheckable: !spec.external,
 	}
 	if !found || st.Target != spec.Target || st.Source != spec.URL || st.Revision != spec.revision {
 		cv.Gap = strPtr("never_observed")
@@ -582,6 +640,7 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		MeasuredAt: st.LatestMeasuredAt.UTC(),
 		ReceivedAt: st.LatestReceivedAt.UTC(),
 		ValidUntil: st.LatestValidUntil.UTC(),
+		Filesystem: st.LatestFilesystem,
 	}
 	if st.LastConfirmedOutcome != "" && !st.LastConfirmedAt.IsZero() {
 		cv.LastConfirmed = &ConfirmedView{

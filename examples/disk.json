@@ -1,0 +1,10 @@
+{
+  "host": "demo-01",
+  "installation": "demo-01-main",
+  "mounts": [
+    "/",
+    "/dev/shm"
+  ],
+  "server": "http://127.0.0.1:8090",
+  "token_file": "/tmp/khnum-report.token"
+}
