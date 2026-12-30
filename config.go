@@ -35,14 +35,15 @@ type RecheckLimits struct {
 
 // PanelConfig declares trusted local checks, Gatus feeds and named scopes for `khnum serve`.
 type PanelConfig struct {
-	Language    string           `json:"language,omitempty"` // panel language: "en" (default) or "pl"
-	Scopes      []ScopeSpec      `json:"scopes"`
-	Checks      []CheckSpec      `json:"checks"`
-	GatusFeeds  []GatusFeedSpec  `json:"gatus_feeds,omitempty"`
-	Recheck     *RecheckLimits   `json:"recheck,omitempty"`
-	Updates     *FeedSpec        `json:"updates,omitempty"`
-	Backups     *BackupsSpec     `json:"backups,omitempty"`
-	Deployments *DeploymentsSpec `json:"deployments,omitempty"`
+	Language    string            `json:"language,omitempty"` // panel language: "en" (default) or "pl"
+	Scopes      []ScopeSpec       `json:"scopes"`
+	Checks      []CheckSpec       `json:"checks"`
+	GatusFeeds  []GatusFeedSpec   `json:"gatus_feeds,omitempty"`
+	Recheck     *RecheckLimits    `json:"recheck,omitempty"`
+	Updates     *FeedSpec         `json:"updates,omitempty"`
+	Backups     *BackupsSpec      `json:"backups,omitempty"`
+	Deployments *DeploymentsSpec  `json:"deployments,omitempty"`
+	Filesystems []FilesystemsSpec `json:"filesystems,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`
@@ -115,7 +116,8 @@ type CheckSpec struct {
 	allowedNets []netip.Prefix
 	revision    string
 	resource    string
-	fromGatus   bool
+	external    bool   // measured elsewhere, so Khnum cannot run it
+	mount       string // set when the check is a reported filesystem
 }
 
 func validateCheckFields(t Target, rawURL, expect, timeoutStr, validForStr string) (time.Duration, time.Duration, error) {
@@ -290,11 +292,15 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 				ValidFor:    b.ValidFor,
 				validForDur: validFor,
 				revision:    "gatus:" + b.Key,
-				fromGatus:   true,
+				external:    true,
 			}
 			cfg.Checks = append(cfg.Checks, spec)
 			cfg.checkIndex[spec.ID] = spec
 		}
+	}
+
+	if err := cfg.addFilesystems(); err != nil {
+		return nil, err
 	}
 
 	cfg.scopeIndex = make(map[string]ScopeSpec, len(cfg.Scopes))

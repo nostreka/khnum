@@ -476,6 +476,7 @@ a {
   align-items: center;
   gap: var(--s2);
   margin-bottom: var(--s1);
+  overflow-wrap: anywhere;
 }
 
 .impact-title {

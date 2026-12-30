@@ -1,7 +1,7 @@
 # Khnum
 
-Khnum runs trusted, locally defined HTTP health checks from the CLI or through
-a panel backed by SQLite. Local use needs no external database,
+Khnum runs trusted, locally defined HTTP health checks and measures disk space
+from the CLI or through a panel backed by SQLite. Local use needs no external database,
 account or cloud service.
 
 ## Try it locally
@@ -96,12 +96,13 @@ optional `response_fields` extraction for JSON probes, and read-only token
 enforcement (`403 Forbidden`).
 
 The example configuration in [examples/panel.json](examples/panel.json) defines
-four scopes:
+five scopes:
 
 - `public-services` — 4 checks hitting `/health`, `/gateway`, `/bad` and `/slow`, plus 2 declared unmonitored items
 - `core-web` — 1 healthy check (`/health`) plus 1 unmonitored item
 - `small-office` — a failing machine with a dependency cycle between its
   services, and a sleeping laptop that needs no attention
+- `disk-space` — two mounts that wait for a report from `khnum disk`
 - `new-site` — an empty scope (`0` checks), which never reports healthy
 
 ## Scope health rules
@@ -356,6 +357,85 @@ checks:
   the last one and reports the state as unknown.
 - `names` maps `deployment/unit`, `deployment` and `target` values to what
   people call them.
+
+## Measure disk space
+
+`khnum disk` measures the mounts named in a file on a Linux machine. It needs
+no server and no root:
+
+```sh
+./khnum disk examples/disk.json
+./khnum disk -json examples/disk.json
+```
+
+The numbers are those of `df -B1 --output=target,avail,size,iavail,itotal`.
+`free_bytes` also counts the space reserved for root. Every mount has one of
+these outcomes:
+
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| `ok` | The filesystem mounted at exactly this path was measured | 0 |
+| `not_mounted` | Nothing is mounted there. An empty mount point would show the space of another disk, so there are no numbers | 1 |
+| `unmeasured` | The mount did not answer within 5 seconds, or gave no usable numbers | 1 |
+
+Exit 2 means that the file is wrong or that the report could not be sent.
+
+### Send it to the panel
+
+The panel declares what each machine must report:
+
+```json
+"filesystems": [
+  {
+    "host": "demo-01",
+    "installation": "demo-01-main",
+    "token_file": "/run/khnum/demo-01-report",
+    "valid_for": "5m",
+    "mounts": ["/", "/srv"]
+  }
+]
+```
+
+Every mount becomes a check of its machine with the ID
+`host/installation:mount`, here `demo-01/demo-01-main:/srv`. List it in the
+`checks` of a scope. On the machine, name the panel and the token in the file:
+
+```json
+{
+  "host": "demo-01",
+  "installation": "demo-01-main",
+  "mounts": ["/", "/srv"],
+  "server": "https://panel.example.org",
+  "token_file": "/etc/khnum/report-token"
+}
+```
+
+`khnum disk -send FILE` measures once and sends the result. Run it from a timer
+a few times within `valid_for`. To try it on one machine, use the scope "Disk
+space" of the example panel:
+
+```sh
+(umask 077 && openssl rand -hex 32 > /tmp/khnum-report.token)
+./khnum serve -config examples/panel.json -db /tmp/khnum.db
+./khnum disk -send examples/disk.json   # in another terminal
+```
+
+- Give every machine its own random token. It only lets that machine report
+  about its own installation, and opens nothing else. A token used for two
+  machines is refused. Khnum reads the token file for every report, so
+  replacing or removing the file revokes access at once.
+- The machine connects to the panel. The panel never connects to the machine
+  and sends it no commands.
+- A mount that is gone is a problem. A mount that was not measured, that the
+  report leaves out or whose last reading is older than `valid_for` is a gap.
+  None of them shows free space as current.
+- A report with a duplicate or undeclared mount or with impossible numbers is
+  refused as a whole. A late or repeated one never replaces or prolongs a newer
+  reading. Keep the clocks in sync: more than 30 seconds ahead counts as wrong.
+- Give a reinstalled machine a new `installation`, so it starts without the
+  history of the old one.
+- Khnum shows how much is free and does not yet warn when it is little. A
+  sleeping machine shows up as a gap once its last reading expires.
 
 ## Describe dependencies and planned outages
 
