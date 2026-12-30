@@ -40,6 +40,7 @@ type PanelConfig struct {
 	Checks      []CheckSpec      `json:"checks"`
 	GatusFeeds  []GatusFeedSpec  `json:"gatus_feeds,omitempty"`
 	Recheck     *RecheckLimits   `json:"recheck,omitempty"`
+	Updates     *FeedSpec        `json:"updates,omitempty"`
 	Backups     *BackupsSpec     `json:"backups,omitempty"`
 	Deployments *DeploymentsSpec `json:"deployments,omitempty"`
 
@@ -157,6 +158,11 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 	}
 	if err := validateRecheckLimits(cfg.Recheck); err != nil {
 		return nil, fmt.Errorf("recheck: %w", err)
+	}
+	if cfg.Updates != nil {
+		if err := cfg.Updates.validate(); err != nil {
+			return nil, fmt.Errorf("updates: %w", err)
+		}
 	}
 	if cfg.Backups != nil {
 		if err := cfg.Backups.validate(); err != nil {

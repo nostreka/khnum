@@ -20,6 +20,7 @@ type ResourceSpec struct {
 	DependsOn    []string     `json:"depends_on,omitempty"`
 	Sleeps       string       `json:"sleeps,omitempty"`
 	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
+	UpdateHost   string       `json:"update_host,omitempty"`
 	Deployment   string       `json:"deployment,omitempty"` // "deployment/unit" that runs the service
 }
 
@@ -168,6 +169,7 @@ func (c *PanelConfig) buildResources() error {
 			c.resources[to].usedBy = append(c.resources[to].usedBy, from)
 		}
 	}
+	updateHosts := make(map[string]bool)
 	declared := make(map[string]bool)
 	c.deployedAs = make(map[string]string)
 	for i, spec := range c.Resources {
@@ -179,6 +181,12 @@ func (c *PanelConfig) buildResources() error {
 		declared[id] = true
 		spec.Installation = k.installation
 		c.resources[id].ResourceSpec = spec
+		if host := spec.UpdateHost; host != "" {
+			if c.Updates == nil || spec.Service != "" || updateHosts[host] || strings.TrimSpace(host) != host {
+				return fmt.Errorf("resource[%d]: update_host needs a machine, an updates feed and a unique host name", i)
+			}
+			updateHosts[host] = true
+		}
 		if unit := spec.Deployment; unit != "" {
 			if c.Deployments == nil || spec.Service == "" || c.deployedAs[unit] != "" {
 				return fmt.Errorf("resource[%d]: deployment needs a service, a deployments list and a unit no other resource names", i)
@@ -316,17 +324,18 @@ func (c *PanelConfig) explainExpected(views map[string]*CheckView, now time.Time
 
 // ResourceView is a machine or service with its dependencies in both directions.
 type ResourceView struct {
-	ID           string   `json:"id"`
-	Kind         string   `json:"kind"` // "machine" or "service"
-	Host         string   `json:"host"`
-	Installation string   `json:"installation,omitempty"`
-	Service      string   `json:"service,omitempty"`
-	Name         string   `json:"name,omitempty"`
-	Description  string   `json:"description,omitempty"`
-	State        string   `json:"state"` // "failing", "unknown", "expected", "ok", "unmonitored"
-	InScope      bool     `json:"in_scope"`
-	Sleeps       string   `json:"sleeps,omitempty"`
-	DependsOn    []string `json:"depends_on"` // direct only
+	Updates      *UpdateView `json:"updates,omitempty"`
+	ID           string      `json:"id"`
+	Kind         string      `json:"kind"` // "machine" or "service"
+	Host         string      `json:"host"`
+	Installation string      `json:"installation,omitempty"`
+	Service      string      `json:"service,omitempty"`
+	Name         string      `json:"name,omitempty"`
+	Description  string      `json:"description,omitempty"`
+	State        string      `json:"state"` // "failing", "unknown", "expected", "ok", "unmonitored"
+	InScope      bool        `json:"in_scope"`
+	Sleeps       string      `json:"sleeps,omitempty"`
+	DependsOn    []string    `json:"depends_on"` // direct only
 	// Affected lists everything that depends on the resource, nearest first.
 	Affected    []AffectedView `json:"affected"`
 	Diagnostics []Diagnostic   `json:"diagnostics"`

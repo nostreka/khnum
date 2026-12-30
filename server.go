@@ -414,6 +414,9 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	if s.cfg.Updates != nil {
+		s.store.updates.apply(s.cfg, overview.Resources, s.now())
+	}
 	if s.cfg.Backups != nil {
 		feed, copies, err := s.store.Backups(r.Context())
 		if err != nil {

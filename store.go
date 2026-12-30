@@ -56,7 +56,8 @@ type CheckState struct {
 
 // Store persists check observations and state in SQLite.
 type Store struct {
-	db *sql.DB
+	updates updateCache
+	db      *sql.DB
 }
 
 const schemaSQL = `

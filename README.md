@@ -273,6 +273,40 @@ The source lists every copy that must exist, also one that was never made:
 - `names` maps `deployment/unit`, `deployment`, `deployment/backup`, `source`,
   `target` and `destination` values to what people call them.
 
+## Show pending updates on a machine
+
+Set `updates` to a read-only JSON feed and add `"update_host": "edge"` to
+the corresponding machine in `resources`. Each feed name maps to one machine.
+
+```json
+"updates": {
+  "url": "https://scanner.example.org/hosts",
+  "token_file": "/run/khnum/scanner-read",
+  "timeout": "20s", "interval": "5m"
+}
+```
+
+The scanner returns a snapshot like this one.
+
+```json
+{
+  "staleAfterHours": 24, "checksPaused": false,
+  "hosts": [{
+    "host": "edge",
+    "checks": [{"name": "packages", "observedAt": "2030-01-10T12:00:00Z", "gap": null}],
+    "updates": [{"component": "example", "installed": "1", "candidate": "2"}],
+    "rebootRequired": true
+  }]
+}
+```
+
+Include every required check with its own observation time and `gap`
+(`missing`, `failed`, `incomplete`, `stale` or `null`). Use `null` for an
+unknown restart requirement. An empty update list is conclusive only with
+fresh, complete checks. A failed poll or three missed intervals invalidate
+the snapshot. Khnum only reads the report. It never installs updates or
+restarts the machine.
+
 ## Tell a deployment from a working service
 
 `deployments` polls one JSON list of deployed units and shows it beside the
