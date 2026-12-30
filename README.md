@@ -432,7 +432,7 @@ checks:
 
 ## Measure disk space
 
-`khnum disk` measures the mounts named in a file on a Linux machine. It needs
+`khnum disk` measures the mounts named in a file on Linux or macOS. It needs
 no server and no root:
 
 ```sh
@@ -440,7 +440,9 @@ no server and no root:
 ./khnum disk -json examples/disk.json
 ```
 
-The numbers are those of `df -B1 --output=target,avail,size,iavail,itotal`.
+On Linux compare with `df -B1 --output=target,avail,size,iavail,itotal`.
+On macOS use `df -k / /System/Volumes/Data` and multiply blocks by 1024.
+Replace `/dev/shm` in the example with `/System/Volumes/Data` on macOS.
 `free_bytes` also counts the space reserved for root. Every mount has one of
 these outcomes:
 
@@ -508,6 +510,48 @@ space" of the example panel:
   history of the old one.
 - Khnum shows how much is free and does not yet warn when it is little. A
   sleeping machine shows up as a gap once its last reading expires.
+
+### Resource history
+
+Add `-resources` to each scheduled report to see load and trends on the
+machine page. Upgrade the panel first. Older panels accept the disk readings
+and ignore the additional fields. Disk-only reports also contribute to
+free-space history and establish contact after sleep.
+
+```sh
+./khnum disk -resources -json examples/disk.json
+./khnum disk -resources -send examples/disk.json
+```
+
+- CPU is the busy percentage across all cores over half a second. RAM used
+  is total minus available (on macOS, free and inactive pages). Uptime is
+  in seconds since boot. Missing readings are omitted.
+- Network rates use the change in received and sent bytes on non-loopback
+  interfaces divided by elapsed seconds. This includes virtual interfaces,
+  so traffic crossing a bridge or tunnel can appear on multiple interfaces.
+  A first reading, a reboot, a decreasing counter or a gap of `valid_for`
+  or more leaves the affected rate blank.
+- Disk trends show bytes available at each mount. APFS volumes on the same
+  container and Linux ZFS datasets in the same pool share space. Khnum
+  labels them by container device or pool name and never adds their free
+  space. Dataset quotas and reservations affect `statfs`. It cannot tell
+  you pool health, physical allocation or redundancy. Check `zpool status`
+  and `zpool list` on the host for those.
+
+The authenticated `GET /api/resources?host=demo-01` returns the last reading
+and hourly arithmetic means for the configured installation, or `{}` before
+its first report. Each metric has its own sample count. Missing hours stay
+empty. The panel retains the latest counters and up to 30 days of UTC hours.
+New disk observations expire after 24 hours or earlier at the shared
+observation limit. Pre-upgrade history and the latest check state are preserved. Cleanup runs at startup and hourly. Repeated and out-of-order
+reports cannot change a mean.
+
+Silence alone never proves a shutdown. Set `sleeps` on a machine that
+regularly sleeps. A sleep or shutdown hook can explicitly report the
+transition with `khnum disk -state sleeping -send FILE` or
+`khnum disk -state stopped -send FILE`. The panel shows when the machine
+reported it. Resume `-resources` reports on wake. These events break the
+network baseline and add no values to the trends.
 
 ## Describe dependencies and planned outages
 

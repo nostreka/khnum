@@ -286,6 +286,18 @@ type ExpectedView struct {
 	Until  *time.Time `json:"until"` // null for sleep, which ends with the next answer
 }
 
+// Silence from a periodic sender is compatible with sleep. An explicit
+// shutdown or a failed measurement while awake is not.
+func sleepGap(v *CheckView) bool {
+	if v.Latest == nil {
+		return false
+	}
+	if v.Mount != "" {
+		return v.Latest.Outcome == "sleeping" || v.Gap != nil && *v.Gap == "stale"
+	}
+	return v.Latest.Outcome == "timeout" || v.Latest.Outcome == "read_error"
+}
+
 // explainExpected marks results covered by sleep or a maintenance window.
 // Sleep explains only silence, and only while nothing on the machine answers.
 // A window does not explain a problem that was open before it started.
@@ -312,7 +324,7 @@ func (c *PanelConfig) explainExpected(views map[string]*CheckView, now time.Time
 				until := window.ends.UTC()
 				v.Expected = &ExpectedView{Kind: "maintenance", Reason: window.Reason, Until: &until}
 			}
-		} else if reason := c.resources[v.Target.Host].Sleeps; reason != "" && v.Latest != nil && (v.Latest.Outcome == "timeout" || v.Latest.Outcome == "read_error") && !answering[v.Target.Host] {
+		} else if reason := c.resources[v.Target.Host].Sleeps; reason != "" && sleepGap(v) && !answering[v.Target.Host] {
 			gapExpected = true
 			v.Expected = &ExpectedView{Kind: "sleep", Reason: reason}
 		}
