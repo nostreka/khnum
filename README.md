@@ -606,7 +606,8 @@ free-space history and establish contact after sleep.
 ./khnum disk -resources -send examples/disk.json
 ```
 
-- CPU is the busy percentage across all cores over half a second. RAM used
+- CPU is the busy percentage across all cores over at least half a second,
+  longer when the system has not updated its counters yet. RAM used
   is total minus available (on macOS, free and inactive pages). Uptime is
   in seconds since boot. Missing readings are omitted.
 - Network rates use the change in received and sent bytes on non-loopback

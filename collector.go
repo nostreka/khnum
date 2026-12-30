@@ -39,17 +39,48 @@ func measureResources(timeout time.Duration) *ResourceReading {
 
 	r.Boot = bootIdentifier(ctx)
 
-	if pcts, err := cpu.PercentWithContext(ctx, cpuSampleInterval, false); err == nil && len(pcts) == 1 {
-		v := pcts[0]
-		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 100 {
-			r.CPU = &v
-		}
-	}
+	r.CPU = measureCPU(ctx, cpuSampleInterval, cpuTimes)
 
 	if r == (ResourceReading{}) || !r.valid() {
 		return nil
 	}
 	return &r
+}
+
+func cpuTimes(ctx context.Context) (total, busy float64, ok bool) {
+	times, err := cpu.TimesWithContext(ctx, false)
+	if err != nil || len(times) != 1 {
+		return 0, 0, false
+	}
+	t := times[0]
+	// Guest time is already part of user and nice time.
+	busy = t.User + t.System + t.Nice + t.Irq + t.Softirq + t.Steal
+	return busy + t.Idle + t.Iowait, busy, true
+}
+
+// measureCPU returns the busy percentage between two samples. macOS can return
+// the same cached counters twice, which says nothing about the load, so it
+// keeps sampling until they advance and gives no reading if they never do.
+func measureCPU(ctx context.Context, interval time.Duration, sample func(context.Context) (total, busy float64, ok bool)) *float64 {
+	total, busy, ok := sample(ctx)
+	if !ok {
+		return nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(interval):
+		}
+		nextTotal, nextBusy, ok := sample(ctx)
+		if !ok {
+			return nil
+		}
+		if nextTotal > total {
+			v := math.Min(100, math.Max(0, (nextBusy-busy)/(nextTotal-total)*100))
+			return &v
+		}
+	}
 }
 
 func measureNetworkBytes(ctx context.Context) (recv, sent uint64, ok bool) {
