@@ -661,6 +661,43 @@ a {
   padding: var(--s2) var(--s4) var(--s3);
 }
 
+.measurement-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 35%) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--s2) var(--s3);
+  margin-top: var(--s2);
+  font-size: 13px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.measurement-value strong { display: block; }
+
+.hourly-trend {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 9em;
+  align-items: center;
+  gap: var(--s2);
+  text-align: right;
+}
+
+.hourly-trend svg {
+  width: 100%;
+  height: 32px;
+  border-bottom: 1px solid var(--line);
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
+@media (max-width: 639px) {
+  .hourly-trend {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
 .update-facts { overflow-wrap: anywhere; }
 .update-list summary { cursor: pointer; font-weight: 600; }
 

@@ -46,6 +46,20 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 // Run starts one polling loop per declared local check and Gatus feed and blocks until ctx is canceled.
 func (s *Scheduler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			if err := s.store.pruneResources(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				s.logger.Printf("expire resource history: %v", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
 	for _, spec := range s.cfg.Checks {
 		if spec.external {
 			continue

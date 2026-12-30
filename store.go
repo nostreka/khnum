@@ -167,13 +167,24 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL + backupSchemaSQL + deploymentSchemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	if err := initProbeStorage(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	var hasSharedSpace bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('filesystem_measurements') WHERE name='shared_space')`).Scan(&hasSharedSpace); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if !hasSharedSpace {
+		if _, err := db.Exec(`ALTER TABLE filesystem_measurements ADD COLUMN shared_space TEXT NOT NULL DEFAULT ''`); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if _, err := db.Exec(`UPDATE recheck_operations SET status = 'interrupted' WHERE status = 'running'`); err != nil {
 		db.Close()
@@ -216,6 +227,23 @@ func parseTime(v string) (time.Time, error) {
 // - Source loss (timeout/read_error) preserves last confirmed state and open problems.
 // - Only a newer, currently-fresh "ok" sample closes an open problem.
 func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	defer tx.Rollback()
+
+	result, err := recordSampleTx(ctx, tx, sample)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RecordResult{}, err
+	}
+	return result, nil
+}
+
+func recordSampleTx(ctx context.Context, tx *sql.Tx, sample Sample) (RecordResult, error) {
 	if sample.CheckID == "" || sample.MeasuredAt.IsZero() || sample.ValidFor <= 0 || sample.Outcome == "" {
 		return RecordResult{}, fmt.Errorf("invalid sample: check_id, measured_at, valid_for and outcome are required")
 	}
@@ -225,12 +253,6 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		receivedAt = time.Now().UTC()
 	}
 	validUntil := measuredAt.Add(sample.ValidFor)
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return RecordResult{}, err
-	}
-	defer tx.Rollback()
 
 	existing, err := loadCheckStateTx(ctx, tx, sample.CheckID)
 	if err != nil {
@@ -259,9 +281,6 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
 					return RecordResult{}, err
 				}
-				if err := tx.Commit(); err != nil {
-					return RecordResult{}, err
-				}
 				return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
 			}
 		} else {
@@ -269,16 +288,10 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
 					return RecordResult{}, err
 				}
-				if err := tx.Commit(); err != nil {
-					return RecordResult{}, err
-				}
 				return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
 			}
 			if measuredAt.Equal(existing.LatestMeasuredAt) {
 				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "duplicate_sample"); err != nil {
-					return RecordResult{}, err
-				}
-				if err := tx.Commit(); err != nil {
 					return RecordResult{}, err
 				}
 				return RecordResult{Accepted: false, RejectReason: "duplicate_sample"}, nil
@@ -345,9 +358,7 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 	if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, true, ""); err != nil {
 		return RecordResult{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return RecordResult{}, err
-	}
+
 	return RecordResult{Accepted: true}, nil
 }
 
@@ -489,9 +500,9 @@ func insertObservationTx(ctx context.Context, tx *sql.Tx, s Sample, measuredAt, 
 		// A repeated reading keeps the numbers that came first.
 		_, err = tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO filesystem_measurements (
-				check_id, measured_at, total_bytes, free_bytes, available_bytes, inodes_total, inodes_free
-			) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			s.CheckID, formatTime(measuredAt), u.TotalBytes, u.FreeBytes, u.AvailableBytes, u.InodesTotal, u.InodesFree)
+				check_id, measured_at, total_bytes, free_bytes, available_bytes, inodes_total, inodes_free, shared_space
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			s.CheckID, formatTime(measuredAt), u.TotalBytes, u.FreeBytes, u.AvailableBytes, u.InodesTotal, u.InodesFree, u.SharedSpace)
 	}
 	return err
 }
@@ -534,7 +545,7 @@ func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
 // that failed has none, so older numbers never stand in for it.
 func latestFilesystemsTx(ctx context.Context, tx *sql.Tx) (map[string]*FilesystemUsage, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT m.check_id, m.total_bytes, m.free_bytes, m.available_bytes, m.inodes_total, m.inodes_free
+		SELECT m.check_id, m.total_bytes, m.free_bytes, m.available_bytes, m.inodes_total, m.inodes_free, m.shared_space
 		FROM filesystem_measurements m
 		JOIN check_state s ON s.check_id = m.check_id AND s.latest_measured_at = m.measured_at
 		WHERE s.latest_outcome = 'ok'`)
@@ -546,7 +557,7 @@ func latestFilesystemsTx(ctx context.Context, tx *sql.Tx) (map[string]*Filesyste
 	for rows.Next() {
 		var id string
 		var u FilesystemUsage
-		if err := rows.Scan(&id, &u.TotalBytes, &u.FreeBytes, &u.AvailableBytes, &u.InodesTotal, &u.InodesFree); err != nil {
+		if err := rows.Scan(&id, &u.TotalBytes, &u.FreeBytes, &u.AvailableBytes, &u.InodesTotal, &u.InodesFree, &u.SharedSpace); err != nil {
 			return nil, err
 		}
 		out[id] = &u

@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	mountTimeout = 5 * time.Second
-	sendTimeout  = 15 * time.Second
+	mountTimeout    = 5 * time.Second
+	resourceTimeout = 5 * time.Second
+	sendTimeout     = 15 * time.Second
 )
 
 // DiskConfig is the file of `khnum disk` on the measured machine.
@@ -77,6 +78,8 @@ func runDisk(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "print the report as JSON")
 	send := fs.Bool("send", false, "send the report to the panel named in the file")
+	state := fs.String("state", "", "report a transition: sleeping or stopped")
+	resources := fs.Bool("resources", false, "also measure CPU, memory, network and uptime")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -84,11 +87,11 @@ func runDisk(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	if fs.NArg() != 1 {
-		return fail(fmt.Errorf("Usage: khnum disk [-json] [-send] FILE"))
+	if fs.NArg() != 1 || *state != "" && (*resources || *state != "sleeping" && *state != "stopped") {
+		return fail(fmt.Errorf("Usage: khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE"))
 	}
 	if !canMeasureMounts {
-		return fail(fmt.Errorf("khnum disk works on Linux only"))
+		return fail(fmt.Errorf("khnum disk works on Linux and macOS only"))
 	}
 	data, err := os.ReadFile(fs.Arg(0))
 	if err != nil {
@@ -103,7 +106,14 @@ func runDisk(args []string, stdout, stderr io.Writer) int {
 	}
 
 	report := FilesystemReport{Host: cfg.Host, Installation: cfg.Installation, MeasuredAt: time.Now().UTC()}
-	report.Filesystems = measureMounts(cfg.Mounts, measureMount, mountTimeout)
+	if *state != "" {
+		report.Resources = &ResourceReading{State: *state}
+	} else {
+		report.Filesystems = measureMounts(cfg.Mounts, measureMount, mountTimeout)
+		if *resources {
+			report.Resources = measureResources(resourceTimeout)
+		}
+	}
 	if *asJSON {
 		err = json.NewEncoder(stdout).Encode(report)
 	} else {
@@ -131,12 +141,88 @@ func printFilesystems(w io.Writer, report FilesystemReport) error {
 		if u := r.Usage; u != nil {
 			line += fmt.Sprintf(" available_bytes=%d free_bytes=%d total_bytes=%d inodes_free=%d inodes_total=%d",
 				u.AvailableBytes, u.FreeBytes, u.TotalBytes, u.InodesFree, u.InodesTotal)
+			if u.SharedSpace != "" {
+				line += fmt.Sprintf(" shared_space=%q", u.SharedSpace)
+			}
+		}
+		if _, err := fmt.Fprintf(w, "%s measured_at=%s\n", line, report.MeasuredAt.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+	}
+	if r := report.Resources; r != nil {
+		line := fmt.Sprintf("resources host=%q installation=%q", report.Host, report.Installation)
+		if r.State != "" {
+			line += " state=" + r.State
+		}
+		if r.CPU != nil {
+			line += fmt.Sprintf(" cpu=%.2f", *r.CPU)
+		}
+		if r.RAMUsed != nil {
+			line += fmt.Sprintf(" ram_used=%d", *r.RAMUsed)
+		}
+		if r.RAMTotal != nil {
+			line += fmt.Sprintf(" ram_total=%d", *r.RAMTotal)
+		}
+		if r.Received != nil {
+			line += fmt.Sprintf(" received=%d", *r.Received)
+		}
+		if r.Sent != nil {
+			line += fmt.Sprintf(" sent=%d", *r.Sent)
+		}
+		if r.Uptime != nil {
+			line += fmt.Sprintf(" uptime=%d", *r.Uptime)
+		}
+		if r.Boot != "" {
+			line += fmt.Sprintf(" boot=%q", r.Boot)
 		}
 		if _, err := fmt.Fprintf(w, "%s measured_at=%s\n", line, report.MeasuredAt.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// zfsSharedSpace returns the ZFS pool label (e.g. "ZFS tank") for a Linux ZFS
+// mount source, or "" for other filesystems.
+func zfsSharedSpace(fsType, source string) string {
+	if fsType != "zfs" {
+		return ""
+	}
+	pool, _, _ := strings.Cut(source, "/")
+	pool = strings.TrimSpace(pool)
+	if pool == "" || len("ZFS "+pool) > 256 {
+		return ""
+	}
+	return "ZFS " + pool
+}
+
+// apfsSharedSpace returns the APFS container label (e.g. "APFS disk3") for a
+// macOS APFS mount source such as "/dev/disk3s5" or "snapshot@/dev/disk3s1s1".
+func apfsSharedSpace(fsType, mntFrom string) string {
+	if fsType != "apfs" {
+		return ""
+	}
+	dev := mntFrom
+	if _, after, ok := strings.Cut(dev, "@"); ok {
+		dev = after
+	}
+	dev, ok := strings.CutPrefix(dev, "/dev/")
+	if !ok || !strings.HasPrefix(dev, "disk") {
+		return ""
+	}
+	rest := dev[len("disk"):]
+	digits := 0
+	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 || (digits < len(rest) && rest[digits] != 's') {
+		return ""
+	}
+	label := "APFS " + dev[:len("disk")+digits]
+	if len(label) > 256 {
+		return ""
+	}
+	return label
 }
 
 func sendFilesystems(cfg DiskConfig, report FilesystemReport) error {

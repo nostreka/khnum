@@ -80,6 +80,7 @@
     selectedScope: readScopeFromURL(),
     selectedResource: readResourceFromURL(),
     resources: new Map(),
+    measurements: null,
     data: null,
     rechecks: [],
     rechecksSignature: "",
@@ -265,7 +266,7 @@
       badges.push(makeBadge("problem", t("Problem", "Nie działa")));
     }
     if (ch.expected) {
-      badges.push(makeBadge("none", ch.expected.kind === "sleep" ? t("Asleep", "Uśpione") : t("Maintenance", "Prace serwisowe")));
+      badges.push(makeBadge("none", ch.expected.kind === "sleep" ? t("Expected sleep", "Oczekiwane uśpienie") : t("Maintenance", "Prace serwisowe")));
     } else if (ch.gap === "stale") {
       badges.push(makeBadge("stale", t("Stale", "Nieaktualne")));
     } else if (ch.gap === "future") {
@@ -298,6 +299,10 @@
         return t("Could not read from the source", "Nie udało się odczytać źródła");
       case "not_mounted":
         return t("Nothing is mounted here", "Nic nie jest tu zamontowane");
+      case "sleeping":
+        return t("Reported sleep", "Zgłoszono uśpienie");
+      case "stopped":
+        return t("Reported shutdown", "Zgłoszono wyłączenie");
       case "unmeasured":
         return t("The machine could not measure this", "Maszyna nie zdołała tego zmierzyć");
       case "gatus_failed":
@@ -337,6 +342,12 @@
     const percent = Math.floor((100 * u.available_bytes) / u.total_bytes);
     const space = `${freeSpace(u)} (${percent}%)`;
     const more = [];
+    if (u.shared_space) {
+      more.push(t(
+        `Shared space (${u.shared_space}). Do not add free space across mounts in this pool.`,
+        `Wspólne miejsce (${u.shared_space}). Nie sumuj wolnego miejsca w punktach montowania z tej samej puli.`
+      ));
+    }
     const reserved = u.free_bytes - u.available_bytes;
     if (reserved > 0) more.push(t(`Reserved for the system: ${formatBytes(reserved)}`, `Zarezerwowane dla systemu: ${formatBytes(reserved)}`));
     if (u.inodes_total > 0) {
@@ -475,6 +486,7 @@
   }
 
   function clearStatusDOM(keepScopes) {
+    clearMeasurements();
     state.data = null;
     state.lastSignature = "";
     state.lastSuccessAt = 0;
@@ -620,6 +632,7 @@
   function onSecondTick() {
     if (!state.authenticated) return;
     updateFreshnessLabel();
+    if (state.measurements?.expires <= Date.now()) measurementStatus(state.measurements);
     const timeEls = els.app.querySelectorAll("time[data-iso]");
     for (const node of timeEls) {
       updateTimeEl(node);
@@ -688,7 +701,7 @@
     }
     if (isGap(ch)) return { kind: "stale", ch, text: gapText(ch) };
     if (ch.expected) {
-      return { kind: "none", ch, text: ch.expected.kind === "sleep" ? t("Asleep, as expected", "Uśpione, zgodnie z planem") : t("Maintenance", "Prace serwisowe") };
+      return { kind: "none", ch, text: ch.expected.kind === "sleep" ? t("Expected sleep", "Oczekiwane uśpienie") : t("Maintenance", "Prace serwisowe") };
     }
     const mounts = r.checks.filter((c) => c.mount && c.latest && c.latest.filesystem);
     const space = mounts.map((c) => `${c.mount} ${freeSpace(c.latest.filesystem)}`).join(" · ");
@@ -886,7 +899,7 @@
       "li",
       "attention-row",
       el("div", "attention-id", resourceLink(host, "resource-link"), el("div", "attention-meta", t("Machine", "Maszyna"))),
-      el("div", "badge-group", makeBadge("none", t("Asleep", "Uśpione"))),
+      el("div", "badge-group", makeBadge("none", t("Expected sleep", "Oczekiwane uśpienie"))),
       el("div", "attention-details", el("div", "", checks[0].expected.reason), seen)
     );
   }
@@ -1208,6 +1221,143 @@
     return el("div", "update-facts", ...facts);
   }
 
+  function clearMeasurements() {
+    state.measurements?.controller?.abort();
+    state.measurements = null;
+  }
+
+  function measurementStatus(panel) {
+    const { data, machine } = panel;
+    const sleeping = data.state === "sleeping";
+    const stopped = data.state === "stopped";
+    const now = Math.max(serverNowMs(), Date.parse(data.now) + Date.now() - panel.receivedAt);
+    const stale = !(Date.parse(data.valid_until) > now);
+    const parts = [];
+    if (sleeping || stopped) {
+      parts.push(sleeping ? t("Reported sleep", "Zgłoszono uśpienie") : t("Reported shutdown", "Zgłoszono wyłączenie"));
+    } else {
+      if (stale) {
+        parts.push(machine.sleeps
+          ? t("No contact. The machine may be asleep.", "Brak kontaktu. Maszyna może być uśpiona.")
+          : t("No contact.", "Brak kontaktu."), " ");
+      }
+      parts.push(t("Last measurement", "Ostatni pomiar"));
+    }
+    parts.push(" ", makeTimeEl(data.measured_at, "ago-with-abs"));
+    if (Number.isFinite(data.uptime_seconds)) {
+      parts.push(t(" · Uptime at measurement: ", " · Czas pracy w chwili pomiaru: "), formatDuration(data.uptime_seconds * 1000));
+    }
+    panel.status.className = stale && !sleeping && !stopped ? "attention-unknown" : "attention-meta";
+    panel.status.replaceChildren(...parts);
+    panel.expires = stale ? Infinity : Date.now() + Date.parse(data.valid_until) - now;
+  }
+
+  // Each mark represents one reported hour. An empty hour has no mark, even at zero.
+  function hourlyTrend(hours, start, key, label, format) {
+    const points = [];
+    for (const hour of hours) {
+      const x = (Date.parse(hour.at) - start) / 3600000;
+      const value = hour.values?.[key];
+      if (x >= 0 && x < 720 && Number.isFinite(value)) points.push({ x, value });
+    }
+    if (!points.length) return el("span", "attention-meta", t("No hourly data", "Brak danych godzinowych"));
+    const values = points.map((p) => p.value);
+    const low = format(Math.min(...values));
+    const max = Math.max(...values);
+    const high = format(max);
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 720 32");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", t(
+      `${label}, hourly averages, ${points.length} hours, minimum ${low}, maximum ${high}`,
+      `${label}, średnie godzinowe, liczba godzin: ${points.length}, minimum ${low}, maksimum ${high}`
+    ));
+    const marks = document.createElementNS(ns, "path");
+    marks.setAttribute("d", points.map(({ x, value }) => `M${x} ${(30 - 28 * value / (max || 1)).toFixed(2)}h1`).join(""));
+    if (points.length === 1) {
+      marks.setAttribute("vector-effect", "non-scaling-stroke");
+      marks.setAttribute("stroke-linecap", "round");
+    }
+    svg.append(marks);
+    return el("div", "hourly-trend", svg, el("span", "attention-meta", t(`max ${high}`, `maks. ${high}`)));
+  }
+
+  function renderMeasurements(panel) {
+    const { data, machine, card } = panel;
+    if (!data.measured_at) {
+      card.textContent = t("No measurements yet.", "Nie ma jeszcze pomiarów.");
+      return;
+    }
+    panel.status = el("div");
+    measurementStatus(panel);
+    const hour = 3600000;
+    const end = Math.floor(Date.parse(data.now) / hour) * hour;
+    const start = end - 719 * hour;
+    const range = new Intl.DateTimeFormat(LOCALE, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const grid = el("div", "measurement-grid",
+      el("span", "attention-meta", t("At measurement", "W chwili pomiaru")),
+      el("span", "attention-meta", t("Hourly averages · 30 days", "Średnie godzinowe · 30 dni"),
+        " · ", range.format(start), " – ", range.format(end))
+    );
+    function row(key, label, format) {
+      const value = data.values?.[key];
+      let reading = Number.isFinite(value) ? format(value) : t("Unavailable", "Brak danych");
+      if (key === "ram" && Number.isFinite(value) && data.ram_total_bytes > 0) {
+        reading += t(" of ", " z ") + formatBytes(data.ram_total_bytes);
+      }
+      grid.append(
+        el("div", "measurement-value", label, el("strong", "", reading)),
+        hourlyTrend(data.hourly || [], start, key, label, format)
+      );
+    }
+    row("cpu", "CPU", (v) => v.toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + "%");
+    row("ram", t("RAM used", "Użycie RAM"), formatBytes);
+    const rate = (v) => formatBytes(v) + "/s";
+    row("rx", t("Received", "Odbieranie"), rate);
+    row("tx", t("Sent", "Wysyłanie"), rate);
+    for (const mount of new Set(machine.checks.map((c) => c.mount).filter(Boolean))) {
+      row(mount, t(`Free on ${mount}`, `Wolne na ${mount}`), formatBytes);
+    }
+    card.replaceChildren(panel.status, grid);
+  }
+
+  async function fetchMeasurements() {
+    const panel = state.measurements;
+    if (!panel || !state.authenticated) return;
+    panel.controller?.abort();
+    const controller = new AbortController();
+    panel.controller = controller;
+    const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const current = () => state.measurements === panel && panel.controller === controller && state.authenticated;
+    try {
+      const res = await fetch(`/api/resources?host=${encodeURIComponent(panel.machine.host)}`, {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!current()) return;
+      if (res.status === 401) {
+        showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!current()) return;
+      panel.data = data;
+      panel.receivedAt = Date.now();
+      panel.expires = Infinity;
+      renderMeasurements(panel);
+    } catch {
+      if (!current()) return;
+      panel.expires = Infinity;
+      panel.card.textContent = t("Couldn’t load measurements.", "Nie udało się wczytać pomiarów.");
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   function renderResource(data) {
     const id = state.selectedResource;
     const r = state.resources.get(id);
@@ -1229,6 +1379,9 @@
     const card = (...content) => el("div", "resource-card", ...content);
     const body = [];
     if (r.description) body.push(el("p", "", r.description));
+    if (state.measurements) {
+      body.push(block(t("Resource usage", "Wykorzystanie zasobów"), state.measurements.card));
+    }
     const unmonitored = unmonitoredEntry(r);
     if (r.checks.length > 0) {
       body.push(card(...checkDetails(r.checks)));
@@ -1276,6 +1429,13 @@
   }
 
   function renderDetails(data) {
+    const selected = state.resources.get(state.selectedResource);
+    const measured = selected?.kind === "machine" && selected.checks.some((c) => c.mount);
+    if (!measured || selected.id !== state.measurements?.machine.id) clearMeasurements();
+    if (measured) {
+      if (!state.measurements) state.measurements = { card: el("div", "resource-card", t("Loading…", "Wczytuję…")) };
+      state.measurements.machine = selected;
+    }
     keepFocus(() => {
       if (state.selectedResource) {
         for (const s of [els.attention, els.outside, els.expected, els.backups, els.deployments, els.browse]) {
@@ -1301,6 +1461,7 @@
     setRecheckFeedback("", false);
     if (!state.data) return;
     renderDetails(state.data);
+    fetchMeasurements();
     if (id) {
       els.resourceHeading.focus({ preventScroll: true });
       els.resource.scrollIntoView({ block: "start" });
@@ -1585,6 +1746,7 @@
       }
 
       if (res.status === 404) {
+        clearMeasurements();
         showApp();
         state.pollFailed = false;
         state.data = null;
@@ -1618,6 +1780,7 @@
       state.serverOffsetMs = Date.parse(data.generated_at) - state.lastSuccessAt;
       state.pollFailed = false;
       renderOverview(data);
+      fetchMeasurements();
       fetchRechecks();
       updateFreshnessLabel();
       scheduleNextPoll();
