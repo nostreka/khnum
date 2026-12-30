@@ -229,7 +229,9 @@ only the generated `runner/west` scope is needed.
 ```
 
 Use the HTTPS reverse proxy and remote origin described above for a remote
-panel. Plain HTTP is supported only on loopback. `POST /api/probes/v1` accepts
+panel. Plain HTTP is supported only on loopback. Omit `-panel` and `-token-file`
+together to run probes and optional local alerts locally without forwarding
+results to a panel. `POST /api/probes/v1` accepts
 one configured runner with its own token. The panel verifies the list revision
 and check definitions, derives targets and lifetimes locally, and never runs
 these probes itself. A panel token cannot submit results.
@@ -239,7 +241,7 @@ the matching file. Give each check a unique stable ID. A v1 list holds up to
 1024 checks and may be empty. Per-check `allowed_cidrs` can narrow the runner
 allowlist. Every resolved address must be allowed. The runner checks the file
 every two seconds and saves the accepted list atomically in `<db>.loaded.json`
-(mode 0600). Compare its `runner` and `revision` with the requested values
+(mode 0640, readable by the file's group). Compare its `runner` and `revision` with the requested values
 to confirm loading. Check process liveness and fresh observations separately.
 A missing or invalid update leaves the last good list active across restarts.
 

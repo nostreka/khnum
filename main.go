@@ -59,7 +59,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
-		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS -panel ORIGIN -token-file PATH [-db PATH]")
+		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS [-panel ORIGIN -token-file PATH] [-alerts FILE] [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
@@ -245,6 +245,10 @@ func runServe(args []string) int {
 func writeTokenFile(path, token string) error { return writePrivateFile(path, []byte(token+"\n")) }
 
 func writePrivateFile(path string, data []byte) error {
+	return writeFileWithMode(path, data, 0o600)
+}
+
+func writeFileWithMode(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".khnum-*")
 	if err != nil {
@@ -257,7 +261,7 @@ func writePrivateFile(path string, data []byte) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
