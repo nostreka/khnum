@@ -67,6 +67,13 @@ the JSON API directly with a Bearer token:
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8090/api/overview?scope=public-services"
 ```
 
+Use the star in Machines or Services to pin resources to Overview. Overrides stay
+in this browser. The Overview chart compares hourly averages for 24 hours,
+7 days or 30 days. The numbers above it are the latest readings. Disk usage
+shows the fullest measured mount. Open a machine to see individual mounts.
+The menu selects a check scope. Other failures are listed separately,
+including those on unpinned machines. Use / to search across scopes.
+
 ### Trigger a fresh recheck and return to the result
 
 From the panel, open a machine or service and click **Check now** to run a fresh
@@ -665,6 +672,8 @@ under `resources` only to add something to it:
     "depends_on": ["db-01/db-01-main/db"],
     "diagnostics": [{ "label": "Logs", "url": "https://logs.example.com/api" }]
   },
+  { "host": "app-01", "parent": "hypervisor-01", "pinned": true },
+  { "host": "hypervisor-01" },
   { "host": "laptop-01", "sleeps": "The laptop sleeps when its lid is closed" }
 ],
 "maintenance": [
@@ -684,6 +693,17 @@ under `resources` only to add something to it:
   `description` adds one sentence, for example what a check does not prove.
 - `depends_on` lists IDs. Every service also depends on its machine. Cycles
   are allowed.
+- `parent` on a virtual machine is the ID of the machine that hosts it. It
+  must be known, and parents cannot form a loop. It only describes placement.
+  To group problems as well, add the host to `depends_on`.
+- `pinned` marks a machine or service as pinned by default.
+- `target` on a machine is its name in the `backups` and `deployments` lists,
+  such as `"target": "app-01"`. One name belongs to one machine.
+- `GET /api/overview` returns `parent` and `pinned` with each resource in every
+  scope. Deployed units and services with backups carry the ID of their service
+  as `resource`, known from its `deployment`, and of their machine as `host`,
+  known from that service or from `target`. Application backups also include
+  the `deployment/unit` key in `unit`. Unknown links are omitted.
 - The panel groups problems and gaps under the resource they depend on and
   lists everything else that may be affected. The group is not a diagnosis,
   because Khnum does not know the cause.

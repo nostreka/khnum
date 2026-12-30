@@ -151,11 +151,16 @@ type BackupCounts struct {
 }
 
 type BackupServiceView struct {
-	Name    string             `json:"name"`
-	Machine string             `json:"machine"`
-	ID      string             `json:"id"`
-	State   string             `json:"state"` // "ok", "failed", "waiting", "partial", "none"
-	Sources []BackupSourceView `json:"sources"`
+	Name     string             `json:"name"`
+	Machine  string             `json:"machine"`
+	Resource string             `json:"resource,omitempty"`
+	Host     string             `json:"host,omitempty"` // id of the machine, unlike Machine
+	ID       string             `json:"id"`
+	State    string             `json:"state"` // "ok", "failed", "waiting", "partial", "none"
+	Sources  []BackupSourceView `json:"sources"`
+
+	Unit   string `json:"unit,omitempty"` // deployment/unit, absent on platform backups
+	target string
 }
 
 type BackupSourceView struct {
@@ -192,7 +197,11 @@ func (b *BackupsSpec) EvaluateBackups(feed BackupFeedState, copies []BackupCopy,
 		id := strings.Join([]string{c.Target, c.Deployment, c.Unit, c.Source}, "/")
 		service := services[id]
 		if service == nil {
-			service = &BackupServiceView{ID: id, Name: b.serviceName(c), Machine: b.name(c.Target)}
+			service = &BackupServiceView{ID: id, Name: b.serviceName(c), Machine: b.name(c.Target),
+				target: c.Target}
+			if c.Deployment != "" {
+				service.Unit = c.Deployment + "/" + c.Unit
+			}
 			services[id], sources[id] = service, map[string]*BackupSourceView{}
 		}
 		source := sources[id][c.Backup]
@@ -277,6 +286,14 @@ func serviceState(sources []BackupSourceView) string {
 		}
 	}
 	return state
+}
+
+// linkBackups names the declared service and machine that the data belongs to.
+func (c *PanelConfig) linkBackups(view *BackupsView) {
+	for i := range view.Services {
+		s := &view.Services[i]
+		s.Resource, s.Host = c.locate(s.Unit, s.target)
+	}
 }
 
 // addBackups puts the backup answer beside the scope's checks. The panel must

@@ -22,6 +22,9 @@ type ResourceSpec struct {
 	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
 	UpdateHost   string       `json:"update_host,omitempty"`
 	Deployment   string       `json:"deployment,omitempty"` // "deployment/unit" that runs the service
+	Target       string       `json:"target,omitempty"`     // the machine's name in the backups and deployments lists
+	Parent       string       `json:"parent,omitempty"`     // machine that hosts this virtual machine
+	Pinned       bool         `json:"pinned,omitempty"`     // pinned in the panel by default
 }
 
 // Diagnostic points to a place or a manual step outside Khnum.
@@ -172,6 +175,7 @@ func (c *PanelConfig) buildResources() error {
 	updateHosts := make(map[string]bool)
 	declared := make(map[string]bool)
 	c.deployedAs = make(map[string]string)
+	c.targetHosts = make(map[string]string)
 	for i, spec := range c.Resources {
 		k := resolve(spec.Host, spec.Installation, spec.Service)
 		id := resourceID(k)
@@ -188,16 +192,37 @@ func (c *PanelConfig) buildResources() error {
 			updateHosts[host] = true
 		}
 		if unit := spec.Deployment; unit != "" {
-			if c.Deployments == nil || spec.Service == "" || c.deployedAs[unit] != "" {
-				return fmt.Errorf("resource[%d]: deployment needs a service, a deployments list and a unit no other resource names", i)
+			if c.Deployments == nil && c.Backups == nil || spec.Service == "" || c.deployedAs[unit] != "" {
+				return fmt.Errorf("resource[%d]: deployment needs a service, a deployments or backups list and a unit no other resource names", i)
 			}
 			c.deployedAs[unit] = id
+		}
+		if target := spec.Target; target != "" {
+			if c.Deployments == nil && c.Backups == nil || spec.Service != "" || c.targetHosts[target] != "" {
+				return fmt.Errorf("resource[%d]: target needs a machine, a deployments or backups list and a name no other machine uses", i)
+			}
+			c.targetHosts[target] = id
+		}
+		if spec.Parent != "" {
+			parent := c.resources[spec.Parent]
+			if spec.Service != "" || parent == nil || parent.Service != "" {
+				return fmt.Errorf("resource[%d]: parent needs a machine and must name another known machine, got %q", i, spec.Parent)
+			}
 		}
 		for _, dep := range spec.DependsOn {
 			if c.resources[dep] == nil || dep == id {
 				return fmt.Errorf("resource[%d]: depends_on must name another known resource, got %q", i, dep)
 			}
 			link(id, dep)
+		}
+	}
+	for i, spec := range c.Resources {
+		seen := map[string]bool{spec.Host: true}
+		for parent := spec.Parent; parent != ""; parent = c.resources[parent].Parent {
+			if seen[parent] {
+				return fmt.Errorf("resource[%d]: parents of %q form a loop", i, spec.Host)
+			}
+			seen[parent] = true
 		}
 	}
 	for id, r := range c.resources {
@@ -240,6 +265,15 @@ func (c *PanelConfig) buildResources() error {
 		}
 	}
 	return nil
+}
+
+// locate finds the declared service of a "deployment/unit" and its machine. Without
+// a declared service, only the machine that declares the target is known.
+func (c *PanelConfig) locate(unit, target string) (resource, host string) {
+	if id := c.deployedAs[unit]; id != "" {
+		return id, c.resources[id].Host
+	}
+	return "", c.targetHosts[target]
 }
 
 func (m *MaintenanceSpec) active(now time.Time) bool {
@@ -347,6 +381,8 @@ type ResourceView struct {
 	State        string      `json:"state"` // "failing", "unknown", "expected", "ok", "unmonitored"
 	InScope      bool        `json:"in_scope"`
 	Sleeps       string      `json:"sleeps,omitempty"`
+	Parent       string      `json:"parent,omitempty"` // placement only, says nothing about health
+	Pinned       bool        `json:"pinned"`
 	DependsOn    []string    `json:"depends_on"` // direct only
 	// Affected lists everything that depends on the resource, nearest first.
 	Affected    []AffectedView `json:"affected"`
@@ -428,6 +464,7 @@ func (c *PanelConfig) addImpact(o *ScopeOverview, scope ScopeSpec, views map[str
 			ID: id, Kind: r.kind(), Host: r.Host, Installation: r.Installation, Service: r.Service,
 			Name: strings.TrimSpace(r.Name), Description: strings.TrimSpace(r.Description),
 			State: states[id], InScope: inScope[id], Sleeps: r.Sleeps,
+			Parent: r.Parent, Pinned: r.Pinned,
 			DependsOn:   append([]string{}, r.dependsOn...),
 			Affected:    c.reach([]string{id}, dependents),
 			Diagnostics: append([]Diagnostic{}, r.Diagnostics...),

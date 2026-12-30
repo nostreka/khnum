@@ -150,8 +150,68 @@ func TestIncidentOutsideScopeIsShownWithoutChangingTheVerdict(t *testing.T) {
 	}
 }
 
+// Catches: placement that changes health, and links missing outside the scope.
+func TestParentAndPinnedAreDescriptive(t *testing.T) {
+	cfg := impactConfig(t, `,"resources":[
+		{"host":"vm-01","parent":"big-01","pinned":true},
+		{"host":"vm-01","service":"api","pinned":true}]`, "vm-01/api", "big-01/")
+	cfg.Scopes[0].Checks = []string{"vm-01/api"}
+	o := overviewAt(t, cfg, impactNow, map[string]string{"vm-01/api": "ok", "big-01/": "unexpected_status"}, map[string]time.Time{"big-01/": impactNow})
+	got := make(map[string]ResourceView)
+	for _, r := range o.Resources {
+		got[r.ID] = r
+	}
+	vm, big := got["vm-01"], got["big-01"]
+	if vm.Parent != "big-01" || !vm.Pinned || !got["vm-01/main/api"].Pinned || big.Parent != "" || big.Pinned || big.InScope {
+		t.Fatalf("resources = %+v", got)
+	}
+	if o.Verdict != "healthy" || len(o.Incidents) != 0 || len(vm.DependsOn) != 0 || len(big.Affected) != 0 {
+		t.Fatalf("parent changed health: %s %+v", o.Verdict, o.Incidents)
+	}
+}
+
+// Catches: a backup or unit linked by its displayed name, or not at all.
+func TestListsLinkToDeclaredResources(t *testing.T) {
+	cfg := impactConfig(t, `,"backups":{"url":"https://lists.example.org/","timeout":"5s","interval":"1m"},
+		"deployments":{"url":"https://lists.example.org/","timeout":"5s","interval":"1m"},
+		"resources":[{"host":"id-1","name":"Server","target":"server"},{"host":"id-1","service":"api","deployment":"api/main"}]`, "id-1/api")
+	links := make(map[string][2]string)
+	backups := cfg.Backups.EvaluateBackups(BackupFeedState{}, []BackupCopy{
+		{Target: "server", Deployment: "api", Unit: "main", Backup: "data", Destination: "far"},
+		{Target: "server", Source: "platform", Destination: "far"},
+		{Target: "Server", Source: "other", Destination: "far"},
+	}, impactNow)
+	cfg.linkBackups(backups)
+	for _, s := range backups.Services {
+		links[s.ID] = [2]string{s.Resource, s.Host}
+	}
+	for _, u := range cfg.EvaluateDeployments(DeploymentFeedState{Units: []DeployedUnit{
+		{Deployment: "api", Unit: "main", Target: "server"},
+		{Deployment: "db", Unit: "main", Target: "server"},
+		{Deployment: "far", Unit: "main", Target: "elsewhere"},
+	}}, impactNow).Units {
+		links[u.ID] = [2]string{u.Resource, u.Host}
+	}
+	want := map[string][2]string{
+		"server/api/main/": {"id-1/main/api", "id-1"}, "server///platform": {"", "id-1"}, "Server///other": {},
+		"api/main": {"id-1/main/api", "id-1"}, "db/main": {"", "id-1"}, "far/main": {},
+	}
+	if !reflect.DeepEqual(links, want) {
+		t.Fatalf("links = %v", links)
+	}
+}
+
 func TestInvalidResources(t *testing.T) {
+	const lists = `"backups":{"url":"https://lists.example.org/","timeout":"5s","interval":"1m"},`
 	for name, extra := range map[string]string{
+		"unknown parent":      `"resources":[{"host":"a","parent":"missing"}]`,
+		"own parent":          `"resources":[{"host":"a","parent":"a"}]`,
+		"parent loop":         `"resources":[{"host":"a","parent":"b"},{"host":"b","parent":"c"},{"host":"c","parent":"b"}]`,
+		"service as parent":   `"resources":[{"host":"a","parent":"b/s"},{"host":"b","service":"s"}]`,
+		"parent of a service": `"resources":[{"host":"a","service":"s","parent":"b"},{"host":"b"}]`,
+		"target without list": `"resources":[{"host":"a","target":"x"}]`,
+		"target of a service": lists + `"resources":[{"host":"a","service":"s","target":"x"}]`,
+		"shared target":       lists + `"resources":[{"host":"a","target":"x"},{"host":"b","target":"x"}]`,
 		"unknown dependency":  `"resources":[{"host":"a","depends_on":["missing"]}]`,
 		"own dependency":      `"resources":[{"host":"a","depends_on":["a"]}]`,
 		"declared twice":      `"resources":[{"host":"a"},{"host":"a"}]`,

@@ -6,9 +6,12 @@
   <title>Khnum</title>
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/metrics.css">
+  <script src="/static/metrics.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <div class="landscape" aria-hidden="true"><!-- landscape --></div>
   <main id="signin" class="signin-wrap" hidden>
     <section class="signin-card" aria-labelledby="signin-title">
       <p class="wordmark">Khnum</p>
@@ -31,23 +34,29 @@
   </main>
 
   <div id="app" class="app-shell" hidden>
-    <header class="topbar">
-      <div class="topbar-inner">
-        <div class="topbar-brand">
-          <span class="wordmark">Khnum</span>
-          <button type="button" id="signout-mobile" class="btn btn-link mobile-only" data-pl="Wyloguj">Sign out</button>
-        </div>
-        <div id="topbar-scope" class="topbar-scope">
-          <label for="scope-select" class="scope-label" data-pl="Zakres">Scope</label>
-          <select id="scope-select" class="scope-select"></select>
-        </div>
-        <div class="topbar-actions">
-          <span id="freshness-text" class="freshness-text">Loading…</span>
-          <button type="button" id="refresh-btn" class="btn btn-secondary" aria-describedby="refresh-desc" data-pl="Odśwież">Refresh</button>
-          <span id="refresh-desc" class="sr-only" data-pl="Wczytuje zapisane wyniki. Nie uruchamia kontroli.">Reloads stored results. Does not run checks.</span>
-          <button type="button" id="signout-desktop" class="btn btn-link desktop-only" data-pl="Wyloguj">Sign out</button>
+    <header class="mast">
+      <div class="topbar">
+        <div class="wordmark">Khnum</div>
+        <div class="tools">
+          <button type="button" id="find" data-icon="search" data-label="Szukaj" title="Search"></button>
+          <button type="button" id="refresh-btn" data-icon="refresh" data-label="Odśwież" title="Refresh" aria-describedby="refresh-desc"></button>
+          <span id="refresh-desc" class="sr-only" data-pl="Odśwież wyniki bez uruchamiania kontroli">Reload saved results without running checks</span>
+          <button type="button" id="options" data-icon="menu" data-label="Menu" title="Menu" aria-expanded="false" aria-controls="panel-options"></button>
+          <div id="panel-options" hidden>
+            <div id="topbar-scope">
+              <label for="scope-select" data-pl="Zakres">Scope</label>
+              <select id="scope-select" class="scope-select"></select>
+            </div>
+            <button type="button" id="signout" class="btn" data-pl="Wyloguj">Sign out</button>
+          </div>
         </div>
       </div>
+      <nav class="tabs main-tabs" id="nav">
+        <button data-page="overview" data-icon="overview"><span data-pl="Przegląd">Overview</span></button>
+        <button data-page="machines" data-icon="machines"><span data-pl="Maszyny">Machines</span></button>
+        <button data-page="services" data-icon="services"><span data-pl="Usługi">Services</span></button>
+        <button data-page="checks" data-icon="checks"><span data-pl="Kontrole">Checks</span></button>
+      </nav>
     </header>
 
     <main class="container">
@@ -55,11 +64,14 @@
         <span id="verdict-icon" class="verdict-icon" aria-hidden="true"></span>
         <h1 id="verdict-heading" class="verdict-heading" tabindex="-1" data-pl="Wczytuję…">Loading…</h1>
         <p id="verdict-summary" class="verdict-summary"></p>
+        <span id="freshness-text"></span>
+        <button id="scope-link" class="text-btn" data-page="checks" data-pl="Kontrole">Checks</button>
       </section>
 
       <p id="stale-data-label" class="muted-note" data-pl="Poniżej ostatnie otrzymane dane." hidden>Last received data is shown below.</p>
       <p id="recheck-feedback" class="recheck-feedback" role="status" aria-live="polite" hidden></p>
 
+      <div id="page-tabs" data-live class="tabs" hidden></div>
       <section id="resource" class="section" aria-labelledby="resource-heading" hidden>
         <p class="resource-back"><a id="resource-back" href="/" data-pl="← Wróć do przeglądu">← Back to overview</a></p>
         <div class="resource-title">
@@ -82,7 +94,7 @@
 
       <section id="outside" class="section" aria-labelledby="outside-heading" hidden>
         <h2 id="outside-heading" class="section-heading" data-pl="Poza tym zakresem">Outside this scope's checks</h2>
-        <p class="muted-note" data-pl="Nie zmienia to oceny powyżej, ale coś z tego zakresu od tego zależy.">These do not change the verdict above, but something in this scope is on or depends on them.</p>
+        <p class="muted-note" data-pl="Bez wpływu na wynik wybranego zakresu.">These do not change the selected scope’s verdict.</p>
         <ul id="outside-list" class="attention-list" data-live></ul>
       </section>
 
@@ -91,9 +103,20 @@
         <ul id="expected-list" class="attention-list" data-live></ul>
       </section>
 
+      <section id="dashboard" hidden>
+        <div class="chart-area">
+          <button class="tool" data-page="machines" data-label="Wybierz maszyny" title="Choose machines" data-icon="tune"></button>
+          <div id="metrics"></div>
+          <p class="muted-note" id="pin-hint" data-pl="Przypnij maszyny gwiazdką.">Pin machines with the star.</p>
+        </div>
+        <div id="pinned" data-live></div>
+      </section>
+      <div id="empty-view" class="muted-note" hidden></div>
       <section id="backups" class="section" aria-labelledby="backups-heading" hidden>
         <h2 id="backups-heading" class="section-heading" data-pl="Kopie zapasowe">Backups</h2>
         <p id="backups-summary" class="muted-note"></p>
+        <label class="filter"><input type="checkbox" id="unproven"> <span data-pl="Bez potwierdzonego odtworzenia">No successful restore test</span></label>
+        <p id="no-copies" hidden data-pl="Brak wyników">No matches</p>
         <div id="backups-list" class="machines" data-live></div>
       </section>
 
@@ -106,11 +129,11 @@
       <section id="browse" class="section" aria-labelledby="browse-heading" hidden>
         <h2 id="browse-heading" class="sr-only" data-pl="Maszyny i usługi">Machines and services</h2>
         <div class="search">
-          <label for="search-input" class="field-label" data-pl="Szukaj maszyny lub usługi we wszystkich zakresach">Find a machine or service in any scope</label>
+          <label for="search-input" class="sr-only" data-pl="Szukaj maszyny lub usługi we wszystkich zakresach">Find a machine or service in any scope</label>
           <input id="search-input" class="search-input" type="search" autocomplete="off" spellcheck="false" aria-describedby="search-note">
           <p id="search-note" class="muted-note search-note" role="status"></p>
         </div>
-        <div id="browse-list" class="machines" data-live></div>
+        <div id="browse-list" data-live></div>
       </section>
 
       <details id="rechecks" class="section tech" hidden>
