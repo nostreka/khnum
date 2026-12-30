@@ -142,7 +142,7 @@ func (r *runner) load(path string) (*generation, error) {
 	}
 	for i := range cfg.Checks {
 		c := &cfg.Checks[i]
-		c.runner = "" // Execute here. Only the panel treats these as remote.
+		c.external = false // Execute here. Only the panel treats these as remote.
 		if len(c.allowedNets) == 0 {
 			c.allowedNets = r.allowed
 		}

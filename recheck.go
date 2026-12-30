@@ -73,7 +73,7 @@ func (m *RecheckManager) Trigger(checkID, initiator string, authorize func(conte
 	if !ok {
 		return RecheckOperation{}, false, fmt.Errorf("%w %q", errUnknownCheck, checkID)
 	}
-	if spec.fromGatus || spec.runner != "" {
+	if spec.external {
 		return RecheckOperation{}, false, fmt.Errorf("%w %q", errCheckNotRecheckable, checkID)
 	}
 	if initiator == "" {

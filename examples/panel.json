@@ -38,6 +38,14 @@
       ]
     },
     {
+      "id": "disk-space",
+      "name": "Disk space",
+      "checks": [
+        "demo-01/demo-01-main:/",
+        "demo-01/demo-01-main:/dev/shm"
+      ]
+    },
+    {
       "id": "new-site",
       "name": "New site",
       "checks": []
@@ -169,6 +177,18 @@
       "timeout": "1s",
       "interval": "5s",
       "valid_for": "20s"
+    }
+  ],
+  "filesystems": [
+    {
+      "host": "demo-01",
+      "installation": "demo-01-main",
+      "token_file": "/tmp/khnum-report.token",
+      "valid_for": "2m",
+      "mounts": [
+        "/",
+        "/dev/shm"
+      ]
     }
   ],
   "resources": [

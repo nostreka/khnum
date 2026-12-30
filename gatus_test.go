@@ -151,7 +151,7 @@ func TestGatusFeedConfigValidation(t *testing.T) {
 		t.Fatalf("valid config failed: %v", err)
 	}
 	spec, ok := cfg.Check("web-gatus")
-	if !ok || !spec.fromGatus || spec.revision != "gatus:apps_web" {
+	if !ok || !spec.external || spec.revision != "gatus:apps_web" {
 		t.Fatalf("unexpected spec: %+v ok=%v", spec, ok)
 	}
 

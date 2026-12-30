@@ -47,7 +47,7 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 func (s *Scheduler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, spec := range s.cfg.Checks {
-		if spec.fromGatus || spec.runner != "" {
+		if spec.external {
 			continue
 		}
 		spec := spec

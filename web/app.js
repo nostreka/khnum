@@ -271,11 +271,11 @@
     } else if (ch.gap === "future") {
       badges.push(makeBadge("stale", t("Clock skew", "Zły zegar")));
     } else if (ch.gap === "unreachable") {
-      badges.push(makeBadge("unreachable", t("Unreachable", "Brak odpowiedzi")));
+      badges.push(makeBadge("unreachable", ch.mount ? t("Not measured", "Brak pomiaru") : t("Unreachable", "Brak odpowiedzi")));
     } else if (ch.gap === "never_observed") {
       badges.push(makeBadge("none", t("Never observed", "Brak pomiaru")));
     } else if (!ch.problem && ch.latest && ch.latest.outcome === "ok") {
-      badges.push(makeBadge("ok", t("OK", "Działa")));
+      badges.push(makeBadge("ok", ch.mount ? t("Measured", "Zmierzone") : t("OK", "Działa")));
     }
     return badges;
   }
@@ -296,6 +296,10 @@
         return t("The target address is not allowed", "Adres celu jest niedozwolony");
       case "read_error":
         return t("Could not read from the source", "Nie udało się odczytać źródła");
+      case "not_mounted":
+        return t("Nothing is mounted here", "Nic nie jest tu zamontowane");
+      case "unmeasured":
+        return t("The machine could not measure this", "Maszyna nie zdołała tego zmierzyć");
       case "gatus_failed":
         return t("Gatus reports a failure without a cause", "Gatus zgłasza awarię bez podania przyczyny");
       case "gatus_missing_endpoint":
@@ -311,6 +315,40 @@
     }
   }
 
+  function formatBytes(bytes) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let i = 0;
+    while (bytes >= 1024 && i < units.length - 1) {
+      bytes /= 1024;
+      i += 1;
+    }
+    return `${bytes.toLocaleString(LOCALE, { maximumFractionDigits: bytes < 10 && i > 0 ? 1 : 0 })} ${units[i]}`;
+  }
+
+  function freeSpace(u) {
+    const [free, total] = [formatBytes(u.available_bytes), formatBytes(u.total_bytes)];
+    return t(`${free} of ${total}`, `${free} z ${total}`);
+  }
+
+  // An expired reading says what was free then, never what is free now.
+  function filesystemLines(ch) {
+    const u = ch.latest && ch.latest.filesystem;
+    if (!u) return [];
+    const percent = Math.floor((100 * u.available_bytes) / u.total_bytes);
+    const space = `${freeSpace(u)} (${percent}%)`;
+    const more = [];
+    const reserved = u.free_bytes - u.available_bytes;
+    if (reserved > 0) more.push(t(`Reserved for the system: ${formatBytes(reserved)}`, `Zarezerwowane dla systemu: ${formatBytes(reserved)}`));
+    if (u.inodes_total > 0) {
+      const [free, total] = [u.inodes_free.toLocaleString(LOCALE), u.inodes_total.toLocaleString(LOCALE)];
+      more.push(t(`Free inodes: ${free} of ${total}`, `Wolne i-węzły: ${free} z ${total}`));
+    }
+    return [
+      el("div", ch.gap ? "attention-meta" : "", ch.gap ? t("Free at that time: ", "Było wtedy wolne: ") : t("Free: ", "Wolne: "), space),
+      more.length > 0 ? el("div", "attention-meta", more.join(" · ")) : "",
+    ];
+  }
+
   // Up to three names of the resources behind the given checks.
   function namesOf(resources) {
     return joinNames(resources.map(resourceName));
@@ -322,8 +360,13 @@
     return names.slice(0, 3).join(", ") + (more > 0 ? t(` and ${more} more`, ` i jeszcze ${more}`) : "");
   }
 
-  function checkedResources(data, wanted) {
-    return data.checks.filter(wanted).map((ch) => state.resources.get(ch.resource));
+  function checkedNames(data, wanted) {
+    return joinNames(
+      data.checks.filter(wanted).map((ch) => {
+        const name = resourceName(state.resources.get(ch.resource));
+        return ch.mount ? `${name} (${ch.mount})` : name;
+      })
+    );
   }
 
   const isProblem = (ch) => ch.needs_attention && ch.problem;
@@ -379,11 +422,11 @@
       case "expected":
         return t("Nothing needs attention", "Nic nie wymaga uwagi");
       case "degraded": {
-        const names = namesOf(checkedResources(data, isProblem));
+        const names = checkedNames(data, isProblem);
         return t(`Not working: ${names}`, `Nie działa: ${names}`);
       }
       case "incomplete": {
-        const names = namesOf(checkedResources(data, isGap));
+        const names = checkedNames(data, isGap);
         return t(`No current data: ${names}`, `Brak świeżych danych: ${names}`);
       }
       case "empty":
@@ -402,12 +445,12 @@
     const side = sideFindings(data);
     const heading = headingFinding(data);
     parts.push(...[...side.problems, ...side.gaps].filter((text) => text !== heading).map((text) => `${text}.`));
-    const gaps = checkedResources(data, isGap);
-    if (data.verdict === "degraded" && gaps.length > 0) {
-      parts.push(t(`No current data: ${namesOf(gaps)}.`, `Brak świeżych danych: ${namesOf(gaps)}.`));
+    const gaps = checkedNames(data, isGap);
+    if (data.verdict === "degraded" && gaps) {
+      parts.push(t(`No current data: ${gaps}.`, `Brak świeżych danych: ${gaps}.`));
     }
     if (c.expected > 0) {
-      const names = namesOf(checkedResources(data, (ch) => ch.expected && !ch.needs_attention));
+      const names = checkedNames(data, (ch) => ch.expected && !ch.needs_attention);
       parts.push(t(`Expected to be unavailable: ${names}.`, `Zgodnie z planem niedostępne: ${names}.`));
     }
     const unchecked = [...state.resources.values()].filter((r) => r.checks.length === 0 && unmonitoredEntry(r));
@@ -647,7 +690,10 @@
     if (ch.expected) {
       return { kind: "none", ch, text: ch.expected.kind === "sleep" ? t("Asleep, as expected", "Uśpione, zgodnie z planem") : t("Maintenance", "Prace serwisowe") };
     }
-    return { kind: "ok", ch, text: explainOutcome("ok") };
+    const mounts = r.checks.filter((c) => c.mount && c.latest && c.latest.filesystem);
+    const space = mounts.map((c) => `${c.mount} ${freeSpace(c.latest.filesystem)}`).join(" · ");
+    const works = ch.mount ? "" : explainOutcome("ok");
+    return { kind: "ok", ch, text: [works, space && `${t("Free", "Wolne")}: ${space}`].filter(Boolean).join(" · ") };
   }
 
   function resourceBadge(r) {
@@ -744,7 +790,7 @@
   function buildCheckDetails(ch, showName) {
     const box = el("div", "check-details");
     const line = (className, ...content) => box.appendChild(el("div", className, ...content));
-    if (showName) line("check-details-title", el("strong", "", ch.target.check), ...checkBadges(ch));
+    if (showName || ch.mount) line("check-details-title", el("strong", "", ch.mount ? t(`Disk space on ${ch.mount}`, `Miejsce na ${ch.mount}`) : ch.target.check), ...checkBadges(ch));
 
     if (ch.problem) {
       line("", explainOutcome(ch.problem.outcome, ch.problem.http_status));
@@ -753,11 +799,12 @@
     if (ch.gap) {
       line(ch.problem ? "attention-unknown" : "", (ch.problem ? t("Current state unknown. ", "Nie wiem, jak jest teraz. ") : "") + gapText(ch));
     }
+    box.append(...filesystemLines(ch));
     const meta = line("attention-meta", t("Checked ", "Sprawdzone: "), ch.latest ? makeTimeEl(ch.latest.measured_at, "ago-with-abs") : t("never", "nigdy"));
     if (ch.gap && ch.last_confirmed) {
       meta.append(
         t(" · Last certain result: ", " · Ostatni pewny wynik: "),
-        ch.last_confirmed.outcome === "ok" ? t("working, ", "działa, ") : t("not working, ", "nie działa, "),
+        ch.last_confirmed.outcome === "ok" ? (ch.mount ? t("measured, ", "zmierzone, ") : t("working, ", "działa, ")) : ch.mount ? t("not mounted, ", "niezamontowane, ") : t("not working, ", "nie działa, "),
         makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs")
       );
     }

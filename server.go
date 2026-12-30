@@ -144,6 +144,12 @@ func (s *Server) routes() {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
+		// Machines report with their own token and never with a browser session,
+		// so the browser rules below do not apply to them.
+		if r.URL.Path == filesystemReportPath {
+			s.handleFilesystemReport(w, r)
+			return
+		}
 		if s.remote != nil {
 			if !s.remote.allowed(r) {
 				writeJSONError(w, 403, "foreign browser request rejected")
