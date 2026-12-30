@@ -72,6 +72,10 @@
               <dt>Gaps</dt>
               <dd id="count-gaps" class="count-value">0</dd>
             </div>
+            <div id="count-expected-item" class="count-item" hidden>
+              <dt>Expected</dt>
+              <dd id="count-expected" class="count-value count-none">0</dd>
+            </div>
           </dl>
         </div>
         <p id="coverage-note" class="coverage-note" hidden></p>
@@ -79,17 +83,39 @@
 
       <p id="stale-data-label" class="stale-data-label" hidden>Last received data</p>
 
+      <section id="resource" class="section" aria-labelledby="resource-heading" hidden>
+        <p class="resource-back"><a id="resource-back" href="/">← Back to overview</a></p>
+        <div class="resource-title">
+          <h2 id="resource-heading" class="section-heading mono-heading" tabindex="-1"></h2>
+          <span id="resource-badge"></span>
+        </div>
+        <p id="resource-kind" class="muted-note"></p>
+        <div id="resource-body" data-live></div>
+      </section>
+
       <section id="attention" class="section" aria-labelledby="attention-heading" hidden>
         <h2 id="attention-heading" class="section-heading">Needs attention</h2>
-        <div id="problems" class="subsection" hidden>
-          <h3 id="problems-heading" class="subsection-heading">Open problems</h3>
-          <ul id="problems-list" class="attention-list"></ul>
-        </div>
-        <div id="gaps" class="subsection" hidden>
-          <h3 id="gaps-heading" class="subsection-heading">Gaps</h3>
-          <p id="gaps-overlap-note" class="muted-note" hidden></p>
-          <ul id="gaps-list" class="attention-list"></ul>
-        </div>
+        <p class="muted-note">Grouped by declared dependencies. Khnum does not know the cause.</p>
+        <ul id="incidents-list" class="attention-list" data-live></ul>
+      </section>
+
+      <section id="outside" class="section" aria-labelledby="outside-heading" hidden>
+        <h2 id="outside-heading" class="section-heading">Outside this scope's checks</h2>
+        <p class="muted-note">These do not change the verdict above, but something in this scope is on or depends on them.</p>
+        <ul id="outside-list" class="attention-list" data-live></ul>
+      </section>
+
+      <section id="expected" class="section" aria-labelledby="expected-heading" hidden>
+        <h2 id="expected-heading" class="section-heading">Expected and planned</h2>
+        <ul id="expected-list" class="attention-list" data-live></ul>
+      </section>
+
+      <section id="browse" class="section" aria-labelledby="browse-heading" hidden>
+        <h2 id="browse-heading" class="section-heading">Machines and services</h2>
+        <label for="search-input" class="field-label">Find a machine or service in any scope</label>
+        <input id="search-input" class="search-input" type="search" autocomplete="off" spellcheck="false" aria-describedby="search-note">
+        <p id="search-note" class="muted-note search-note" role="status"></p>
+        <ul id="browse-list" class="attention-list" data-live></ul>
       </section>
 
       <section id="checks" class="section" aria-labelledby="checks-heading" hidden>
@@ -107,7 +133,7 @@
                 <th scope="col" role="columnheader">Action</th>
               </tr>
             </thead>
-            <tbody id="checks-tbody" role="rowgroup"></tbody>
+            <tbody id="checks-tbody" role="rowgroup" data-live></tbody>
           </table>
         </div>
         <p id="tz-note" class="tz-note"></p>

@@ -37,8 +37,13 @@ type PanelConfig struct {
 	Checks  []CheckSpec    `json:"checks"`
 	Recheck *RecheckLimits `json:"recheck,omitempty"`
 
-	checkIndex map[string]CheckSpec
-	scopeIndex map[string]ScopeSpec
+	Resources   []ResourceSpec    `json:"resources,omitempty"`
+	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`
+
+	checkIndex  map[string]CheckSpec
+	scopeIndex  map[string]ScopeSpec
+	resources   map[string]*resource
+	resourceIDs []string
 }
 
 // ScopeSpec groups required checks and known unmonitored items under one name.
@@ -59,8 +64,9 @@ type UnmonitoredItem struct {
 }
 
 // CheckSpec declares one trusted local HTTP check with a polling interval.
+// Without a service it checks the machine itself.
 type CheckSpec struct {
-	ID             string   `json:"id,omitempty"`
+	ID string `json:"id,omitempty"`
 	Target
 	URL            string   `json:"url"`
 	Expect         string   `json:"expect"`
@@ -76,12 +82,13 @@ type CheckSpec struct {
 	validForDur time.Duration
 	allowedNets []netip.Prefix
 	revision    string
+	resource    string
 }
 
 func validateCheckFields(t Target, rawURL, expect, timeoutStr, validForStr string) (time.Duration, time.Duration, error) {
-	for _, v := range []string{t.Host, t.Installation, t.Service, t.Check, expect} {
+	for _, v := range []string{t.Host, t.Installation, t.Check, expect} {
 		if strings.TrimSpace(v) == "" {
-			return 0, 0, fmt.Errorf("host, installation, service, check and expect are required")
+			return 0, 0, fmt.Errorf("host, installation, check and expect are required")
 		}
 	}
 	u, err := url.Parse(rawURL)
@@ -120,6 +127,9 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		timeout, validFor, err := validateCheckFields(c.Target, c.URL, c.Expect, c.Timeout, c.ValidFor)
 		if err != nil {
 			return nil, fmt.Errorf("check[%d]: %w", i, err)
+		}
+		if c.Service != "" && strings.TrimSpace(c.Service) == "" {
+			return nil, fmt.Errorf("check[%d]: service must not be blank; leave it out to check the machine", i)
 		}
 		interval, _ := time.ParseDuration(c.Interval)
 		if interval <= 0 {
@@ -187,6 +197,12 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 		cfg.scopeIndex[s.ID] = *s
 	}
 
+	if err := cfg.buildResources(); err != nil {
+		return nil, err
+	}
+	for _, c := range cfg.Checks {
+		cfg.checkIndex[c.ID] = c
+	}
 	return &cfg, nil
 }
 

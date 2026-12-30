@@ -82,10 +82,12 @@ optional `response_fields` extraction for JSON probes, and read-only token
 enforcement (`403 Forbidden`).
 
 The example configuration in [examples/panel.json](examples/panel.json) defines
-three scopes:
+four scopes:
 
 - `public-services` — 4 checks hitting `/health`, `/gateway`, `/bad` and `/slow`, plus 2 declared unmonitored items
 - `core-web` — 1 healthy check (`/health`) plus 1 unmonitored item
+- `small-office` — a failing machine with a dependency cycle between its
+  services, and a sleeping laptop that needs no attention
 - `new-site` — an empty scope (`0` checks), which never reports healthy
 
 ## Scope health rules
@@ -99,6 +101,9 @@ three scopes:
   problems persist in SQLite. Losing the source (`timeout` / `read_error`) or
   restarting Khnum keeps the last confirmed state, timestamp and any open
   problem until a newer, fresh `ok` observation arrives.
+- **Expected outages**: a scope whose only missing or failing results are
+  explained by sleep or maintenance reports `expected`. Nothing needs
+  attention, but the scope is not `healthy` either.
 - **Loopback and browser protection**: `khnum serve` refuses non-loopback
   listen addresses, requires a valid `HttpOnly; SameSite=Strict` session cookie
   or `Authorization: Bearer` token, rejects foreign `Host`, `Origin` and
@@ -121,6 +126,8 @@ Use a trusted local JSON file. All fields are required.
   In panel configurations, `interval` sets how often Khnum polls the check.
   All take positive Go durations such as `500ms` or `20s`.
 
+In panel configurations, leave out `service` to check the machine itself.
+
 Exit 1 from the single-check CLI also covers `read_error` and `body_too_large`.
 Exit 2 indicates a usage, configuration or output error. Diagnostics go to
 stderr.
@@ -137,3 +144,52 @@ The newest result by source timestamp determines the sample. A failed check
 without details reports `gatus_failed` without guessing a cause. Missing
 endpoints, empty histories and incomplete results produce gaps. Only samples
 go to `RecordSample`, so fetching a snapshot again cannot renew a result.
+
+## Describe dependencies and planned outages
+
+A panel configuration can add `resources` and `maintenance`. Machines and
+services named by checks or `unmonitored` items exist already. Declare one
+under `resources` only to add something to it:
+
+```json
+"resources": [
+  {
+    "host": "app-01",
+    "installation": "app-01-main",
+    "service": "api",
+    "depends_on": ["db-01/db-01-main/db"],
+    "diagnostics": [{ "label": "Logs", "url": "https://logs.example.com/api" }]
+  },
+  { "host": "laptop-01", "sleeps": "The laptop sleeps when its lid is closed" }
+],
+"maintenance": [
+  {
+    "reason": "Replace the disk",
+    "starts": "2035-01-14T22:00:00+01:00",
+    "ends": "2035-01-15T01:00:00+01:00",
+    "resources": ["db-01"]
+  }
+]
+```
+
+- A machine's ID is its `host`. A service's ID is `host/installation/service`,
+  or `host/service` when no installation is known.
+- `depends_on` lists IDs. Every service also depends on its machine. Cycles
+  are allowed.
+- The panel groups problems and gaps under the resource they depend on and
+  lists everything else that may be affected. The group is not a diagnosis,
+  because Khnum does not know the cause.
+- `sleeps` belongs to a machine. It explains a check without an answer while
+  no other check gets an answer from that machine. A wrong answer is still a
+  problem. When a machine with several checks falls asleep, a gap can show
+  until each of them has run again.
+- A maintenance window covers the listed resources and every service on a
+  listed machine. It explains gaps and problems that opened during the window.
+  When it ends, whatever is still missing or failing needs attention. To
+  prolong it, change `ends`. Services that only depend on a covered resource
+  are shown as possibly affected and still need attention when they fail.
+- `diagnostics` takes a `label` with an optional `url`. The panel shows it
+  where Khnum has no details of its own. A service without any uses those of
+  its machine.
+
+Khnum reads the configuration at startup, so restart it after a change.
