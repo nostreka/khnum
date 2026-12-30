@@ -781,6 +781,7 @@ a {
   }
 }
 
-#backups-list {
+#backups-list,
+#deployments-list {
   overflow: hidden;
 }

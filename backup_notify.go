@@ -102,7 +102,7 @@ type BackupWatcher struct {
 
 func NewBackupWatcher(cfg *PanelConfig, store *Store, logger *log.Logger) *BackupWatcher {
 	return &BackupWatcher{spec: cfg.Backups, polish: cfg.Language == "pl", store: store, logger: logger,
-		now: func() time.Time { return time.Now().UTC() }, fetch: fetchBackupList, send: sendEmail}
+		now: func() time.Time { return time.Now().UTC() }, fetch: func(ctx context.Context, spec BackupsSpec) ([]byte, string) { return spec.fetch(ctx) }, send: sendEmail}
 }
 
 // Run polls until ctx is canceled.

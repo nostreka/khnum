@@ -1,12 +1,8 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"net/netip"
-	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -16,42 +12,23 @@ const defaultBackupOverdue = 26 * time.Hour
 
 // BackupsSpec declares one read-only list of required backup copies to poll.
 type BackupsSpec struct {
-	URL          string            `json:"url"`
-	TokenFile    string            `json:"token_file,omitempty"`
-	Timeout      string            `json:"timeout"`
-	Interval     string            `json:"interval"`
-	AllowedCIDRs []string          `json:"allowed_cidrs,omitempty"`
+	FeedSpec
 	OverdueAfter string            `json:"overdue_after,omitempty"`
 	Names        map[string]string `json:"names,omitempty"`
 	Email        *EmailSpec        `json:"email,omitempty"`
 
-	timeoutDur  time.Duration
-	intervalDur time.Duration
-	overdueDur  time.Duration
-	allowedNets []netip.Prefix
+	overdueDur time.Duration
 }
 
 func (b *BackupsSpec) validate() error {
-	u, err := url.Parse(b.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("expected an HTTP(S) URL without credentials, query or fragment")
-	}
-	if b.TokenFile != "" && u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
-		return fmt.Errorf("token_file needs an HTTPS or loopback URL")
-	}
-	b.timeoutDur, _ = time.ParseDuration(b.Timeout)
-	b.intervalDur, _ = time.ParseDuration(b.Interval)
-	if b.timeoutDur <= 0 || b.intervalDur <= 0 {
-		return fmt.Errorf("timeout and interval must be positive durations")
+	if err := b.FeedSpec.validate(); err != nil {
+		return err
 	}
 	b.overdueDur = defaultBackupOverdue
 	if b.OverdueAfter != "" {
 		if b.overdueDur, _ = time.ParseDuration(b.OverdueAfter); b.overdueDur <= 0 {
 			return fmt.Errorf("overdue_after must be a positive duration")
 		}
-	}
-	if b.allowedNets, err = parseCIDRList(b.AllowedCIDRs); err != nil {
-		return err
 	}
 	if b.Email != nil {
 		if err := b.Email.validate(); err != nil {
@@ -120,17 +97,6 @@ func ReadBackupList(data []byte) (time.Time, []BackupCopy, error) {
 	return doc.ObservedAt.UTC(), doc.Copies, nil
 }
 
-func fetchBackupList(ctx context.Context, spec BackupsSpec) ([]byte, string) {
-	token := ""
-	if spec.TokenFile != "" {
-		raw, err := os.ReadFile(spec.TokenFile)
-		if token = strings.TrimSpace(string(raw)); err != nil || token == "" {
-			return nil, "no_token"
-		}
-	}
-	return fetchFeed(ctx, spec.URL, token, spec.timeoutDur, spec.allowedNets, defaultGatusMaxBody)
-}
-
 // Copy states. "missing" and "overdue" need attention. A failed run beside a
 // copy that is still fresh does not, and neither does a missing restore proof.
 const (
@@ -158,15 +124,7 @@ func (b *BackupsSpec) copyState(c BackupCopy, asOf time.Time) string {
 
 func copyNeedsAttention(state string) bool { return state == copyOverdue || state == copyMissing }
 
-// name returns the first declared name for the given keys, or the last key.
-func (b *BackupsSpec) name(keys ...string) string {
-	for _, key := range keys {
-		if name := b.Names[key]; name != "" {
-			return name
-		}
-	}
-	return keys[len(keys)-1]
-}
+func (b *BackupsSpec) name(keys ...string) string { return firstName(b.Names, keys...) }
 
 func (b *BackupsSpec) serviceName(c BackupCopy) string {
 	if c.Source != "" {
@@ -222,9 +180,6 @@ func timePtr(t time.Time) *time.Time {
 	t = t.UTC()
 	return &t
 }
-
-// unknownAfter is how long one good reading of the list may stand.
-func (b *BackupsSpec) unknownAfter() time.Duration { return 3 * b.intervalDur }
 
 // EvaluateBackups judges every copy at the moment the source produced the last
 // list. Later copies are unknown, so a lost source never turns a fresh copy overdue.

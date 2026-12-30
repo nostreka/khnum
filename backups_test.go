@@ -329,14 +329,14 @@ func TestBackupListSendsItsToken(t *testing.T) {
 		_, _ = io.WriteString(w, "{}")
 	}))
 	defer source.Close()
-	spec := BackupsSpec{URL: source.URL, TokenFile: filepath.Join(t.TempDir(), "token"), timeoutDur: 5 * time.Second}
-	if _, failure := fetchBackupList(context.Background(), spec); failure != "no_token" {
+	spec := FeedSpec{URL: source.URL, TokenFile: filepath.Join(t.TempDir(), "token"), timeoutDur: 5 * time.Second}
+	if _, failure := spec.fetch(context.Background()); failure != "no_token" {
 		t.Fatalf("without a token: %q", failure)
 	}
 	if err := os.WriteFile(spec.TokenFile, []byte("reader\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if body, failure := fetchBackupList(context.Background(), spec); failure != "" || string(body) != "{}" {
+	if body, failure := spec.fetch(context.Background()); failure != "" || string(body) != "{}" {
 		t.Fatalf("with a token: %q %q", failure, body)
 	}
 	spec.URL, spec.Timeout, spec.Interval = "http://backups.example.org/", "5s", "5m"
