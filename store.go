@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -224,23 +225,40 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 
 	existingInFuture := existing != nil && existing.LatestMeasuredAt.After(receivedAt)
 	if existing != nil && !existingInFuture {
-		if measuredAt.Before(existing.LatestMeasuredAt) {
-			if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
-				return RecordResult{}, err
+		// For Gatus-backed samples, a gap stores the poll time in LatestMeasuredAt while
+		// real results carry the source timestamp. When recovering from a gap, compare a
+		// confirmed Gatus sample against LastConfirmedAt instead of the gap's poll time,
+		// accepting equal timestamps so an already-confirmed result clears the gap
+		// without renewing ValidUntil.
+		if strings.HasPrefix(sample.Revision, "gatus:") && !isConfirmedOutcome(existing.LatestOutcome) && isConfirmedOutcome(sample.Outcome) {
+			if !existing.LastConfirmedAt.IsZero() && measuredAt.Before(existing.LastConfirmedAt) {
+				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
+					return RecordResult{}, err
+				}
+				if err := tx.Commit(); err != nil {
+					return RecordResult{}, err
+				}
+				return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
 			}
-			if err := tx.Commit(); err != nil {
-				return RecordResult{}, err
+		} else {
+			if measuredAt.Before(existing.LatestMeasuredAt) {
+				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "late_sample"); err != nil {
+					return RecordResult{}, err
+				}
+				if err := tx.Commit(); err != nil {
+					return RecordResult{}, err
+				}
+				return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
 			}
-			return RecordResult{Accepted: false, RejectReason: "late_sample"}, nil
-		}
-		if measuredAt.Equal(existing.LatestMeasuredAt) {
-			if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "duplicate_sample"); err != nil {
-				return RecordResult{}, err
+			if measuredAt.Equal(existing.LatestMeasuredAt) {
+				if err := insertObservationTx(ctx, tx, sample, measuredAt, receivedAt, validUntil, false, "duplicate_sample"); err != nil {
+					return RecordResult{}, err
+				}
+				if err := tx.Commit(); err != nil {
+					return RecordResult{}, err
+				}
+				return RecordResult{Accepted: false, RejectReason: "duplicate_sample"}, nil
 			}
-			if err := tx.Commit(); err != nil {
-				return RecordResult{}, err
-			}
-			return RecordResult{Accepted: false, RejectReason: "duplicate_sample"}, nil
 		}
 	}
 

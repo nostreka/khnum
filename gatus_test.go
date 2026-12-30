@@ -284,3 +284,137 @@ func TestGatusFeedSchedulerAndOverview(t *testing.T) {
 		t.Fatalf("feed outage lost last confirmed failure: %+v", disk2)
 	}
 }
+
+func TestGatusFeedRecoveryAfterGap(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	tInitial := now.Add(-40 * time.Second)
+	tFailureBeforeGap := now.Add(-10 * time.Second)
+	tExpired := now.Add(-5 * time.Minute)
+
+	var payload atomic.Value
+	payload.Store(fmt.Sprintf(`[
+		{"key":"apps_web","results":[{"timestamp":%q,"success":true,"status":200}]},
+		{"key":"hosts_storage","results":[{"timestamp":%q,"success":true,"status":200}]},
+		{"key":"apps_stale","results":[{"timestamp":%q,"success":true,"status":200}]}
+	]`, tInitial.Format(time.RFC3339), tInitial.Format(time.RFC3339), tExpired.Format(time.RFC3339)))
+
+	var failFeed atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failFeed.Load() {
+			http.Error(w, "upstream down", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(payload.Load().(string)))
+	}))
+	defer ts.Close()
+
+	rawCfg := fmt.Sprintf(`{
+		"scopes": [{"id": "pilot", "name": "Pilot", "checks": ["web-gatus", "disk-gatus", "stale-gatus"]}],
+		"checks": [],
+		"gatus_feeds": [{
+			"url": %q,
+			"timeout": "2s",
+			"interval": "1m",
+			"bindings": [
+				{"id": "web-gatus", "key": "apps_web", "host": "edge-01", "installation": "edge-01-a", "service": "web", "check": "gatus", "valid_for": "3m"},
+				{"id": "disk-gatus", "key": "hosts_storage", "host": "db-01", "installation": "db-01-a", "service": "storage", "check": "disks", "valid_for": "15m"},
+				{"id": "stale-gatus", "key": "apps_stale", "host": "edge-02", "installation": "edge-02-a", "service": "worker", "check": "gatus", "valid_for": "1m"}
+			]
+		}]
+	}`, ts.URL)
+
+	cfg, err := ParsePanelConfig([]byte(rawCfg))
+	if err != nil {
+		t.Fatalf("ParsePanelConfig: %v", err)
+	}
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	sched := NewScheduler(cfg, store, nil)
+
+	// 1. Initial healthy poll.
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+	states1, err := store.AllStates(t.Context())
+	if err != nil {
+		t.Fatalf("AllStates: %v", err)
+	}
+	initialWebValidUntil := states1["web-gatus"].LatestValidUntil
+
+	// 2. Feed outage records a gap with poll time (now).
+	failFeed.Store(true)
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+	statesGap, err := store.AllStates(t.Context())
+	if err != nil {
+		t.Fatalf("AllStates after gap: %v", err)
+	}
+	ovGap, err := EvaluateScope(cfg, "pilot", statesGap, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("EvaluateScope after gap: %v", err)
+	}
+	for _, c := range ovGap.Checks {
+		if c.Gap == nil || *c.Gap != "unreachable" {
+			t.Fatalf("expected unreachable gap for %s, got %+v", c.ID, c.Gap)
+		}
+	}
+
+	// 3. Feed recovers with:
+	//    - disk-gatus: failure measured before the outage poll (must open problem and clear gap)
+	//    - web-gatus: same sample confirmed before the outage (must clear gap with unchanged valid_until)
+	//    - stale-gatus: already expired sample (must clear unreachable and show stale)
+	payload.Store(fmt.Sprintf(`[
+		{"key":"apps_web","results":[{"timestamp":%q,"success":true,"status":200}]},
+		{"key":"hosts_storage","results":[{"timestamp":%q,"success":false}]},
+		{"key":"apps_stale","results":[{"timestamp":%q,"success":true,"status":200}]}
+	]`, tInitial.Format(time.RFC3339), tFailureBeforeGap.Format(time.RFC3339), tExpired.Format(time.RFC3339)))
+	failFeed.Store(false)
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+
+	statesRec, err := store.AllStates(t.Context())
+	if err != nil {
+		t.Fatalf("AllStates after recovery: %v", err)
+	}
+	ovRec, err := EvaluateScope(cfg, "pilot", statesRec, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("EvaluateScope after recovery: %v", err)
+	}
+	byID := map[string]CheckView{}
+	for _, c := range ovRec.Checks {
+		byID[c.ID] = c
+	}
+
+	disk := byID["disk-gatus"]
+	if disk.Gap != nil || disk.Problem == nil || disk.Problem.Outcome != "gatus_failed" || !disk.Latest.MeasuredAt.Equal(tFailureBeforeGap) {
+		t.Fatalf("disk-gatus did not recover with pre-gap failure: %+v", disk)
+	}
+
+	web := byID["web-gatus"]
+	if web.Gap != nil || web.Latest == nil || web.Latest.Outcome != "ok" || !web.Latest.ValidUntil.Equal(initialWebValidUntil) {
+		t.Fatalf("web-gatus did not clear gap with unchanged valid_until: %+v (want valid_until=%v)", web, initialWebValidUntil)
+	}
+
+	stale := byID["stale-gatus"]
+	if stale.Gap == nil || *stale.Gap != "stale" || stale.Latest == nil || !stale.Latest.MeasuredAt.Equal(tExpired) {
+		t.Fatalf("stale-gatus did not report stale after recovery: %+v", stale)
+	}
+
+	// 4. Older sample than LastConfirmedAt is still rejected as late_sample even after a gap.
+	failFeed.Store(true)
+	sched.runGatusOnce(t.Context(), cfg.GatusFeeds[0])
+	res, err := store.RecordSample(t.Context(), Sample{
+		CheckID:    "disk-gatus",
+		Target:     cfg.GatusFeeds[0].bindings[1].Target,
+		Source:     ts.URL,
+		Revision:   "gatus:hosts_storage",
+		MeasuredAt: tInitial, // older than tFailureBeforeGap
+		ReceivedAt: time.Now().UTC(),
+		ValidFor:   15 * time.Minute,
+		Outcome:    "ok",
+	})
+	if err != nil || res.Accepted || res.RejectReason != "late_sample" {
+		t.Fatalf("expected late_sample for sample older than LastConfirmedAt, got %+v err=%v", res, err)
+	}
+}
