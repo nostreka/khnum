@@ -70,6 +70,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.runGatusLoop(ctx, feed)
 		}()
 	}
+	if s.cfg.Updates != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.store.updates.poll(ctx, s.cfg.Updates) }()
+	}
 	if s.cfg.Backups != nil {
 		wg.Add(1)
 		go func() {
