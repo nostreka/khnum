@@ -1,0 +1,121 @@
+.km { container-type: inline-size; color: var(--ink); }
+.km-controls {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 10px 0 15px;
+  padding-top: 13px;
+  border-top: 1px solid var(--dim);
+}
+.km-controls button, .km-controls select {
+  min-height: 34px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 540;
+  letter-spacing: -.013em;
+  color: var(--mute);
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+}
+.km-controls select { color: var(--ink); max-width: 100%; margin-left: 9px; padding-inline: 4px; }
+.km-controls option { background: var(--page); }
+.km-controls button:hover { background: var(--tint); }
+.km-controls button[aria-pressed=true] { color: var(--a); background: var(--selected); font-weight: 610; }
+.km :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+
+.km-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 20px; }
+.km-legend:has(:only-child.km-host) { grid-template-columns: 1fr; }
+.km-host { display: block; color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.km-name {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 17px;
+  font-weight: 660;
+  letter-spacing: -.025em;
+}
+.km-host:hover .km-name { color: var(--a); }
+.km-name svg, .km-tip svg { flex: none; }
+.km-arrow { width: 14px; height: 14px; fill: none; stroke: var(--mute); stroke-width: 2; }
+.km-host strong {
+  display: block;
+  font-size: clamp(35px, 6.45cqi, 50px);
+  font-weight: 655;
+  font-variant-numeric: proportional-nums;
+  line-height: 1.12;
+  letter-spacing: -.052em;
+  margin: 6px 0;
+}
+.km-host strong span { font-size: .64em; font-weight: 540; margin-left: 3px; letter-spacing: -.04em; }
+.km-host small { display: flex; align-items: center; gap: 13px; flex-wrap: wrap; font-size: 13px; color: var(--mute); }
+.km-name + small { margin-top: 6px; grid-column: 1 / -1; }
+.km-host small b { color: var(--ink); font-weight: 560; letter-spacing: -.02em; }
+.km-note:not(:empty) { margin-block: 10px; font-size: 12px; color: var(--mute); }
+
+.km-chart {
+  position: relative;
+  height: clamp(142px, 23cqi, 212px);
+  margin: 24px 41px 39px 4px;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+  font-size: 11px;
+  color: var(--mute);
+}
+.km-chart > svg, .km-grid { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.km-chart path {
+  fill: none;
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.km-grid { display: flex; flex-direction: column; justify-content: space-between; }
+.km-grid div { position: relative; border-top: 1px dashed var(--dim); }
+.km-grid div:last-child { border-top-style: solid; }
+.km-grid span { position: absolute; right: -40px; transform: translateY(-50%); }
+.km-ticks { position: absolute; bottom: -24px; width: 100%; display: flex; justify-content: space-between; }
+.km-cursor { stroke: var(--ink); vector-effect: non-scaling-stroke; }
+.km-tip {
+  position: absolute;
+  pointer-events: none;
+  top: -7px;
+  right: 0;
+  max-width: 49%;
+  background: var(--ink);
+  color: var(--page);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.km-tip.km-left { right: auto; left: 0; }
+.km-tip div { display: flex; align-items: center; gap: 5px; }
+.km-tip svg { width: 7px; height: 7px; }
+
+@container (min-width: 850px) {
+  .km-legend { grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); }
+  .km-host { display: grid; grid-template-columns: auto 1fr; column-gap: 20px; align-items: center; }
+  .km-name { grid-column: span 2; }
+  .km-host small { flex-direction: column; align-items: start; gap: 3px; }
+}
+@container (max-width: 600px) {
+  .km-controls { margin: 8px 0 12px; padding-top: 10px; }
+  .km-controls button { padding: 5px 10px; }
+  .km-controls select { margin-left: 0; }
+  .km-legend { gap: 18px 10px; }
+  .km-name { font-size: 15px; gap: 6px; }
+  .km-host strong { font-size: 35px; }
+  .km-host small { font-size: 12px; gap: 5px 9px; }
+  .km-chart { height: 140px; margin: 22px 33px 33px 2px; font-size: 10px; }
+  .km-grid span { right: -33px; }
+}
+@container (max-width: 354px) {
+  .km-name { font-size: 14px; }
+  .km-arrow { display: none; }
+  .km-host small { flex-direction: column; align-items: start; gap: 4px; }
+}

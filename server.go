@@ -431,7 +431,9 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "could not read backup state")
 			return
 		}
-		overview.addBackups(s.cfg.Backups.EvaluateBackups(feed, copies, s.now()))
+		view := s.cfg.Backups.EvaluateBackups(feed, copies, s.now())
+		s.cfg.linkBackups(view)
+		overview.addBackups(view)
 	}
 	if s.cfg.Deployments != nil {
 		feed, err := s.store.Deployments(r.Context())

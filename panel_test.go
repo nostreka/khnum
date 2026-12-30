@@ -609,3 +609,52 @@ func TestWriteTokenFileMode0600(t *testing.T) {
 		t.Fatalf("unexpected token content: %q", string(data))
 	}
 }
+
+// Links on the dashboard must survive serialization even if the scope has no
+// checks for the parent or a feed names the host differently.
+func TestPanelOverviewLinks(t *testing.T) {
+	cfg := impactConfig(t, `,"backups":{"url":"https://lists.example.org/","timeout":"5s","interval":"1m"},
+ "deployments":{"url":"https://lists.example.org/","timeout":"5s","interval":"1m"},
+ "resources":[{"host":"node"},{"host":"guest","parent":"node","target":"remote","pinned":true},
+ {"host":"guest","service":"web","deployment":"app/main","pinned":true}]`, "guest/web")
+	store, err := OpenStore(filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := impactNow
+	if err := store.RecordDeployments(t.Context(), now, now, []DeployedUnit{{Deployment: "app", Unit: "main", Target: "remote", Health: "healthy", HealthAt: now}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBackupList(t.Context(), now, now, []BackupCopy{{Deployment: "app", Unit: "main", Target: "remote", Backup: "data", Destination: "archive", LastSuccessAt: now, CompletedAt: now, Outcome: "ok"}}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(cfg, store, "", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "http://127.0.0.1/api/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	var ov ScopeOverview
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &ov) != nil || ov.Backups == nil || ov.Deployments == nil || len(ov.Backups.Services) != 1 || len(ov.Deployments.Units) != 1 {
+		t.Fatalf("overview: %d %s", rec.Code, rec.Body.String())
+	}
+	unit, backup := ov.Deployments.Units[0], ov.Backups.Services[0]
+	if unit.Host != "guest" || unit.Resource != "guest/main/web" || backup.Host != unit.Host || backup.Unit != unit.ID || backup.Resource != unit.Resource {
+		t.Fatalf("mismatched links: %+v %+v", unit, backup)
+	}
+	pins := map[string]string{}
+	for _, r := range ov.Resources {
+		if r.Pinned {
+			pins[r.ID] = r.Parent
+		}
+	}
+	if len(pins) != 2 || pins["guest"] != "node" {
+		t.Fatalf("pinned: %v", pins)
+	}
+	if _, ok := pins[unit.Resource]; !ok {
+		t.Fatalf("missing service pin: %v", pins)
+	}
+}

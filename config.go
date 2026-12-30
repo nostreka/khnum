@@ -55,6 +55,7 @@ type PanelConfig struct {
 	resources   map[string]*resource
 	resourceIDs []string
 	deployedAs  map[string]string // deployed unit to resource
+	targetHosts map[string]string // target in the lists to machine
 }
 
 // GatusFeedSpec declares one read-only Gatus /api/v1/endpoints/statuses feed to poll.

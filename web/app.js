@@ -29,8 +29,7 @@
     scopeSelect: $("scope-select"),
     freshnessText: $("freshness-text"),
     refreshBtn: $("refresh-btn"),
-    signoutDesktop: $("signout-desktop"),
-    signoutMobile: $("signout-mobile"),
+    signout: $("signout"),
 
     verdict: $("verdict"),
     verdictIcon: $("verdict-icon"),
@@ -115,9 +114,12 @@
     return new URLSearchParams(window.location.search).get("resource") || "";
   }
 
-  function viewURL(resourceId) {
+  function viewURL(resourceId, detail = "list") {
     const url = new URL(window.location.pathname, window.location.origin);
     if (state.selectedScope) url.searchParams.set("scope", state.selectedScope);
+    if (state.page !== "overview") url.searchParams.set("page", state.page);
+    if (state.tab !== "list") url.searchParams.set("tab", state.tab);
+    if (resourceId && detail !== "list") url.searchParams.set("detail", detail);
     if (resourceId) url.searchParams.set("resource", resourceId);
     return url;
   }
@@ -125,6 +127,7 @@
   function writeScopeToURL(scopeId, replace) {
     const url = new URL(window.location.href);
     url.searchParams.delete("resource");
+    url.searchParams.delete("detail");
     if (scopeId) {
       url.searchParams.set("scope", scopeId);
     } else {
@@ -429,9 +432,9 @@
     if (finding) return finding;
     switch (data.verdict) {
       case "healthy":
-        return t("Everything checked is working", "Wszystko, co sprawdzam, działa");
+        return t("0 failures", "0 awarii");
       case "expected":
-        return t("Nothing needs attention", "Nic nie wymaga uwagi");
+        return t("Expected outage", "Planowana przerwa lub sen");
       case "degraded": {
         const names = checkedNames(data, isProblem);
         return t(`Not working: ${names}`, `Nie działa: ${names}`);
@@ -451,7 +454,7 @@
     const c = data.counts;
     const parts = [];
     if (c.required > 0) {
-      parts.push(t(`Current checks: ${c.current} of ${c.required}.`, `Aktualne kontrole: ${c.current} z ${c.required}.`));
+      parts.push(` ${data.scope.label} · ${c.current}/${c.required} ` + t("current", "aktualnych"));
     }
     const side = sideFindings(data);
     const heading = headingFinding(data);
@@ -464,16 +467,16 @@
       const names = checkedNames(data, (ch) => ch.expected && !ch.needs_attention);
       parts.push(t(`Expected to be unavailable: ${names}.`, `Zgodnie z planem niedostępne: ${names}.`));
     }
-    const unchecked = [...state.resources.values()].filter((r) => r.checks.length === 0 && unmonitoredEntry(r));
-    if (unchecked.length > 0) {
-      parts.push(t(`Not checked: ${namesOf(unchecked)}.`, `Nie sprawdzam: ${namesOf(unchecked)}.`));
+    const unchecked = data.resources.filter((r) => r.checks.length === 0 && unmonitoredEntry(r));
+    if (unchecked.length > 0 && data.verdict !== "healthy") {
+      parts.push(t(`Not checked: ${namesOf(unchecked)}.`, `Bez kontroli: ${namesOf(unchecked)}.`));
     }
     return parts.join(" ");
   }
 
   function setVerdictBanner(variant, iconKind, heading, summary) {
     els.verdict.className = `verdict verdict-${variant}`;
-    els.verdictIcon.replaceChildren(createIcon(iconKind, 28));
+    els.verdictIcon.replaceChildren(createIcon(iconKind, 18));
     els.verdictHeading.textContent = heading;
     els.verdictSummary.textContent = summary;
   }
@@ -487,6 +490,11 @@
 
   function clearStatusDOM(keepScopes) {
     clearMeasurements();
+    metrics.clear();
+    state.resources.clear();
+    menu(false);
+    for (const id of ["dashboard", "page-tabs", "empty-view"]) $(id).hidden = true;
+    $("pinned").replaceChildren();
     state.data = null;
     state.lastSignature = "";
     state.lastSuccessAt = 0;
@@ -602,7 +610,7 @@
     if (!state.data) return;
     const age = formatDuration(Date.now() - state.lastSuccessAt);
     const prev = verdictHeadingText(state.data);
-    const heading = t("Current state is unknown", "Nie wiem, jaki jest teraz stan");
+    const heading = t("Current state unknown", "Stan nieznany");
     setVerdictBanner(
       "none",
       "none",
@@ -615,17 +623,17 @@
   }
 
   function updateFreshnessLabel() {
+    els.freshnessText.classList.toggle("retry", state.pollFailed);
     if (state.lastSuccessAt === 0) {
       els.freshnessText.textContent = state.pollFailed ? t("Update failed", "Nie udało się odświeżyć") : t("Loading…", "Wczytuję…");
       return;
     }
-    const age = formatDuration(Date.now() - state.lastSuccessAt);
     if (state.pollFailed) {
       els.freshnessText.textContent = isViewUnconfirmed()
-        ? t(`Unconfirmed · updated ${age} ago`, `Niepotwierdzone · dane sprzed ${age}`)
+        ? t("Unconfirmed", "Niepotwierdzone")
         : t("Update failed. Retrying…", "Nie udało się odświeżyć. Ponawiam…");
     } else {
-      els.freshnessText.textContent = t(`Updated ${age} ago`, `Odświeżono ${age} temu`);
+      els.freshnessText.textContent = state.data ? formatLocalTime(state.data.generated_at) : "";
     }
   }
 
@@ -687,7 +695,8 @@
 
   function resourcePlace(r) {
     if (r.kind === "machine") return t("Machine", "Maszyna");
-    const host = resourceName(state.resources.get(r.host));
+    const host = hostName(r);
+    if (!host) return t("Service", "Usługa");
     return t(`Service on ${host}`, `Usługa · ${host}`);
   }
 
@@ -705,7 +714,7 @@
     }
     const mounts = r.checks.filter((c) => c.mount && c.latest && c.latest.filesystem);
     const space = mounts.map((c) => `${c.mount} ${freeSpace(c.latest.filesystem)}`).join(" · ");
-    const works = ch.mount ? "" : explainOutcome("ok");
+    const works = ch.mount ? "" : ch.latest?.http_status ? "HTTP " + ch.latest.http_status : explainOutcome("ok");
     return { kind: "ok", ch, text: [works, space && `${t("Free", "Wolne")}: ${space}`].filter(Boolean).join(" · ") };
   }
 
@@ -732,7 +741,7 @@
   }
 
   function outsideTag(r) {
-    return r.in_scope ? "" : t(" · outside this scope", " · poza tym zakresem");
+    return r.in_scope || r.fromFeed ? "" : t(" · outside this scope", " · poza tym zakresem");
   }
 
   function resourceRow(r, secondary) {
@@ -812,6 +821,7 @@
     if (ch.gap) {
       line(ch.problem ? "attention-unknown" : "", (ch.problem ? t("Current state unknown. ", "Nie wiem, jak jest teraz. ") : "") + gapText(ch));
     }
+    if (!ch.problem && !ch.gap && ch.latest?.http_status) line("", "HTTP " + ch.latest.http_status);
     box.append(...filesystemLines(ch));
     const meta = line("attention-meta", t("Checked ", "Sprawdzone: "), ch.latest ? makeTimeEl(ch.latest.measured_at, "ago-with-abs") : t("never", "nigdy"));
     if (ch.gap && ch.last_confirmed) {
@@ -867,8 +877,11 @@
     const outside = data.incidents.filter((i) => !i.in_scope);
     els.attention.hidden = inside.length === 0;
     els.incidentsList.replaceChildren(...inside.map(buildIncidentRow));
-    els.outside.hidden = outside.length === 0;
-    els.outsideList.replaceChildren(...outside.map(buildIncidentRow));
+    const grouped = new Set(data.incidents.flatMap(i => [i.resource, ...i.affected.map(a => a.id)]));
+    // A pin selects graphs only. Keep even a quiet, unrelated machine visible on failure.
+    const other = data.resources.filter(r => !grouped.has(r.id) && r.checks.some(c => c.needs_attention));
+    els.outside.hidden = outside.length === 0 && other.length === 0;
+    els.outsideList.replaceChildren(...outside.map(buildIncidentRow), ...other.map(r => resourceRow(r, resourcePlace(r) ? " · " + resourcePlace(r) : "")));
   }
 
   function buildMaintenanceRow(m) {
@@ -986,6 +999,7 @@
       "details",
       "backup",
       summary,
+      s.resource ? resourceLink(s.resource, "resource-link", t("Open service", "Otwórz usługę")) : "",
       ...s.sources.map((source) => el("div", "backup-source", s.sources.length > 1 || source.name !== s.name ? el("p", "impact-title", source.name) : "", el("ul", "rows", ...source.copies.map(copyLine))))
     );
     return keepOpen(box, s.id);
@@ -1040,9 +1054,13 @@
       );
     }
     els.backupsSummary.replaceChildren(...summary);
-    els.backupsList.hidden = b.services.length === 0;
-    const healthy = b.services.filter((s) => s.state === "ok");
-    els.backupsList.replaceChildren(...b.services.filter((s) => s.state !== "ok").map(backupRow), ...(healthy.length > 0 ? [healthyBackups(healthy)] : []));
+    const filter = $("unproven");
+    const visible = b.services.filter(s => !filter.checked || s.sources.some(src => src.copies.some(c => !c.proven_at)));
+    els.backupsList.hidden = !visible.length;
+    $("no-copies").hidden = visible.length > 0 || !filter.checked;
+    const healthy = visible.filter(s => s.state === "ok");
+    els.backupsList.replaceChildren(...visible.filter(s => s.state !== "ok").map(backupRow),
+      ...(filter.checked ? healthy.map(backupRow) : healthy.length ? [healthyBackups(healthy)] : []));
   }
 
   const shortRevision = (sha) => (sha ? sha.slice(0, 8) : "");
@@ -1139,37 +1157,225 @@
     els.deploymentsList.replaceChildren(...d.units.filter((u) => u.state !== "ok").map(deploymentRow), ...(ok.length > 0 ? [runningDeployments(ok)] : []));
   }
 
-  // Without a query the list shows the scope. A query searches every scope.
+  const metrics = window.KhnumMetrics({
+    t, el, resourceName, resourceLink, serverNowMs,
+    onExpired: () => showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie.")),
+  });
+  const pages = {
+    overview: t("Overview", "Przegląd"), machines: t("Machines", "Maszyny"),
+    services: t("Services", "Usługi"), checks: t("Checks", "Kontrole"), search: t("Search", "Szukaj"),
+  };
+  const serviceTabs = { list: pages.services, copies: t("Backups", "Kopie"), versions: t("Deployments", "Wdrożenia") };
+  const pageTabs = {
+    machines: { list: pages.machines, updates: t("Updates", "Aktualizacje") },
+    services: serviceTabs,
+    checks: { list: pages.checks, planned: t("Outages", "Przerwy"), history: t("History", "Historia") },
+  };
+  const symbols = {
+    mail: "M3 5h18v14H3zM3 6l9 7 9-7",
+    home: "M3 10l9-7 9 7v11h-7v-7h-4v7H3z",
+    spark: "M10 3l2 7 7 2-7 2-2 7-2-7-7-2 7-2zM19 2v6m-3-3h6",
+    search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
+    menu: "M4 12h.2M12 12h.2M20 12h.2",
+    refresh: "M20 6v5h-5m-11 7v-5h5M4.6 9a8 8 0 0 1 15.1 1.5M19.4 15a8 8 0 0 1-15-1.6",
+    overview: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
+    machines: "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1",
+    services: "M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+    checks: "M2 12h5l3-9 4.5 18 2.8-9H22",
+    pin: "M12 2.5 15 9l7 .8-5.2 4.9 1.5 7-6.3-3.5-6.3 3.5 1.5-7L2 9.8 9 9Z",
+    tune: "M4 7h7m4 0h5M4 17h3m4 0h9M15 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
+  };
+  function symbol(name) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("symbol");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", symbols[name]);
+    svg.append(path);
+    return svg;
+  }
+  for (const button of document.querySelectorAll("[data-icon]")) {
+    button.prepend(symbol(button.dataset.icon));
+    if (button.dataset.label) {
+      if (PL) button.title = button.dataset.label;
+      button.setAttribute("aria-label", button.title);
+    }
+  }
+
+  function readPage() {
+    const url = new URL(location.href);
+    const page = url.searchParams.get("page");
+    state.page = Object.hasOwn(pages, page) ? page : "overview";
+    const tab = url.searchParams.get("tab");
+    state.tab = Object.hasOwn(pageTabs[state.page] || {}, tab) ? tab : "list";
+    const detail = url.searchParams.get("detail");
+    state.detail = ["copies", "versions", "upkeep", "deps"].includes(detail) ? detail : "list";
+    els.searchInput.value = history.state?.search || "";
+  }
+
+  function navigate(page, tab = "list") {
+    state.page = page;
+    state.tab = tab;
+    state.detail = "list";
+    els.searchInput.value = "";
+    showResource("", true);
+    if (page === "search") els.searchInput.focus();
+    else if (tab !== "list") $("page-tabs").querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+    else $("nav").querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+  }
+
+  function tabs(labels, current, onSelect) {
+    return Object.entries(labels).map(([id, label]) => {
+      const button = el("button", "", label);
+      button.dataset.key = id;
+      button.setAttribute("aria-pressed", String(current === id));
+      button.addEventListener("click", () => onSelect(id));
+      return button;
+    });
+  }
+
+  // Only store overrides. The installation can change its defaults independently.
+  const overrides = new Map();
+  function pinned(r) {
+    if (!overrides.has(r.id)) {
+      try {
+        const stored = localStorage.getItem("khnum.pin." + r.id);
+        if (stored !== null) overrides.set(r.id, stored === "true");
+      } catch { /* Use session memory when local storage is unavailable. */ }
+    }
+    return overrides.get(r.id) ?? r.pinned;
+  }
+  function pin(r) {
+    const button = el("button", "pin", symbol("pin"));
+    const label = t("Pin", "Przypnij") + " " + resourceName(r);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(Boolean(pinned(r))));
+    button.dataset.key = "pin:" + r.id;
+    button.addEventListener("click", () => {
+      const value = !pinned(r);
+      overrides.set(r.id, value);
+      try { localStorage.setItem("khnum.pin." + r.id, String(value)); } catch { /* Session only. */ }
+      button.setAttribute("aria-pressed", String(value));
+    });
+    return button;
+  }
+
+  // Feeds can cover services without a configured probe. Join only by stable IDs.
+  function indexResources(data) {
+    const resources = new Map(data.resources.map((r) => [r.id, { ...r, backups: [] }]));
+    function service(entry, id) {
+      let key = entry.resource || id;
+      while (!entry.resource && resources.has(key) && !resources.get(key).fromFeed) key = "/" + key;
+      if (!resources.has(key)) {
+        resources.set(key, { id: key, fromFeed: true, name: entry.name, host: entry.host, machine: entry.machine,
+          kind: "service", state: "unmonitored", checks: [], backups: [], diagnostics: [],
+          depends_on: entry.host ? [entry.host] : [], affected: [], in_scope: false });
+      }
+      return resources.get(key);
+    }
+    for (const unit of data.deployments?.units || []) service(unit, "/unit/" + unit.id).unit = unit;
+    for (const backup of data.backups?.services || []) {
+      const id = backup.unit ? "/unit/" + backup.unit : "/backup/" + backup.id;
+      service(backup, id).backups.push(backup);
+    }
+    return resources;
+  }
+
+  function hostName(r) {
+    const host = state.resources.get(r.host);
+    return host ? resourceName(host) : r.machine || "";
+  }
+  function serviceSummary(r, tab) {
+    const noData = t("No data", "Brak danych");
+    if (tab === "copies") {
+      if (!r.backups.length) return noData;
+      if (state.data.backups.unknown) return t("Unconfirmed", "Niepotwierdzone");
+      const copies = r.backups.flatMap((b) => b.sources.flatMap((s) => s.copies));
+      const late = copies.filter((c) => ["missing", "overdue"].includes(c.state)).length;
+      if (late) return t(`Overdue or missing: ${late}`, `Zaległe lub brakujące: ${late}`);
+      if (copies.some((c) => c.restore_failed_at || c.last_failed_at)) return t("Failed attempt", "Nieudana próba");
+      const count = copies.filter((c) => c.proven_at).length;
+      return t(`Restore tested: ${count}/${copies.length}`, `Po teście odtworzenia: ${count}/${copies.length}`);
+    }
+    if (tab === "versions") {
+      if (!r.unit) return noData;
+      if (state.data.deployments.unknown) return t("Unconfirmed", "Niepotwierdzone");
+      const status = { ok: t("Running", "Uruchomiona"), pending: t("Pending", "Oczekuje"),
+        failed: t("Failed", "Błąd"), unknown: noData, degraded: t("Degraded", "Problem") };
+      return [shortRevision(r.unit.running_revision), status[r.unit.state]].filter(Boolean).join(" · ");
+    }
+    const status = resourceStatus(r);
+    const code = status.kind === "ok" && status.ch?.latest?.http_status;
+    return [code ? `HTTP ${code}` : status.text, hostName(r)].filter(Boolean).join(" · ");
+  }
+
+  function renderPinned() {
+    const target = $("pinned");
+    const tab = state.favoriteTab || "list";
+    const buttons = tabs(serviceTabs, tab, (key) => {
+      state.favoriteTab = key;
+      keepFocus(renderPinned);
+    });
+    const all = el("button", "text-btn", t("All ›", "Wszystkie ›"));
+    all.dataset.page = "services";
+    all.dataset.tab = tab;
+    const list = el("div", "favorites");
+    for (const r of state.resources.values()) {
+      if (r.kind !== "service" || !pinned(r)) continue;
+      const mark = tab === "list" ? el("span", "dot status-" + resourceStatus(r).kind) : "";
+      const name = resourceName(r);
+      const glyph = /mail|poczta/i.test(name) ? "mail" : /home|domowe/i.test(name) ? "home" : /\bAI\b/i.test(name) ? "spark" : "services";
+      const link = resourceLink(r.id, "favorite", symbol(glyph),
+        el("span", "", el("strong", "", resourceName(r), mark), el("small", "", serviceSummary(r, tab))));
+      link.dataset.detail = tab;
+      link.href = viewURL(r.id, tab).href;
+      list.append(link);
+    }
+    if (!list.childElementCount) list.append(el("small", "", t("Pin services with the star.", "Przypnij usługi gwiazdką.")));
+    target.replaceChildren(el("div", "tabs", ...buttons, all), list);
+  }
+
   function renderBrowse() {
-    const all = [...state.resources.values()];
+    const page = state.page;
+    const all = [...state.resources.values()].sort((a,b) => resourceName(a).localeCompare(resourceName(b), LOCALE));
     const words = els.searchInput.value.toLowerCase().split(/\s+/).filter(Boolean);
     const matches = (r) => {
-      const text = [r.id, resourceName(r), resourceName(state.resources.get(r.host)), ...r.checks.map((ch) => ch.target.check)].join(" ").toLowerCase();
+      const text = [r.id, resourceName(r), hostName(r), r.description, r.unit?.id, ...r.checks.map((c) => c.target.check)].join(" ").toLowerCase();
       return words.every((w) => text.includes(w));
     };
-    const found = all.filter((r) => (words.length > 0 ? matches(r) : r.in_scope));
-    els.browse.hidden = false;
-    els.searchNote.textContent = words.length > 0 && found.length === 0 ? t("Nothing matches.", "Nic nie pasuje.") : "";
-
-    const hosts = new Map();
-    for (const r of found) {
-      hosts.set(r.host, [...(hosts.get(r.host) || []), r]);
+    const list = el("ul", "rows");
+    function add(r, indent = false) {
+      const suffix = r.kind === "service" ? hostName(r) : r.parent ? resourceName(state.resources.get(r.parent)) : r.description;
+      const item = resourceRow(r, [suffix && " · " + suffix, outsideTag(r)].filter(Boolean).join(""));
+      if (page === "machines" && state.tab === "list" && r.state === "ok") {
+        item.querySelector(".row-status").textContent = suffix || t("Machine", "Maszyna");
+        item.querySelector(".row-time").remove();
+      }
+      item.className = "entry" + (indent ? " child" : "");
+      if (r.kind === "service" || r.checks.some(c => c.mount)) item.append(pin(r));
+      list.append(item);
     }
-    const named = [...hosts].map(([host, items]) => ({ machine: state.resources.get(host), items }));
-    named.sort((a, b) => resourceName(a.machine).localeCompare(resourceName(b.machine), LOCALE));
-    els.browseList.hidden = named.length === 0;
-    els.browseList.replaceChildren(
-      ...named.map(({ machine, items }) => {
-        // The machine has its own row only when something checks it directly.
-        const rows = items.filter((r) => r.kind === "service" || r.checks.length > 0);
-        return el(
-          "section",
-          "machine",
-          el("h3", "machine-name", resourceLink(machine.id, ""), el("span", "", [machine.description, outsideTag(machine)].filter(Boolean).join(""))),
-          el("ul", "rows", ...rows.map((r) => resourceRow(r, r.kind === "machine" ? t(" · the machine itself", " · sama maszyna") : "")))
-        );
-      })
-    );
+    if (page === "machines" && state.tab === "list" && !words.length) {
+      const visit = r => {
+        add(r, !!r.parent);
+        for (const child of all) if (child.parent === r.id) visit(child);
+      };
+      for (const r of all) if (r.kind === "machine" && !r.parent) visit(r);
+    } else {
+      for (const r of all.filter(matches)) {
+        if (page === "machines" && r.kind !== "machine") continue;
+        if (page === "services" && r.kind !== "service") continue;
+        if (page === "checks" && !r.checks.length && !unmonitoredEntry(r)) continue;
+        if (page === "machines" && state.tab === "updates") {
+          if (r.updates) list.append(el("li", "update", resourceLink(r.id, "resource-link"), updateFacts(r.id, r.updates)));
+        } else add(r);
+      }
+    }
+    els.browse.hidden = false;
+    els.searchNote.textContent = list.childElementCount ? "" : t("No results", "Brak wyników");
+    els.browseList.replaceChildren(list);
   }
 
   function renderTechnicalDetails(r) {
@@ -1222,6 +1428,7 @@
   }
 
   function clearMeasurements() {
+    if (state.measurements) metrics.clear();
     state.measurements?.controller?.abort();
     state.measurements = null;
   }
@@ -1296,6 +1503,7 @@
     const end = Math.floor(Date.parse(data.now) / hour) * hour;
     const start = end - 719 * hour;
     const range = new Intl.DateTimeFormat(LOCALE, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const values = el("div", "readings");
     const grid = el("div", "measurement-grid",
       el("span", "attention-meta", t("At measurement", "W chwili pomiaru")),
       el("span", "attention-meta", t("Hourly averages · 30 days", "Średnie godzinowe · 30 dni"),
@@ -1307,6 +1515,21 @@
       if (key === "ram" && Number.isFinite(value) && data.ram_total_bytes > 0) {
         reading += t(" of ", " z ") + formatBytes(data.ram_total_bytes);
       }
+      const volume = machine.checks.find(c => c.mount === key && c.latest?.measured_at === data.measured_at)?.latest?.filesystem;
+      const amount = key === "ram" ? data.ram_total_bytes : volume?.total_bytes;
+      const ratio = key === "cpu" ? value : amount > 0 && Number.isFinite(value)
+        ? 100 * (key === "ram" ? value / amount : 1 - value / amount) : null;
+      const tile = el("div", "reading", el("span", "", label));
+      if (Number.isFinite(ratio)) {
+        const bar = el("progress");
+        bar.setAttribute("aria-label", key === "cpu" || key === "ram" ? label : t("Used ", "Zajęte ") + key);
+        bar.max = 100;
+        bar.value = ratio;
+        if (volume) tile.append(el("small", "", t("Used ", "Zajęte ") + Math.round(ratio) + "%"));
+        tile.append(bar);
+      }
+      tile.append(el("strong", "", reading));
+      values.append(tile);
       grid.append(
         el("div", "measurement-value", label, el("strong", "", reading)),
         hourlyTrend(data.hourly || [], start, key, label, format)
@@ -1320,7 +1543,11 @@
     for (const mount of new Set(machine.checks.map((c) => c.mount).filter(Boolean))) {
       row(mount, t(`Free on ${mount}`, `Wolne na ${mount}`), formatBytes);
     }
-    card.replaceChildren(panel.status, grid);
+    const history = el("details", "tech", el("summary", "", t("All hourly averages", "Wszystkie średnie godzinowe")), grid);
+    history.open = !!card.querySelector("details[open]");
+    const focused = document.activeElement === card.querySelector("summary");
+    card.replaceChildren(panel.status, values, history);
+    if (focused) history.querySelector("summary").focus({ preventScroll: true });
   }
 
   async function fetchMeasurements() {
@@ -1349,9 +1576,11 @@
       panel.receivedAt = Date.now();
       panel.expires = Infinity;
       renderMeasurements(panel);
+      metrics.update(panel.chart, [panel.machine], data);
     } catch {
       if (!current()) return;
       panel.expires = Infinity;
+      metrics.clear();
       panel.card.textContent = t("Couldn’t load measurements.", "Nie udało się wczytać pomiarów.");
     } finally {
       clearTimeout(timeout);
@@ -1364,58 +1593,139 @@
     els.resource.hidden = false;
     els.resourceTech.hidden = !r;
     els.resourceBack.href = viewURL("").href;
+    els.resourceBack.textContent = "← " + pages[state.page];
     if (!r) {
       els.resourceHeading.textContent = t("Not found", "Nie znaleziono");
       els.resourceBadge.replaceChildren();
-      els.resourceKind.textContent = t(`"${id}" is not declared in this configuration.`, `W konfiguracji nie ma „${id}”.`);
+      els.resourceKind.textContent = id;
       els.resourceBody.replaceChildren();
       return;
     }
+    const machine = r.kind === "machine";
+    const labels = machine ? { list: t("Resources", "Zasoby"), deps: t("Dependencies", "Zależności"),
+      upkeep: t("Maintenance", "Utrzymanie") } : { ...serviceTabs, list: t("Availability", "Dostępność") };
+    const detail = Object.hasOwn(labels, state.detail) ? state.detail : "list";
     els.resourceHeading.textContent = resourceName(r);
     els.resourceBadge.replaceChildren(resourceBadge(r));
-    els.resourceKind.textContent = resourcePlace(r) + outsideTag(r);
-
+    if (!machine || r.checks.some(c => c.mount)) els.resourceBadge.append(pin(r));
+    const parent = machine ? r.parent : r.host;
+    const place = parent ? resourceLink(parent, "resource-link") : resourcePlace(r);
+    els.resourceKind.replaceChildren(machine && parent ? "VM · " : "", place, outsideTag(r));
     const block = (title, ...content) => el("div", "subsection", el("h3", "subsection-heading", title), ...content);
     const card = (...content) => el("div", "resource-card", ...content);
-    const body = [];
-    if (r.description) body.push(el("p", "", r.description));
-    if (state.measurements) {
-      body.push(block(t("Resource usage", "Wykorzystanie zasobów"), state.measurements.card));
+    const body = [el("div", "tabs", ...tabs(labels, detail, key => showResource(id, true, key)))];
+    const children = [...state.resources.values()].filter(item => item.parent === id);
+    const hosted = [...state.resources.values()].filter(item => item.kind === "service" && item.host === id);
+    const missing = () => el("p", "muted-note", t("No data", "Brak danych"));
+    if (detail === "copies") {
+      if (data.backups?.unknown) body.push(el("p", "attention-unknown", t("Backup data unconfirmed", "Dane o kopiach niepotwierdzone")));
+      if (!r.backups.length) body.push(missing());
+      for (const backup of r.backups) {
+        for (const source of backup.sources) body.push(block(source.name, el("ul", "rows", ...source.copies.map(copyLine))));
+      }
+    } else if (detail === "versions") {
+      if (data.deployments?.unknown) body.push(el("p", "attention-unknown", ...deploymentsUnknownText(data.deployments)));
+      body.push(r.unit ? card(deploymentFacts(r.unit)) : missing());
+    } else if (detail === "upkeep") {
+      body.push(block(t("Updates and restart", "Aktualizacje i restart"), r.updates ? card(updateFacts(id, r.updates)) : missing()));
+      if (r.sleeps) body.push(block(t("Expected sleep", "Oczekiwane uśpienie"), card(r.sleeps)));
+      const windows = data.maintenance.filter(m => m.resources.includes(id));
+      if (windows.length) body.push(block(t("Maintenance", "Prace serwisowe"), el("ul", "attention-list", ...windows.map(buildMaintenanceRow))));
+    } else if (detail === "list") {
+      if (r.description && r.description !== els.resourceKind.textContent) body.push(el("p", "muted-note", r.description));
+      if (state.measurements) body.push(state.measurements.card, state.measurements.chart);
+      if (children.length) body.push(block(t("Virtual machines", "Maszyny wirtualne"), resourceLines(children)));
+      const uncovered = unmonitoredEntry(r);
+      if (r.checks.length) body.push(card(...checkDetails(r.checks)));
+      if (uncovered || !r.checks.length) body.push(card(uncovered?.reason || t("No probe", "Brak sondy")));
+      if (r.diagnostics.length) body.push(diagnosticsBlock(r.diagnostics));
     }
-    const unmonitored = unmonitoredEntry(r);
-    if (r.checks.length > 0) {
-      body.push(card(...checkDetails(r.checks)));
-      if (unmonitored) body.push(block(t("Not covered by the checks", "Czego kontrola nie obejmuje"), card(unmonitored.reason)));
-    } else {
-      body.push(card(unmonitored ? unmonitored.reason : r.kind === "machine" ? t("The machine itself is not checked.", "Samej maszyny nie sprawdzam.") : t("Nothing checks this service.", "Tej usługi nic nie sprawdza.")));
+    if (detail === "deps" || (!machine && detail === "list")) {
+      if (hosted.length) body.push(block(pages.services, resourceLines(hosted)));
+      if (r.depends_on.length) body.push(block(t("Depends on", "Zależy od"), resourceLines(r.depends_on.map(id => ({ id })))));
+      const affected = affectedItems(r.affected, [id]).filter(a => !hosted.some(s => s.id === a.id));
+      if (affected.length) body.push(block(t("May be affected", "Możliwy wpływ"), resourceLines(affected)));
+      if (detail === "deps" && body.length === 1) body.push(missing());
     }
-    if (r.updates) body.push(block(t("Updates and restart", "Aktualizacje i restart"), card(updateFacts(id, r.updates))));
-    const unit = data.deployments && data.deployments.units.find((u) => u.resource === id);
-    if (unit) {
-      body.push(block(t("Deployment", "Wdrożenie"), ...(data.deployments.unknown ? [el("p", "attention-unknown", ...deploymentsUnknownText(data.deployments))] : []), card(deploymentFacts(unit))));
-    }
-    if (r.sleeps) {
-      body.push(block(t("Expected sleep", "Oczekiwane uśpienie"), card(r.sleeps)));
-    }
-    const windows = data.maintenance.filter((m) => m.resources.includes(id));
-    if (windows.length > 0) {
-      body.push(block(t("Maintenance", "Prace serwisowe"), el("ul", "attention-list", ...windows.map(buildMaintenanceRow))));
-    }
-    if (r.depends_on.length > 0) {
-      body.push(block(t("Depends on", "Zależy od"), card(resourceLines(r.depends_on.map((dep) => ({ id: dep }))))));
-    }
-    if (r.affected.length > 0) {
-      body.push(block(t("May be affected if this stops", "Gdy przestanie działać, może to dotknąć"), card(resourceLines(affectedItems(r.affected, [id])))));
-    }
-    body.push(diagnosticsBlock(r.diagnostics));
     els.resourceBody.replaceChildren(...body);
     renderTechnicalDetails(r);
+  }
+
+  function refreshMetrics() {
+    if (state.page !== "overview" || state.selectedResource) return;
+    const selected = [...state.resources.values()].filter(r => r.kind === "machine" && pinned(r) && r.checks.some(c => c.mount));
+    metrics.update($("metrics"), selected);
+    $("pin-hint").hidden = selected.length > 0;
+  }
+
+  function renderDetails(data) {
+    const page = state.page;
+    const tab = state.tab;
+    const id = state.selectedResource;
+    const selected = state.resources.get(id);
+    const active = selected ? (selected.kind === "machine" ? "machines" : "services") : page;
+    for (const button of $("nav").children) button.setAttribute("aria-pressed", String(button.dataset.page === active));
+    els.app.classList.toggle("compact", page !== "overview" || !!id);
+    els.app.classList.toggle("checking", page === "checks" && !id);
+    const measured = selected?.kind === "machine" && !["deps", "upkeep"].includes(state.detail) && selected.checks.some(c => c.mount);
+    if (!measured || id !== state.measurements?.machine.id) clearMeasurements();
+    if (measured && !state.measurements) metrics.clear();
+    if (measured) {
+      if (!state.measurements) state.measurements = { card: el("div", "resource-card", t("Loading…", "Wczytuję…")), chart: el("div") };
+      state.measurements.machine = selected;
+    } else if (id || page !== "overview") metrics.clear();
+    $("dashboard").hidden = !!id || page !== "overview";
+    els.rechecks.hidden = !!id || page !== "checks" || tab !== "history";
+    $("empty-view").hidden = true;
+    const tabsNode = $("page-tabs");
+    tabsNode.hidden = !!id || !pageTabs[page];
+    const empty = () => {
+      $("empty-view").textContent = t("No data", "Brak danych");
+      $("empty-view").hidden = false;
+    };
+    keepFocus(() => {
+      for (const section of [els.attention, els.outside, els.expected, els.backups, els.deployments, els.browse, els.resource]) section.hidden = true;
+      if (id) return renderResource(data);
+      if (!tabsNode.hidden) tabsNode.replaceChildren(...tabs(pageTabs[page], tab, key => navigate(page, key)));
+      if (page === "overview") {
+        renderAttention(data);
+        renderExpected(data);
+        renderPinned();
+      } else if (page === "services" && tab === "copies") {
+        renderBackups(data);
+        if (!data.backups) empty();
+      } else if (page === "services" && tab === "versions") {
+        renderDeployments(data);
+        if (!data.deployments) empty();
+      } else if (page === "checks" && tab === "planned") {
+        renderExpected(data);
+        if (els.expected.hidden) empty();
+      } else if (page === "checks" && tab === "history") {
+        els.rechecks.open = true;
+      } else {
+        if (page === "checks") renderAttention(data);
+        renderBrowse();
+      }
+    });
+  }
+
+  function showResource(id, pushHistory, detail = "list") {
+    if (pushHistory) history.pushState({ search: els.searchInput.value }, "", viewURL(id, detail));
+    state.selectedResource = id;
+    state.detail = detail;
+    setRecheckFeedback("", false);
+    if (!state.data) return;
+    renderDetails(state.data);
+    refreshMetrics();
+    fetchMeasurements();
+    (id ? els.resourceHeading : els.verdictHeading).focus({ preventScroll: true });
+    window.scrollTo(0, 0);
   }
 
   // Polling rebuilds the lists, so keyboard focus moves to the same control again.
   function keepFocus(render) {
     const active = document.activeElement;
-    const key = (node) => node.dataset.resource || node.dataset.checkId;
+    const key = (node) => node.dataset.resource || node.dataset.checkId || node.dataset.key;
     const list = active && key(active) ? active.closest("[data-live]") : null;
     const wanted = list && key(active);
     const same = () => [...list.querySelectorAll(active.tagName)].filter((node) => key(node) === wanted);
@@ -1428,47 +1738,7 @@
     }
   }
 
-  function renderDetails(data) {
-    const selected = state.resources.get(state.selectedResource);
-    const measured = selected?.kind === "machine" && selected.checks.some((c) => c.mount);
-    if (!measured || selected.id !== state.measurements?.machine.id) clearMeasurements();
-    if (measured) {
-      if (!state.measurements) state.measurements = { card: el("div", "resource-card", t("Loading…", "Wczytuję…")) };
-      state.measurements.machine = selected;
-    }
-    keepFocus(() => {
-      if (state.selectedResource) {
-        for (const s of [els.attention, els.outside, els.expected, els.backups, els.deployments, els.browse]) {
-          s.hidden = true;
-        }
-        renderResource(data);
-        return;
-      }
-      els.resource.hidden = true;
-      renderAttention(data);
-      renderExpected(data);
-      renderBackups(data);
-      renderDeployments(data);
-      renderBrowse();
-    });
-  }
 
-  function showResource(id, pushHistory) {
-    if (pushHistory) {
-      window.history.pushState({}, "", viewURL(id));
-    }
-    state.selectedResource = id;
-    setRecheckFeedback("", false);
-    if (!state.data) return;
-    renderDetails(state.data);
-    fetchMeasurements();
-    if (id) {
-      els.resourceHeading.focus({ preventScroll: true });
-      els.resource.scrollIntoView({ block: "start" });
-    } else {
-      els.verdictHeading.focus();
-    }
-  }
 
   function isCheckRunning(checkId) {
     if (state.pendingRechecks.has(checkId)) return true;
@@ -1520,7 +1790,7 @@
 
   function renderRechecks(ops) {
     state.rechecks = Array.isArray(ops) ? ops : [];
-    els.rechecks.hidden = state.rechecks.length === 0;
+    els.rechecks.hidden = !!state.selectedResource || state.page !== "checks" || state.tab !== "history";
     syncRecheckButtons();
 
     const awaited = state.rechecks.find((op) => op.id === state.awaitedRecheck);
@@ -1534,7 +1804,7 @@
       return;
     }
     state.rechecksSignature = sig;
-    els.rechecksList.replaceChildren(...state.rechecks.map(buildRecheckRow));
+    els.rechecksList.replaceChildren(...(state.rechecks.length ? state.rechecks.map(buildRecheckRow) : [el("li", "muted-note", t("No recent checks", "Brak sprawdzeń"))]));
   }
 
   function buildRecheckRow(op) {
@@ -1644,7 +1914,7 @@
     state.selectedScope = data.scope.id;
     renderScopes(data.scopes, data.scope.id);
 
-    state.resources = new Map(data.resources.map((r) => [r.id, r]));
+    state.resources = indexResources(data);
     const variant = ["healthy", "expected", "degraded", "incomplete", "empty"].includes(data.verdict) ? data.verdict : "none";
     const iconKind =
       variant === "healthy" ? "ok" : variant === "degraded" ? "problem" : variant === "incomplete" || variant === "expected" ? "stale" : "none";
@@ -1670,10 +1940,11 @@
       maintenance: data.maintenance,
     });
     if (sig !== state.lastSignature) {
-      state.lastSignature = sig;
       renderDetails(data);
+      state.lastSignature = sig;
     }
 
+    refreshMetrics();
     if (state.focusVerdictNext) {
       state.focusVerdictNext = false;
       els.verdictHeading.focus();
@@ -1725,7 +1996,7 @@
 
     if (isManual) {
       els.refreshBtn.disabled = true;
-      els.refreshBtn.textContent = t("Refreshing…", "Odświeżam…");
+      els.refreshBtn.setAttribute("aria-busy", "true");
     }
 
     try {
@@ -1746,7 +2017,7 @@
       }
 
       if (res.status === 404) {
-        clearMeasurements();
+        clearStatusDOM(true);
         showApp();
         state.pollFailed = false;
         state.data = null;
@@ -1806,7 +2077,7 @@
         state.isFetching = false;
         if (isManual) {
           els.refreshBtn.disabled = false;
-          els.refreshBtn.textContent = t("Refresh", "Odśwież");
+          els.refreshBtn.removeAttribute("aria-busy");
         }
       }
     }
@@ -1814,6 +2085,7 @@
 
   function switchScope(newScopeId, pushHistory) {
     state.selectedScope = newScopeId;
+    if (pushHistory) state.detail = "list";
     state.selectedResource = pushHistory ? "" : readResourceFromURL();
     if (pushHistory) {
       writeScopeToURL(newScopeId, false);
@@ -1901,8 +2173,7 @@
     }
   }
 
-  els.signoutDesktop.addEventListener("click", handleSignOut);
-  els.signoutMobile.addEventListener("click", handleSignOut);
+  els.signout.addEventListener("click", handleSignOut);
 
   els.refreshBtn.addEventListener("click", () => {
     if (state.authenticated) {
@@ -1910,30 +2181,45 @@
     }
   });
 
+  $("unproven").addEventListener("change", () => { if (state.data) renderBackups(state.data); });
+  const options = $("options");
+  function menu(open) {
+    $("panel-options").hidden = !open;
+    options.setAttribute("aria-expanded", String(open));
+  }
+  options.addEventListener("click", () => menu($("panel-options").hidden));
+  document.addEventListener("click", e => { if (!e.target.closest(".tools")) menu(false); });
+  document.addEventListener("keydown", e => {
+    if (!state.authenticated) return;
+    if (e.key === "Escape" && !$("panel-options").hidden) { menu(false); options.focus(); }
+    if (e.key === "/" && !e.target.matches("input,select")) { e.preventDefault(); navigate("search"); }
+  });
   els.scopeSelect.addEventListener("change", () => {
+    menu(false);
     switchScope(els.scopeSelect.value, true);
   });
-
+  els.searchInput.placeholder = t("Machine, service or ID", "Maszyna, usługa lub ID");
   els.searchInput.addEventListener("input", () => {
+    history.replaceState({ search: els.searchInput.value }, "", location.href);
     if (state.data) renderBrowse();
   });
-
-  els.app.addEventListener("click", (e) => {
+  els.app.addEventListener("click", e => {
+    const button = e.target.closest("button[data-page]");
+    if (button) { navigate(button.dataset.page, button.dataset.tab); return; }
     const link = e.target.closest("a[data-resource], #resource-back");
     if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    showResource(link.dataset.resource || "", true);
+    showResource(link.dataset.resource || "", true, link.dataset.detail);
   });
-
   window.addEventListener("popstate", () => {
-    const scopeId = readScopeFromURL();
-    if (!state.authenticated) return;
-    if (scopeId && scopeId !== state.selectedScope) {
-      switchScope(scopeId, false);
-    } else if (readResourceFromURL() !== state.selectedResource) {
-      showResource(readResourceFromURL(), false);
-    }
+    readPage();
+    const scope = readScopeFromURL();
+    if (!state.authenticated) { state.selectedResource = readResourceFromURL(); state.selectedScope = scope; return; }
+    if ((scope || state.data?.scopes[0]?.id) !== state.selectedScope) switchScope(scope, false);
+    else showResource(readResourceFromURL(), false, state.detail);
   });
+  readPage();
+
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && state.authenticated && !state.isFetching) {

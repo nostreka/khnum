@@ -144,6 +144,7 @@ type DeploymentUnitView struct {
 	Name            string     `json:"name"`
 	Machine         string     `json:"machine"`
 	Resource        string     `json:"resource,omitempty"`
+	Host            string     `json:"host,omitempty"` // id of the machine, unlike Machine
 	State           string     `json:"state"`
 	ChosenRevision  string     `json:"chosen_revision"`
 	ChosenAt        *time.Time `json:"chosen_at"`
@@ -169,8 +170,9 @@ func (c *PanelConfig) EvaluateDeployments(feed DeploymentFeedState, now time.Tim
 		if perDeployment[u.Deployment] > 1 && spec.Names[u.id()] == "" {
 			name += " (" + u.Unit + ")"
 		}
+		resource, host := c.locate(u.id(), u.Target)
 		view.Units = append(view.Units, DeploymentUnitView{ID: u.id(), Name: name, Machine: firstName(spec.Names, u.Target),
-			Resource: c.deployedAs[u.id()], State: u.state(), ChosenRevision: u.ChosenSHA, ChosenAt: timePtr(u.ChosenAt), Frozen: u.Frozen,
+			Resource: resource, Host: host, State: u.state(), ChosenRevision: u.ChosenSHA, ChosenAt: timePtr(u.ChosenAt), Frozen: u.Frozen,
 			RunningRevision: u.RunningSHA, Pending: u.Pending, Failed: u.Failed, Health: u.Health, HealthAt: timePtr(u.HealthAt)})
 	}
 	sort.Slice(view.Units, func(i, j int) bool {

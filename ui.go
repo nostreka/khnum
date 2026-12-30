@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"embed"
 	"io/fs"
 	"net/http"
 )
 
 //go:embed web/index.html
-var indexHTML []byte
+var templateHTML []byte
+
+//go:embed web/nile.svg
+var landscape []byte
+
+// Inherit the page color scheme, including in browsers that render external SVGs in light mode.
+var indexHTML = bytes.Replace(templateHTML, []byte("<!-- landscape -->"), landscape, 1)
 
 //go:embed web
 var webFS embed.FS
