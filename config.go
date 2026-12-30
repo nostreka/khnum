@@ -35,6 +35,7 @@ type RecheckLimits struct {
 
 // PanelConfig declares trusted local checks, Gatus feeds and named scopes for `khnum serve`.
 type PanelConfig struct {
+	Language   string          `json:"language,omitempty"` // panel language: "en" (default) or "pl"
 	Scopes     []ScopeSpec     `json:"scopes"`
 	Checks     []CheckSpec     `json:"checks"`
 	GatusFeeds []GatusFeedSpec `json:"gatus_feeds,omitempty"`
@@ -141,6 +142,12 @@ func ParsePanelConfig(data []byte) (*PanelConfig, error) {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF {
 		return nil, fmt.Errorf("expected one JSON panel config with known fields")
+	}
+	if cfg.Language == "" {
+		cfg.Language = "en"
+	}
+	if cfg.Language != "en" && cfg.Language != "pl" {
+		return nil, fmt.Errorf("language must be en or pl")
 	}
 	if len(cfg.Scopes) == 0 {
 		return nil, fmt.Errorf("at least one scope is required")

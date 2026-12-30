@@ -12,19 +12,19 @@
   <main id="signin" class="signin-wrap" hidden>
     <section class="signin-card" aria-labelledby="signin-title">
       <p class="wordmark">Khnum</p>
-      <h1 id="signin-title" class="signin-heading">Sign in to the local panel</h1>
-      <a id="remote-login" class="btn btn-primary btn-block" href="/oidc/login" hidden>Sign in with Zitadel</a>
+      <h1 id="signin-title" class="signin-heading" data-pl="Zaloguj się do lokalnego panelu">Sign in to the local panel</h1>
+      <a id="remote-login" class="btn btn-primary btn-block" href="/oidc/login" hidden data-pl="Zaloguj się przez Zitadel">Sign in with Zitadel</a>
       <form id="signin-form" method="post" action="/session" novalidate>
         <div class="field">
-          <label for="token-input" class="field-label">Session token</label>
+          <label for="token-input" class="field-label" data-pl="Token sesji">Session token</label>
           <div class="token-row">
             <input id="token-input" name="token" type="password" autocomplete="off" spellcheck="false" aria-describedby="token-help token-error" required>
-            <button type="button" id="toggle-token" class="btn btn-secondary" aria-pressed="false">Show</button>
+            <button type="button" id="toggle-token" class="btn btn-secondary" aria-pressed="false" data-pl="Pokaż">Show</button>
           </div>
-          <p id="token-help" class="field-help">Printed in the terminal when Khnum started.</p>
+          <p id="token-help" class="field-help" data-pl="Khnum wypisał go w terminalu przy starcie.">Printed in the terminal when Khnum started.</p>
           <p id="token-error" class="field-error" role="alert" hidden></p>
         </div>
-        <button type="submit" id="signin-submit" class="btn btn-primary btn-block">Sign in</button>
+        <button type="submit" id="signin-submit" class="btn btn-primary btn-block" data-pl="Zaloguj się">Sign in</button>
       </form>
       <p id="signin-footer" class="signin-footer"></p>
     </section>
@@ -35,149 +35,75 @@
       <div class="topbar-inner">
         <div class="topbar-brand">
           <span class="wordmark">Khnum</span>
-          <button type="button" id="signout-mobile" class="btn btn-link mobile-only">Sign out</button>
+          <button type="button" id="signout-mobile" class="btn btn-link mobile-only" data-pl="Wyloguj">Sign out</button>
         </div>
-        <div class="topbar-scope">
-          <label for="scope-select" class="scope-label">Scope</label>
-          <select id="scope-select" class="scope-select" aria-label="Scope"></select>
+        <div id="topbar-scope" class="topbar-scope">
+          <label for="scope-select" class="scope-label" data-pl="Zakres">Scope</label>
+          <select id="scope-select" class="scope-select"></select>
         </div>
         <div class="topbar-actions">
           <span id="freshness-text" class="freshness-text">Loading…</span>
-          <button type="button" id="refresh-btn" class="btn btn-secondary" title="Reloads stored results. Does not run checks." aria-describedby="refresh-desc">Refresh view</button>
-          <span id="refresh-desc" class="sr-only">Reloads stored results. Does not run checks.</span>
-          <button type="button" id="signout-desktop" class="btn btn-link desktop-only">Sign out</button>
+          <button type="button" id="refresh-btn" class="btn btn-secondary" aria-describedby="refresh-desc" data-pl="Odśwież">Refresh</button>
+          <span id="refresh-desc" class="sr-only" data-pl="Wczytuje zapisane wyniki. Nie uruchamia kontroli.">Reloads stored results. Does not run checks.</span>
+          <button type="button" id="signout-desktop" class="btn btn-link desktop-only" data-pl="Wyloguj">Sign out</button>
         </div>
       </div>
     </header>
 
     <main class="container">
       <section id="verdict" class="verdict verdict-none" aria-labelledby="verdict-heading">
-        <div class="verdict-main">
-          <div class="verdict-copy">
-            <div class="verdict-title-row">
-              <span id="verdict-icon" class="verdict-icon" aria-hidden="true"></span>
-              <h1 id="verdict-heading" class="verdict-heading" tabindex="-1">Loading…</h1>
-            </div>
-            <p id="verdict-summary" class="verdict-summary"></p>
-          </div>
-          <dl id="verdict-counts" class="counts" hidden>
-            <div class="count-item">
-              <dt>Current checks</dt>
-              <dd id="count-current" class="count-value">0 / 0</dd>
-            </div>
-            <div class="count-item">
-              <dt>Open problems</dt>
-              <dd id="count-problems" class="count-value">0</dd>
-            </div>
-            <div class="count-item">
-              <dt>Gaps</dt>
-              <dd id="count-gaps" class="count-value">0</dd>
-            </div>
-            <div id="count-expected-item" class="count-item" hidden>
-              <dt>Expected</dt>
-              <dd id="count-expected" class="count-value count-none">0</dd>
-            </div>
-          </dl>
-        </div>
-        <p id="coverage-note" class="coverage-note" hidden></p>
+        <span id="verdict-icon" class="verdict-icon" aria-hidden="true"></span>
+        <h1 id="verdict-heading" class="verdict-heading" tabindex="-1" data-pl="Wczytuję…">Loading…</h1>
+        <p id="verdict-summary" class="verdict-summary"></p>
       </section>
 
-      <p id="stale-data-label" class="stale-data-label" hidden>Last received data</p>
+      <p id="stale-data-label" class="muted-note" data-pl="Poniżej ostatnie otrzymane dane." hidden>Last received data is shown below.</p>
+      <p id="recheck-feedback" class="recheck-feedback" role="status" aria-live="polite" hidden></p>
 
       <section id="resource" class="section" aria-labelledby="resource-heading" hidden>
-        <p class="resource-back"><a id="resource-back" href="/">← Back to overview</a></p>
+        <p class="resource-back"><a id="resource-back" href="/" data-pl="← Wróć do przeglądu">← Back to overview</a></p>
         <div class="resource-title">
-          <h2 id="resource-heading" class="section-heading mono-heading" tabindex="-1"></h2>
+          <h2 id="resource-heading" class="section-heading" tabindex="-1"></h2>
           <span id="resource-badge"></span>
         </div>
         <p id="resource-kind" class="muted-note"></p>
         <div id="resource-body" data-live></div>
+        <details id="resource-tech" class="tech">
+          <summary data-pl="Szczegóły techniczne">Technical details</summary>
+          <dl id="resource-tech-list"></dl>
+        </details>
       </section>
 
       <section id="attention" class="section" aria-labelledby="attention-heading" hidden>
-        <h2 id="attention-heading" class="section-heading">Needs attention</h2>
-        <p class="muted-note">Grouped by declared dependencies. Khnum does not know the cause.</p>
+        <h2 id="attention-heading" class="section-heading" data-pl="Wymaga uwagi">Needs attention</h2>
+        <p class="muted-note" data-pl="Pogrupowane według zależności. Khnum nie zna przyczyny.">Grouped by declared dependencies. Khnum does not know the cause.</p>
         <ul id="incidents-list" class="attention-list" data-live></ul>
       </section>
 
       <section id="outside" class="section" aria-labelledby="outside-heading" hidden>
-        <h2 id="outside-heading" class="section-heading">Outside this scope's checks</h2>
-        <p class="muted-note">These do not change the verdict above, but something in this scope is on or depends on them.</p>
+        <h2 id="outside-heading" class="section-heading" data-pl="Poza tym zakresem">Outside this scope's checks</h2>
+        <p class="muted-note" data-pl="Nie zmienia to oceny powyżej, ale coś z tego zakresu od tego zależy.">These do not change the verdict above, but something in this scope is on or depends on them.</p>
         <ul id="outside-list" class="attention-list" data-live></ul>
       </section>
 
       <section id="expected" class="section" aria-labelledby="expected-heading" hidden>
-        <h2 id="expected-heading" class="section-heading">Expected and planned</h2>
+        <h2 id="expected-heading" class="section-heading" data-pl="Oczekiwane i zaplanowane">Expected and planned</h2>
         <ul id="expected-list" class="attention-list" data-live></ul>
       </section>
 
       <section id="browse" class="section" aria-labelledby="browse-heading" hidden>
-        <h2 id="browse-heading" class="section-heading">Machines and services</h2>
-        <label for="search-input" class="field-label">Find a machine or service in any scope</label>
-        <input id="search-input" class="search-input" type="search" autocomplete="off" spellcheck="false" aria-describedby="search-note">
-        <p id="search-note" class="muted-note search-note" role="status"></p>
-        <ul id="browse-list" class="attention-list" data-live></ul>
+        <h2 id="browse-heading" class="sr-only" data-pl="Maszyny i usługi">Machines and services</h2>
+        <div id="search" class="search">
+          <label for="search-input" class="field-label" data-pl="Szukaj maszyny lub usługi we wszystkich zakresach">Find a machine or service in any scope</label>
+          <input id="search-input" class="search-input" type="search" autocomplete="off" spellcheck="false" aria-describedby="search-note">
+          <p id="search-note" class="muted-note search-note" role="status"></p>
+        </div>
+        <div id="browse-list" class="machines" data-live></div>
       </section>
 
-      <section id="checks" class="section" aria-labelledby="checks-heading" hidden>
-        <h2 id="checks-heading" class="section-heading">Required checks</h2>
-        <p id="checks-empty" class="muted-note" hidden>No required checks are configured in this scope.</p>
-        <div id="checks-table-wrap" class="table-wrap">
-          <table class="data-table checks-table" role="table">
-            <thead role="rowgroup">
-              <tr role="row">
-                <th scope="col" role="columnheader">Check</th>
-                <th scope="col" role="columnheader">Status</th>
-                <th scope="col" role="columnheader">Latest attempt</th>
-                <th scope="col" role="columnheader">Valid until</th>
-                <th scope="col" role="columnheader">Last confirmed</th>
-                <th scope="col" role="columnheader">Action</th>
-              </tr>
-            </thead>
-            <tbody id="checks-tbody" role="rowgroup" data-live></tbody>
-          </table>
-        </div>
-        <p id="tz-note" class="tz-note"></p>
-      </section>
-
-      <section id="rechecks" class="section" aria-labelledby="rechecks-heading" hidden>
-        <h2 id="rechecks-heading" class="section-heading">Recent rechecks</h2>
-        <p id="recheck-feedback" class="recheck-feedback" role="status" aria-live="polite" hidden></p>
-        <p id="rechecks-empty" class="muted-note" hidden>No on-demand rechecks recorded yet. Use Recheck on a check to run a fresh measurement.</p>
-        <div id="rechecks-table-wrap" class="table-wrap" hidden>
-          <table class="data-table rechecks-table" role="table">
-            <thead role="rowgroup">
-              <tr role="row">
-                <th scope="col" role="columnheader">Check</th>
-                <th scope="col" role="columnheader">Status</th>
-                <th scope="col" role="columnheader">Result</th>
-                <th scope="col" role="columnheader">Source &amp; initiator</th>
-                <th scope="col" role="columnheader">Time</th>
-              </tr>
-            </thead>
-            <tbody id="rechecks-tbody" role="rowgroup"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <details id="unmonitored" class="section details-card" open hidden>
-        <summary id="unmonitored-summary" class="details-summary">Not monitored (0)</summary>
-        <div class="details-body">
-          <p id="unmonitored-lead" class="muted-note">These items do not affect the verdict above.</p>
-          <div id="unmonitored-table-wrap" class="table-wrap">
-            <table class="data-table unmonitored-table" role="table">
-              <thead role="rowgroup">
-                <tr role="row">
-                  <th scope="col" role="columnheader">Host</th>
-                  <th scope="col" role="columnheader">Service</th>
-                  <th scope="col" role="columnheader">Reason</th>
-                </tr>
-              </thead>
-              <tbody id="unmonitored-tbody" role="rowgroup"></tbody>
-            </table>
-          </div>
-          <p id="unmonitored-empty" class="muted-note" hidden>No unmonitored items are declared. Khnum cannot detect items missing from its configuration.</p>
-        </div>
+      <details id="rechecks" class="section tech" hidden>
+        <summary data-pl="Ostatnie sprawdzenia na żądanie">Recent on-demand checks</summary>
+        <ul id="rechecks-list" class="attention-list"></ul>
       </details>
     </main>
 

@@ -8,13 +8,15 @@ import (
 	"time"
 )
 
-// ResourceSpec adds dependencies, expected sleep and diagnostics to a machine
+// ResourceSpec adds a display name, dependencies, expected sleep and diagnostics to a machine
 // (no service) or to a service installed on it. Every service also depends on
 // its machine without declaring it.
 type ResourceSpec struct {
 	Host         string       `json:"host"`
 	Installation string       `json:"installation,omitempty"`
 	Service      string       `json:"service,omitempty"`
+	Name         string       `json:"name,omitempty"`
+	Description  string       `json:"description,omitempty"`
 	DependsOn    []string     `json:"depends_on,omitempty"`
 	Sleeps       string       `json:"sleeps,omitempty"`
 	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
@@ -311,6 +313,8 @@ type ResourceView struct {
 	Host         string   `json:"host"`
 	Installation string   `json:"installation,omitempty"`
 	Service      string   `json:"service,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Description  string   `json:"description,omitempty"`
 	State        string   `json:"state"` // "failing", "unknown", "expected", "ok", "unmonitored"
 	InScope      bool     `json:"in_scope"`
 	Sleeps       string   `json:"sleeps,omitempty"`
@@ -393,6 +397,7 @@ func (c *PanelConfig) addImpact(o *ScopeOverview, scope ScopeSpec, views map[str
 		}
 		rv := ResourceView{
 			ID: id, Kind: r.kind(), Host: r.Host, Installation: r.Installation, Service: r.Service,
+			Name: strings.TrimSpace(r.Name), Description: strings.TrimSpace(r.Description),
 			State: states[id], InScope: inScope[id], Sleeps: r.Sleeps,
 			DependsOn:   append([]string{}, r.dependsOn...),
 			Affected:    c.reach([]string{id}, dependents),

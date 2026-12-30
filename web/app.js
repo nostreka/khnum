@@ -8,6 +8,13 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const PL = document.documentElement.lang === "pl";
+  const LOCALE = document.documentElement.lang;
+  const t = (en, pl) => (PL ? pl : en);
+  if (PL) {
+    for (const node of document.querySelectorAll("[data-pl]")) node.textContent = node.dataset.pl;
+  }
+
   const els = {
     signin: $("signin"),
     signinForm: $("signin-form"),
@@ -18,6 +25,7 @@
     signinFooter: $("signin-footer"),
 
     app: $("app"),
+    topbarScope: $("topbar-scope"),
     scopeSelect: $("scope-select"),
     freshnessText: $("freshness-text"),
     refreshBtn: $("refresh-btn"),
@@ -28,13 +36,6 @@
     verdictIcon: $("verdict-icon"),
     verdictHeading: $("verdict-heading"),
     verdictSummary: $("verdict-summary"),
-    verdictCounts: $("verdict-counts"),
-    countCurrent: $("count-current"),
-    countProblems: $("count-problems"),
-    countGaps: $("count-gaps"),
-    countExpected: $("count-expected"),
-    countExpectedItem: $("count-expected-item"),
-    coverageNote: $("coverage-note"),
     staleDataLabel: $("stale-data-label"),
 
     attention: $("attention"),
@@ -45,6 +46,7 @@
     expectedList: $("expected-list"),
 
     browse: $("browse"),
+    search: $("search"),
     searchInput: $("search-input"),
     searchNote: $("search-note"),
     browseList: $("browse-list"),
@@ -55,27 +57,12 @@
     resourceBadge: $("resource-badge"),
     resourceKind: $("resource-kind"),
     resourceBody: $("resource-body"),
+    resourceTech: $("resource-tech"),
+    resourceTechList: $("resource-tech-list"),
 
-    checks: $("checks"),
-    checksHeading: $("checks-heading"),
-    checksEmpty: $("checks-empty"),
-    checksTableWrap: $("checks-table-wrap"),
-    checksTbody: $("checks-tbody"),
-    tzNote: $("tz-note"),
-
-    rechecks: $("rechecks"),
-    rechecksHeading: $("rechecks-heading"),
     recheckFeedback: $("recheck-feedback"),
-    rechecksEmpty: $("rechecks-empty"),
-    rechecksTableWrap: $("rechecks-table-wrap"),
-    rechecksTbody: $("rechecks-tbody"),
-
-    unmonitored: $("unmonitored"),
-    unmonitoredSummary: $("unmonitored-summary"),
-    unmonitoredLead: $("unmonitored-lead"),
-    unmonitoredTableWrap: $("unmonitored-table-wrap"),
-    unmonitoredTbody: $("unmonitored-tbody"),
-    unmonitoredEmpty: $("unmonitored-empty"),
+    rechecks: $("rechecks"),
+    rechecksList: $("rechecks-list"),
 
     liveStatus: $("live-status"),
   };
@@ -90,6 +77,7 @@
     rechecks: [],
     rechecksSignature: "",
     pendingRechecks: new Set(),
+    awaitedRecheck: "",
     lastSignature: "",
     lastSuccessAt: 0,
     serverOffsetMs: 0,
@@ -148,13 +136,13 @@
 
   function formatDuration(ms) {
     const sec = Math.max(0, Math.floor(ms / 1000));
-    if (sec < 60) return `${sec}s`;
+    if (sec < 60) return t(`${sec}s`, `${sec} s`);
     const min = Math.floor(sec / 60);
-    if (min < 60) return `${min}m`;
+    if (min < 60) return t(`${min}m`, `${min} min`);
     const hr = Math.floor(min / 60);
-    if (hr < 24) return `${hr}h`;
+    if (hr < 24) return t(`${hr}h`, `${hr} godz.`);
     const day = Math.floor(hr / 24);
-    return `${day}d`;
+    return t(`${day}d`, day === 1 ? "1 dzień" : `${day} dni`);
   }
 
   function formatLocalTime(iso) {
@@ -164,45 +152,44 @@
       d.getFullYear() === now.getFullYear() &&
       d.getMonth() === now.getMonth() &&
       d.getDate() === now.getDate();
-    const timePart = d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const timePart = d.toLocaleTimeString(LOCALE, { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
     if (sameDay) {
       return timePart;
     }
-    const datePart = d.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+    const datePart = d.toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric" });
     return `${datePart}, ${timePart}`;
   }
 
-  function makeTimeEl(iso, mode) {
-    const t = document.createElement("time");
-    t.dateTime = iso;
-    t.title = new Date(iso).toISOString();
-    t.dataset.iso = iso;
-    t.dataset.mode = mode;
-    updateTimeEl(t);
-    return t;
+  function agoText(ms) {
+    const age = formatDuration(ms);
+    return t(`${age} ago`, `${age} temu`);
   }
 
-  function updateTimeEl(t) {
-    const iso = t.dataset.iso;
+  function makeTimeEl(iso, mode) {
+    const node = document.createElement("time");
+    node.dateTime = iso;
+    node.title = new Date(iso).toISOString();
+    node.dataset.iso = iso;
+    node.dataset.mode = mode;
+    updateTimeEl(node);
+    return node;
+  }
+
+  function updateTimeEl(node) {
+    const iso = node.dataset.iso;
     if (!iso) return;
     const ms = Date.parse(iso);
     const now = serverNowMs();
-    const mode = t.dataset.mode;
-    const local = formatLocalTime(iso);
+    const mode = node.dataset.mode;
     if (mode === "ago-with-abs") {
-      t.textContent = `${formatDuration(now - ms)} ago · ${local}`;
+      node.textContent = `${agoText(now - ms)} · ${formatLocalTime(iso)}`;
     } else if (mode === "ago") {
-      t.textContent = `${formatDuration(now - ms)} ago`;
+      node.textContent = agoText(now - ms);
     } else if (mode === "abs") {
-      t.textContent = local;
+      node.textContent = formatLocalTime(iso);
     } else if (mode === "until") {
-      if (ms > now) {
-        t.textContent = `in ${formatDuration(ms - now)}`;
-        t.classList.remove("expired-text");
-      } else {
-        t.textContent = `Expired ${formatDuration(now - ms)} ago`;
-        t.classList.add("expired-text");
-      }
+      const left = formatDuration(ms - now);
+      node.textContent = ms > now ? t(`in ${left}`, `za ${left}`) : t("now", "teraz");
     }
   }
 
@@ -266,20 +253,20 @@
   function checkBadges(ch) {
     const badges = [];
     if (ch.problem && (!ch.expected || ch.needs_attention)) {
-      badges.push(makeBadge("problem", "Problem"));
+      badges.push(makeBadge("problem", t("Problem", "Nie działa")));
     }
     if (ch.expected) {
-      badges.push(makeBadge("none", ch.expected.kind === "sleep" ? "Asleep" : "Maintenance"));
+      badges.push(makeBadge("none", ch.expected.kind === "sleep" ? t("Asleep", "Uśpione") : t("Maintenance", "Prace serwisowe")));
     } else if (ch.gap === "stale") {
-      badges.push(makeBadge("stale", "Stale"));
+      badges.push(makeBadge("stale", t("Stale", "Nieaktualne")));
     } else if (ch.gap === "future") {
-      badges.push(makeBadge("stale", "Clock skew"));
+      badges.push(makeBadge("stale", t("Clock skew", "Zły zegar")));
     } else if (ch.gap === "unreachable") {
-      badges.push(makeBadge("unreachable", "Unreachable"));
+      badges.push(makeBadge("unreachable", t("Unreachable", "Brak odpowiedzi")));
     } else if (ch.gap === "never_observed") {
-      badges.push(makeBadge("none", "Never observed"));
+      badges.push(makeBadge("none", t("Never observed", "Brak pomiaru")));
     } else if (!ch.problem && ch.latest && ch.latest.outcome === "ok") {
-      badges.push(makeBadge("ok", "OK"));
+      badges.push(makeBadge("ok", t("OK", "Działa")));
     }
     return badges;
   }
@@ -287,91 +274,100 @@
   function explainOutcome(outcome, httpStatus) {
     switch (outcome) {
       case "ok":
-        return "Response matched";
+        return t("Working", "Działa");
       case "unexpected_status":
-        return httpStatus ? `Expected HTTP 200, got ${httpStatus}` : "Unexpected HTTP status";
+        return httpStatus ? t(`Returned error ${httpStatus}`, `Zwraca błąd ${httpStatus}`) : t("Unexpected HTTP status", "Zwraca błąd");
       case "unexpected_body":
-        return "Response body did not match";
+        return t("Responded with something else than expected", "Odpowiada inaczej, niż powinno");
       case "body_too_large":
-        return "Response exceeded the 64 KiB limit";
+        return t("Response is too large", "Odpowiedź jest za duża");
       case "timeout":
-        return "No complete response before the timeout";
+        return t("No answer in time", "Nie odpowiada na czas");
       case "disallowed_address":
-        return "Resolved target address is not allowed";
+        return t("The target address is not allowed", "Adres celu jest niedozwolony");
       case "read_error":
-        return "Could not read from the source";
+        return t("Could not read from the source", "Nie udało się odczytać źródła");
       case "gatus_failed":
-        return "Gatus reported a failed check without a specific cause";
+        return t("Gatus reports a failure without a cause", "Gatus zgłasza awarię bez podania przyczyny");
       case "gatus_missing_endpoint":
-        return "Gatus endpoint is missing from the status feed";
+        return t("Gatus does not have this check", "Gatus nie ma tej kontroli");
       case "gatus_no_results":
-        return "Gatus endpoint has no recorded results yet";
+        return t("Gatus has no results yet", "Gatus nie ma jeszcze wyników");
       case "gatus_invalid_result":
-        return "Gatus returned an incomplete result";
+        return t("Gatus returned an incomplete result", "Gatus zwrócił niepełny wynik");
       case "gatus_ambiguous_result":
-        return "Gatus returned conflicting results at the same timestamp";
+        return t("Gatus returned conflicting results", "Gatus zwrócił sprzeczne wyniki");
       default:
-        return "No result recorded yet";
+        return t("No result yet", "Brak wyniku");
     }
   }
 
-  function checkIdentityKey(ch) {
-    const t = ch.target;
-    return `${t.service}/${t.check}/${t.host}/${t.installation}`;
+  // Up to three names of the resources behind the given checks.
+  function namesOf(resources) {
+    const names = [...new Set(resources.map(resourceName))];
+    const more = names.length - 3;
+    return names.slice(0, 3).join(", ") + (more > 0 ? t(` and ${more} more`, ` i jeszcze ${more}`) : "");
   }
 
-  function checkSortRank(ch) {
-    if (ch.needs_attention) return ch.problem ? 0 : 1;
-    return ch.expected ? 2 : 3;
+  function checkedResources(data, wanted) {
+    return data.checks.filter(wanted).map((ch) => state.resources.get(ch.resource));
   }
 
-  function verdictHeadingText(verdict) {
-    switch (verdict) {
+  const isProblem = (ch) => ch.needs_attention && ch.problem;
+  const isGap = (ch) => ch.needs_attention && !ch.problem;
+
+  function unmonitoredEntry(r) {
+    if (r.kind !== "service") return undefined;
+    return state.data.unmonitored.find(
+      (u) => u.host === r.host && u.service === r.service && (!u.installation || u.installation === r.installation)
+    );
+  }
+
+  function verdictHeadingText(data) {
+    switch (data.verdict) {
       case "healthy":
-        return "Healthy";
+        return t("Everything checked is working", "Wszystko, co sprawdzam, działa");
       case "expected":
-        return "Nothing needs attention";
-      case "degraded":
-        return "Degraded";
-      case "incomplete":
-        return "Incomplete";
+        return t("Nothing needs attention", "Nic nie wymaga uwagi");
+      case "degraded": {
+        const names = namesOf(checkedResources(data, isProblem));
+        return t(`Not working: ${names}`, `Nie działa: ${names}`);
+      }
+      case "incomplete": {
+        const names = namesOf(checkedResources(data, isGap));
+        return t(`No current data: ${names}`, `Brak świeżych danych: ${names}`);
+      }
       case "empty":
-        return "Nothing to verify";
+        return t("Nothing is checked here", "Niczego tu nie sprawdzam");
       default:
-        return "Status unknown";
+        return t("Status unknown", "Stan nieznany");
     }
   }
 
   function verdictSummaryText(data) {
     const c = data.counts;
-    const name = data.scope.label;
-    switch (data.verdict) {
-      case "healthy":
-        return c.required === 1
-          ? `The 1 required check in ${name} is current and OK.`
-          : `All ${c.required} required checks in ${name} are current and OK.`;
-      case "expected":
-        return `${c.expected} of ${c.required} checks in ${name} ${c.expected === 1 ? "is" : "are"} expected to be unavailable. The rest are current and OK.`;
-      case "degraded": {
-        const p = `${c.problems} open ${c.problems === 1 ? "problem" : "problems"}`;
-        if (c.gaps > 0) {
-          const g = `${c.gaps} ${c.gaps === 1 ? "gap" : "gaps"}`;
-          return `${p} and ${g} in ${name}.`;
-        }
-        return `${p} in ${name}.`;
-      }
-      case "incomplete":
-        return `No open problems need attention, but ${c.gaps} of ${c.required} checks ${c.gaps === 1 ? "has" : "have"} no current result.`;
-      case "empty":
-        return `${name} has no required checks, so its health is unknown.`;
-      default:
-        return `Unable to determine health for ${name}.`;
+    const parts = [];
+    if (c.required > 0) {
+      parts.push(t(`Current checks: ${c.current} of ${c.required}.`, `Aktualne kontrole: ${c.current} z ${c.required}.`));
     }
+    const gaps = checkedResources(data, isGap);
+    if (data.verdict === "degraded" && gaps.length > 0) {
+      parts.push(t(`No current data: ${namesOf(gaps)}.`, `Brak świeżych danych: ${namesOf(gaps)}.`));
+    }
+    if (c.expected > 0) {
+      const names = namesOf(checkedResources(data, (ch) => ch.expected && !ch.needs_attention));
+      parts.push(t(`Expected to be unavailable: ${names}.`, `Zgodnie z planem niedostępne: ${names}.`));
+    }
+    const unchecked = [...state.resources.values()].filter((r) => r.checks.length === 0 && unmonitoredEntry(r));
+    if (unchecked.length > 0) {
+      parts.push(t(`Not checked: ${namesOf(unchecked)}.`, `Nie sprawdzam: ${namesOf(unchecked)}.`));
+    }
+    return parts.join(" ");
   }
 
   function setVerdictBanner(variant, iconKind, heading, summary) {
     els.verdict.className = `verdict verdict-${variant}`;
-    els.verdictIcon.replaceChildren(createIcon(iconKind, 24));
+    els.verdictIcon.replaceChildren(createIcon(iconKind, 28));
     els.verdictHeading.textContent = heading;
     els.verdictSummary.textContent = summary;
   }
@@ -392,8 +388,6 @@
       els.scopeSelect.replaceChildren();
       delete els.scopeSelect.dataset.sig;
     }
-    els.verdictCounts.hidden = true;
-    els.coverageNote.hidden = true;
     els.staleDataLabel.hidden = true;
     els.attention.hidden = true;
     els.incidentsList.replaceChildren();
@@ -405,17 +399,14 @@
     els.browseList.replaceChildren();
     els.resource.hidden = true;
     els.resourceBody.replaceChildren();
-    els.checks.hidden = true;
-    els.checksTbody.replaceChildren();
     els.rechecks.hidden = true;
-    els.rechecksTbody.replaceChildren();
+    els.rechecksList.replaceChildren();
     els.recheckFeedback.hidden = true;
     els.recheckFeedback.textContent = "";
     state.rechecks = [];
     state.rechecksSignature = "";
     state.pendingRechecks.clear();
-    els.unmonitored.hidden = true;
-    els.unmonitoredTbody.replaceChildren();
+    state.awaitedRecheck = "";
   }
 
   function stopTimers() {
@@ -439,13 +430,13 @@
     state.authenticated = false;
     els.app.hidden = true;
     els.signin.hidden = false;
-    document.title = "Sign in · Khnum";
+    document.title = t("Sign in · Khnum", "Logowanie · Khnum");
     const host = window.location.host;
     els.signinFooter.textContent = isLoopbackHostname(window.location.hostname)
-      ? `Local panel · ${host}`
-      : `Connected to ${host}`;
+      ? t(`Local panel · ${host}`, `Panel lokalny · ${host}`)
+      : t(`Connected to ${host}`, `Połączono z ${host}`);
     if (document.body.hasAttribute("data-remote")) {
-      $("signin-title").textContent = message || "Sign in to Khnum";
+      $("signin-title").textContent = message || t("Sign in to Khnum", "Zaloguj się do Khnuma");
       els.signinForm.hidden = true;
       $("remote-login").hidden = false;
       $("remote-login").focus();
@@ -499,30 +490,31 @@
   function renderUnconfirmedState() {
     if (!state.data) return;
     const age = formatDuration(Date.now() - state.lastSuccessAt);
-    const prev = verdictHeadingText(state.data.verdict);
+    const prev = verdictHeadingText(state.data);
+    const heading = t("Current state is unknown", "Nie wiem, jaki jest teraz stan");
     setVerdictBanner(
       "none",
       "none",
-      "Status unconfirmed",
-      `Can't confirm the current state. Last update was ${age} ago: ${prev}.`
+      heading,
+      t(`Last update was ${age} ago: ${prev}.`, `Ostatnie dane przyszły ${age} temu: ${prev}.`)
     );
     els.staleDataLabel.hidden = false;
-    document.title = `Unconfirmed · ${state.data.scope.label} · Khnum`;
-    announceIfChanged(`Status unconfirmed for ${state.data.scope.label}.`);
+    document.title = `${heading} · Khnum`;
+    announceIfChanged(heading);
   }
 
   function updateFreshnessLabel() {
     if (state.lastSuccessAt === 0) {
-      els.freshnessText.textContent = state.pollFailed ? "Update failed" : "Loading…";
+      els.freshnessText.textContent = state.pollFailed ? t("Update failed", "Nie udało się odświeżyć") : t("Loading…", "Wczytuję…");
       return;
     }
     const age = formatDuration(Date.now() - state.lastSuccessAt);
     if (state.pollFailed) {
       els.freshnessText.textContent = isViewUnconfirmed()
-        ? `Unconfirmed · updated ${age} ago`
-        : "Update failed. Retrying…";
+        ? t(`Unconfirmed · updated ${age} ago`, `Niepotwierdzone · dane sprzed ${age}`)
+        : t("Update failed. Retrying…", "Nie udało się odświeżyć. Ponawiam…");
     } else {
-      els.freshnessText.textContent = `Updated ${age} ago`;
+      els.freshnessText.textContent = t(`Updated ${age} ago`, `Odświeżono ${age} temu`);
     }
   }
 
@@ -530,8 +522,8 @@
     if (!state.authenticated) return;
     updateFreshnessLabel();
     const timeEls = els.app.querySelectorAll("time[data-iso]");
-    for (const t of timeEls) {
-      updateTimeEl(t);
+    for (const node of timeEls) {
+      updateTimeEl(node);
     }
     if (state.data && isViewUnconfirmed()) {
       renderUnconfirmedState();
@@ -539,6 +531,7 @@
   }
 
   function renderScopes(scopes, activeId) {
+    els.topbarScope.hidden = scopes.length < 2;
     const sig = scopes.map((s) => `${s.id}:${s.label}:${s.required}`).join("|");
     if (els.scopeSelect.dataset.sig !== sig) {
       els.scopeSelect.replaceChildren();
@@ -555,25 +548,6 @@
     }
   }
 
-  function renderCoverageNote(c) {
-    els.coverageNote.replaceChildren();
-    if (c.required === 0) {
-      els.coverageNote.appendChild(document.createTextNode("This scope has no required checks. "));
-    } else {
-      const noun = c.required === 1 ? "required check" : "required checks";
-      els.coverageNote.appendChild(document.createTextNode(`Covers only the ${c.required} ${noun} in this scope. `));
-    }
-    if (c.unmonitored === 0) {
-      els.coverageNote.appendChild(document.createTextNode("No unmonitored items are declared."));
-    } else {
-      const link = document.createElement("a");
-      link.href = "#unmonitored";
-      link.textContent = `${c.unmonitored} ${c.unmonitored === 1 ? "item is" : "items are"} not monitored.`;
-      els.coverageNote.appendChild(link);
-    }
-    els.coverageNote.hidden = false;
-  }
-
   function el(tag, className, ...children) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -581,74 +555,102 @@
     return node;
   }
 
-  function plural(n, one, many) {
-    return `${n} ${n === 1 ? one : many}`;
-  }
-
-  function checkTitle(ch) {
-    return `${ch.target.service || ch.target.host} / ${ch.target.check}`;
-  }
-
-  function checkPlace(ch) {
-    return ch.target.service ? `${ch.target.host} · ${ch.target.installation}` : `Machine · ${ch.target.installation}`;
-  }
-
   function resourceName(r) {
-    return r.service || r.host;
+    return r.name || r.service || r.host;
+  }
+
+  function resourceOf(target) {
+    return [...state.resources.values()].find(
+      (r) =>
+        r.host === target.host &&
+        (r.service || "") === (target.service || "") &&
+        (r.kind === "machine" || (r.installation || "") === (target.installation || ""))
+    );
+  }
+
+  function targetName(target) {
+    const r = resourceOf(target);
+    return r ? resourceName(r) : target.service || target.host;
   }
 
   function resourcePlace(r) {
-    if (r.kind === "machine") return "Machine";
-    return r.installation ? `Service on ${r.host} · ${r.installation}` : `Service on ${r.host}`;
+    if (r.kind === "machine") return t("Machine", "Maszyna");
+    const host = resourceName(state.resources.get(r.host));
+    return t(`Service on ${host}`, `Usługa · ${host}`);
+  }
+
+  // What is known about a resource in one short line, and the check it comes from.
+  function resourceStatus(r) {
+    const ch = r.checks.find(isProblem) || r.checks.find(isGap) || r.checks.find((c) => c.expected) || r.checks[0];
+    if (!ch) return { kind: "none", text: t("Not checked", "Niesprawdzane") };
+    if (isProblem(ch)) {
+      const text = explainOutcome(ch.problem.outcome, ch.problem.http_status);
+      return { kind: "problem", ch, text: ch.gap ? `${text} · ${t("no current data", "brak świeżych danych")}` : text };
+    }
+    if (isGap(ch)) return { kind: "stale", ch, text: gapText(ch) };
+    if (ch.expected) {
+      return { kind: "none", ch, text: ch.expected.kind === "sleep" ? t("Asleep, as expected", "Uśpione, zgodnie z planem") : t("Maintenance", "Prace serwisowe") };
+    }
+    return { kind: "ok", ch, text: explainOutcome("ok") };
   }
 
   function resourceBadge(r) {
     switch (r.state) {
       case "failing":
-        return makeBadge("problem", "Problem");
+        return makeBadge("problem", t("Not working", "Nie działa"));
       case "unknown":
-        return makeBadge("stale", "No current result");
+        return makeBadge("stale", t("No current data", "Brak świeżych danych"));
       case "expected":
-        return makeBadge("none", "Expected outage");
+        return makeBadge("none", t("Expected outage", "Zgodnie z planem"));
       case "ok":
-        return makeBadge("ok", "OK");
+        return makeBadge("ok", t("Working", "Działa"));
       default:
-        return makeBadge("none", r.kind === "machine" ? "No machine check" : "Not monitored");
+        return makeBadge("none", t("Not checked", "Niesprawdzane"));
     }
   }
 
-  function resourceLink(id, text) {
-    const r = state.resources.get(id);
-    const a = el("a", "resource-link", text || (r ? resourceName(r) : id));
+  function resourceLink(id, className, ...content) {
+    const a = el("a", className, ...(content.length > 0 ? content : [resourceName(state.resources.get(id))]));
     a.href = viewURL(id).href;
-    a.title = id;
     a.dataset.resource = id;
     return a;
   }
 
   function outsideTag(r) {
-    return r.in_scope ? "" : " · outside this scope";
+    return r.in_scope ? "" : t(" · outside this scope", " · poza tym zakresem");
   }
 
-  // One line per resource: link, where it is, what is known about it.
+  function resourceRow(r, secondary) {
+    const status = resourceStatus(r);
+    const icon = el("span", `status-icon status-${status.kind}`);
+    icon.appendChild(createIcon(status.kind, 18));
+    const time = el("span", "row-time");
+    if (status.ch && status.ch.latest) time.append(makeTimeEl(status.ch.latest.measured_at, "ago"));
+    return el(
+      "li",
+      "",
+      resourceLink(
+        r.id,
+        "row-link",
+        icon,
+        el("span", "row-text", el("span", "row-name", resourceName(r)), el("span", "row-status", status.text + (secondary || ""))),
+        time,
+        el("span", "row-chevron", "›")
+      )
+    );
+  }
+
+  // One row per resource: name, what is known about it and where it is.
   function resourceLines(items) {
-    const ul = el("ul", "resource-lines");
-    for (const item of items) {
-      const r = state.resources.get(item.id);
-      const symptoms = r.checks
-        .filter((ch) => ch.needs_attention)
-        .map((ch) => `${ch.target.check}: ${ch.problem ? explainOutcome(ch.problem.outcome, ch.problem.http_status) : gapText(ch)}`);
-      const via = item.through ? ` · through ${resourceName(state.resources.get(item.through))}` : "";
-      ul.appendChild(
-        el(
-          "li",
-          "",
-          el("span", "resource-line-name", resourceLink(item.id), el("span", "check-secondary", `${resourcePlace(r)}${via}${outsideTag(r)}`), ...symptoms.map((text) => el("span", "", text))),
-          resourceBadge(r)
-        )
-      );
-    }
-    return ul;
+    return el(
+      "ul",
+      "rows",
+      ...items.map((item) => {
+        const r = state.resources.get(item.id);
+        const via = item.through ? t(` · through ${resourceName(state.resources.get(item.through))}`, ` · przez: ${resourceName(state.resources.get(item.through))}`) : "";
+        return resourceRow(r, ` · ${resourcePlace(r)}${via}${outsideTag(r)}`);
+      })
+    );
   }
 
   function affectedItems(affected, sources) {
@@ -656,9 +658,9 @@
   }
 
   function diagnosticsBlock(items) {
-    const p = el("div", "attention-meta", "Where to look: ");
+    const p = el("div", "attention-meta", t("Where to look: ", "Gdzie zajrzeć: "));
     if (items.length === 0) {
-      p.append("no diagnostics are declared for this resource.");
+      p.append(t("no place is declared.", "nie podano miejsca."));
     }
     items.forEach((d, i) => {
       if (i > 0) p.append(" · ");
@@ -675,73 +677,69 @@
     return p;
   }
 
-  function confirmedText(ch) {
-    if (!ch.last_confirmed) return ["Never"];
-    return [ch.last_confirmed.outcome === "ok" ? "OK " : "failing ", makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs")];
-  }
-
   function gapText(ch) {
-    if (!ch.latest) return "No result recorded yet";
-    if (ch.gap === "stale") return "Latest result has expired";
-    if (ch.gap === "future") return "Measurement timestamp is in the future";
+    if (!ch.latest) return t("No result yet", "Brak wyniku");
+    if (ch.gap === "stale") return t("Latest result has expired", "Ostatni wynik jest nieaktualny");
+    if (ch.gap === "future") return t("The measurement time is in the future", "Czas pomiaru jest z przyszłości");
     return explainOutcome(ch.latest.outcome, ch.latest.http_status);
   }
 
-  function buildCheckDetails(ch) {
+  function buildCheckDetails(ch, showName) {
     const box = el("div", "check-details");
-    box.appendChild(el("div", "check-details-title", el("span", "check-primary", ch.target.check), ...checkBadges(ch), makeRecheckButton(ch.id, ch.recheckable !== false)));
+    const line = (className, ...content) => box.appendChild(el("div", className, ...content));
+    if (showName) line("check-details-title", el("strong", "", ch.target.check), ...checkBadges(ch));
 
     if (ch.problem) {
-      box.appendChild(
-        el("div", "", explainOutcome(ch.problem.outcome, ch.problem.http_status), el("span", "outcome-code", ch.problem.outcome))
-      );
-      box.appendChild(el("div", "attention-meta", "Opened ", makeTimeEl(ch.problem.opened_at, "ago-with-abs")));
+      line("", explainOutcome(ch.problem.outcome, ch.problem.http_status));
+      line("attention-meta", t("Since ", "Od: "), makeTimeEl(ch.problem.opened_at, "ago-with-abs"));
     }
     if (ch.gap) {
-      const line = el("div", ch.problem ? "attention-unknown" : "");
-      if (ch.problem) line.append("Current state unknown. ");
-      line.append(gapText(ch));
-      if (ch.gap === "unreachable") line.append(el("span", "outcome-code", ch.latest.outcome));
-      box.appendChild(line);
-    } else if (!ch.problem) {
-      box.appendChild(el("div", "", explainOutcome(ch.latest.outcome, ch.latest.http_status)));
+      line(ch.problem ? "attention-unknown" : "", (ch.problem ? t("Current state unknown. ", "Nie wiem, jak jest teraz. ") : "") + gapText(ch));
     }
-
-    const meta = el("div", "attention-meta", "Latest attempt ");
-    meta.append(ch.latest ? makeTimeEl(ch.latest.measured_at, "ago-with-abs") : "never");
-    meta.append(" · Last confirmed ", ...confirmedText(ch));
-    box.appendChild(meta);
+    const meta = line("attention-meta", t("Checked ", "Sprawdzone: "), ch.latest ? makeTimeEl(ch.latest.measured_at, "ago-with-abs") : t("never", "nigdy"));
+    if (ch.gap && ch.last_confirmed) {
+      meta.append(
+        t(" · Last certain result: ", " · Ostatni pewny wynik: "),
+        ch.last_confirmed.outcome === "ok" ? t("working, ", "działa, ") : t("not working, ", "nie działa, "),
+        makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs")
+      );
+    }
     if (ch.expected) {
-      const why = el("div", "attention-meta", `${ch.expected.reason} · `);
-      why.append(...(ch.expected.until ? ["Ends ", makeTimeEl(ch.expected.until, "abs")] : ["Ends with the next answer"]));
-      box.appendChild(why);
+      line(
+        "attention-meta",
+        `${ch.expected.reason} · `,
+        ...(ch.expected.until
+          ? [t("Ends ", "Koniec: "), makeTimeEl(ch.expected.until, "abs")]
+          : [t("Ends with the next answer", "Do następnej odpowiedzi")])
+      );
     }
+    if (ch.recheckable !== false) line("check-actions", makeRecheckButton(ch.id));
     return box;
+  }
+
+  function checkDetails(checks) {
+    return checks.map((ch) => buildCheckDetails(ch, checks.length > 1));
   }
 
   function buildIncidentRow(inc) {
     const r = state.resources.get(inc.resource);
     const details = el("div", "attention-details");
-    for (const ch of r.checks.filter((c) => c.needs_attention)) {
-      details.appendChild(buildCheckDetails(ch));
-    }
+    details.append(...checkDetails(r.checks.filter((c) => c.needs_attention)));
     if (inc.affected.length > 0) {
-      const symptoms = inc.affected.filter((a) => ["failing", "unknown"].includes(state.resources.get(a.id).state)).length;
-      const also = symptoms > 0 ? `, ${symptoms} already without a good result` : "";
       details.appendChild(
-        el("div", "impact", el("p", "impact-title", `May affect ${plural(inc.affected.length, "machine or service", "machines and services")}${also}`), resourceLines(affectedItems(inc.affected, [inc.resource])))
+        el("div", "impact", el("p", "impact-title", t("May affect", "Może to dotyczyć także")), resourceLines(affectedItems(inc.affected, [inc.resource])))
       );
     }
     if (inc.expected_upstream.length > 0) {
       details.appendChild(
-        el("div", "impact", el("p", "impact-title", "Depends on something that is expected to be down"), resourceLines(inc.expected_upstream.map((id) => ({ id }))))
+        el("div", "impact", el("p", "impact-title", t("Depends on something that is expected to be down", "Zależy od czegoś, co zgodnie z planem nie działa")), resourceLines(inc.expected_upstream.map((id) => ({ id }))))
       );
     }
     details.appendChild(diagnosticsBlock(r.diagnostics));
     return el(
       "li",
       "attention-row",
-      el("div", "attention-id", el("div", "check-primary", resourceLink(r.id)), el("div", "check-secondary", resourcePlace(r) + outsideTag(r))),
+      el("div", "attention-id", resourceLink(r.id, "resource-link"), el("div", "attention-meta", resourcePlace(r) + outsideTag(r))),
       el("div", "badge-group", resourceBadge(r)),
       details
     );
@@ -758,33 +756,33 @@
 
   function buildMaintenanceRow(m) {
     const when = m.active
-      ? el("div", "", "Ends ", makeTimeEl(m.ends, "abs"), " · ", makeTimeEl(m.ends, "until"))
-      : el("div", "", makeTimeEl(m.starts, "abs"), " – ", makeTimeEl(m.ends, "abs"), " · starts ", makeTimeEl(m.starts, "until"));
+      ? el("div", "", t("Ends ", "Koniec: "), makeTimeEl(m.ends, "abs"), " · ", makeTimeEl(m.ends, "until"))
+      : el("div", "", makeTimeEl(m.starts, "abs"), " – ", makeTimeEl(m.ends, "abs"), t(" · starts ", " · początek "), makeTimeEl(m.starts, "until"));
     const details = el("div", "attention-details", when);
-    details.appendChild(el("div", "impact", el("p", "impact-title", "Covers"), resourceLines(m.resources.map((id) => ({ id })))));
+    details.appendChild(el("div", "impact", el("p", "impact-title", t("Covers", "Obejmuje")), resourceLines(m.resources.map((id) => ({ id })))));
     if (m.affected.length > 0) {
       details.appendChild(
-        el("div", "impact", el("p", "impact-title", "May also affect. Problems there still need attention"), resourceLines(affectedItems(m.affected, m.resources)))
+        el("div", "impact", el("p", "impact-title", t("May also affect. Problems there still need attention", "Może też wpłynąć na inne. Problemy tam nadal wymagają uwagi")), resourceLines(affectedItems(m.affected, m.resources)))
       );
     }
     return el(
       "li",
       "attention-row",
       el("div", "attention-id", el("strong", "", m.reason)),
-      el("div", "badge-group", makeBadge("none", m.active ? "Maintenance now" : "Planned")),
+      el("div", "badge-group", makeBadge("none", m.active ? t("Maintenance now", "Trwają prace") : t("Planned", "Zaplanowane"))),
       details
     );
   }
 
   function buildSleepRow(host, checks) {
     const last = checks.map((ch) => ch.last_confirmed).filter(Boolean).sort((a, b) => Date.parse(b.measured_at) - Date.parse(a.measured_at))[0];
-    const seen = el("div", "attention-meta", `${plural(checks.length, "check", "checks")} without an answer · Last answered `);
-    seen.append(last ? makeTimeEl(last.measured_at, "ago-with-abs") : "never", " · Ends with the next answer");
+    const seen = el("div", "attention-meta", t("Last answered ", "Ostatnia odpowiedź: "));
+    seen.append(last ? makeTimeEl(last.measured_at, "ago-with-abs") : t("never", "nigdy"), t(" · Ends with the next answer", " · Do następnej odpowiedzi"));
     return el(
       "li",
       "attention-row",
-      el("div", "attention-id", el("div", "check-primary", resourceLink(host)), el("div", "check-secondary", "Machine")),
-      el("div", "badge-group", makeBadge("none", "Asleep")),
+      el("div", "attention-id", resourceLink(host, "resource-link"), el("div", "attention-meta", t("Machine", "Maszyna"))),
+      el("div", "badge-group", makeBadge("none", t("Asleep", "Uśpione"))),
       el("div", "attention-details", el("div", "", checks[0].expected.reason), seen)
     );
   }
@@ -810,50 +808,64 @@
     const all = [...state.resources.values()];
     const words = els.searchInput.value.toLowerCase().split(/\s+/).filter(Boolean);
     const matches = (r) => {
-      const text = [r.id, ...r.checks.map((ch) => ch.target.check)].join(" ").toLowerCase();
+      const text = [r.id, resourceName(r), resourceName(state.resources.get(r.host)), ...r.checks.map((ch) => ch.target.check)].join(" ").toLowerCase();
       return words.every((w) => text.includes(w));
     };
     const found = all.filter((r) => (words.length > 0 ? matches(r) : r.in_scope));
     els.browse.hidden = false;
-    els.searchNote.textContent =
-      words.length > 0
-        ? found.length > 0
-          ? `${plural(found.length, "match", "matches")} in all scopes`
-          : "No declared machine or service matches."
-        : `${plural(found.length, "machine or service", "machines and services")} in this scope`;
+    els.search.hidden = words.length === 0 && all.length <= 8;
+    els.searchNote.textContent = words.length > 0 && found.length === 0 ? t("Nothing matches.", "Nic nie pasuje.") : "";
 
     const hosts = new Map();
     for (const r of found) {
       hosts.set(r.host, [...(hosts.get(r.host) || []), r]);
     }
-    els.browseList.hidden = hosts.size === 0;
+    const named = [...hosts].map(([host, items]) => ({ machine: state.resources.get(host), items }));
+    named.sort((a, b) => resourceName(a.machine).localeCompare(resourceName(b.machine), LOCALE));
+    els.browseList.hidden = named.length === 0;
     els.browseList.replaceChildren(
-      ...[...hosts].map(([host, items]) => {
-        const machine = state.resources.get(host);
-        const services = items.filter((r) => r.kind === "service");
-        const row = el(
-          "li",
-          "attention-row",
-          el("div", "attention-id", el("div", "check-primary", resourceLink(host)), el("div", "check-secondary", `Machine${outsideTag(machine)}`)),
-          el("div", "badge-group", resourceBadge(machine))
+      ...named.map(({ machine, items }) => {
+        // The machine has its own row only when something checks it directly.
+        const rows = items.filter((r) => r.kind === "service" || r.checks.length > 0);
+        return el(
+          "section",
+          "machine",
+          el("h3", "machine-name", resourceLink(machine.id, ""), el("span", "", [machine.description, outsideTag(machine)].filter(Boolean).join(""))),
+          el("ul", "rows", ...rows.map((r) => resourceRow(r, r.kind === "machine" ? t(" · the machine itself", " · sama maszyna") : "")))
         );
-        if (services.length > 0) {
-          row.appendChild(el("div", "attention-details", resourceLines(services.map((r) => ({ id: r.id })))));
-        }
-        return row;
       })
     );
+  }
+
+  function renderTechnicalDetails(r) {
+    const rows = [
+      ["ID", r.id],
+      [t("Machine", "Maszyna"), r.host],
+      [t("Installation", "Instalacja"), r.installation],
+      [t("Service", "Usługa"), r.service],
+    ];
+    for (const ch of r.checks) {
+      rows.push([t("Check", "Kontrola"), `${ch.target.check} · ${ch.id}`], [t("Source", "Źródło"), ch.source]);
+      if (ch.latest) {
+        rows.push(
+          [t("Result", "Wynik"), ch.latest.http_status ? `${ch.latest.outcome} · HTTP ${ch.latest.http_status}` : ch.latest.outcome],
+          [t("Valid until", "Ważny do"), ch.latest.valid_until]
+        );
+      }
+    }
+    els.resourceTechList.replaceChildren(...rows.filter(([, value]) => value).flatMap(([label, value]) => [el("dt", "", label), el("dd", "", value)]));
   }
 
   function renderResource(data) {
     const id = state.selectedResource;
     const r = state.resources.get(id);
     els.resource.hidden = false;
+    els.resourceTech.hidden = !r;
     els.resourceBack.href = viewURL("").href;
     if (!r) {
-      els.resourceHeading.textContent = "Not found";
+      els.resourceHeading.textContent = t("Not found", "Nie znaleziono");
       els.resourceBadge.replaceChildren();
-      els.resourceKind.textContent = `"${id}" is not declared in this configuration.`;
+      els.resourceKind.textContent = t(`"${id}" is not declared in this configuration.`, `W konfiguracji nie ma „${id}”.`);
       els.resourceBody.replaceChildren();
       return;
     }
@@ -863,34 +875,30 @@
 
     const block = (title, ...content) => el("div", "subsection", el("h3", "subsection-heading", title), ...content);
     const card = (...content) => el("div", "resource-card", ...content);
-    const note = (text) => el("p", "muted-note", text);
-    const windows = data.maintenance.filter((m) => m.resources.includes(id));
-    const body = [
-      block(
-        `Checks (${r.checks.length})`,
-        r.checks.length > 0
-          ? card(...r.checks.map(buildCheckDetails))
-          : note(r.kind === "machine" ? "No check covers the machine itself." : "No check covers this service.")
-      ),
-    ];
+    const body = [];
+    if (r.description) body.push(el("p", "", r.description));
+    const unmonitored = unmonitoredEntry(r);
+    if (r.checks.length > 0) {
+      body.push(card(...checkDetails(r.checks)));
+    } else {
+      body.push(card(unmonitored ? unmonitored.reason : r.kind === "machine" ? t("The machine itself is not checked.", "Samej maszyny nie sprawdzam.") : t("Nothing checks this service.", "Tej usługi nic nie sprawdza.")));
+    }
     if (r.sleeps) {
-      body.push(block("Expected sleep", note(`${r.sleeps}. No answer from the whole machine needs no attention.`)));
+      body.push(block(t("Expected sleep", "Oczekiwane uśpienie"), card(r.sleeps)));
     }
+    const windows = data.maintenance.filter((m) => m.resources.includes(id));
     if (windows.length > 0) {
-      body.push(block("Maintenance", el("ul", "attention-list", ...windows.map(buildMaintenanceRow))));
+      body.push(block(t("Maintenance", "Prace serwisowe"), el("ul", "attention-list", ...windows.map(buildMaintenanceRow))));
     }
-    body.push(
-      block(
-        `Depends on (${r.depends_on.length})`,
-        r.depends_on.length > 0 ? card(resourceLines(r.depends_on.map((dep) => ({ id: dep })))) : note("No dependencies are declared.")
-      ),
-      block(
-        `May be affected if this stops (${r.affected.length})`,
-        r.affected.length > 0 ? card(resourceLines(affectedItems(r.affected, [id]))) : note("Nothing declared depends on this.")
-      ),
-      block("Diagnostics", card(diagnosticsBlock(r.diagnostics)))
-    );
+    if (r.depends_on.length > 0) {
+      body.push(block(t("Depends on", "Zależy od"), card(resourceLines(r.depends_on.map((dep) => ({ id: dep }))))));
+    }
+    if (r.affected.length > 0) {
+      body.push(block(t("May be affected if this stops", "Gdy przestanie działać, może to dotknąć"), card(resourceLines(affectedItems(r.affected, [id])))));
+    }
+    body.push(diagnosticsBlock(r.diagnostics));
     els.resourceBody.replaceChildren(...body);
+    renderTechnicalDetails(r);
   }
 
   // Polling rebuilds the lists, so keyboard focus moves to the same control again.
@@ -912,7 +920,7 @@
   function renderDetails(data) {
     keepFocus(() => {
       if (state.selectedResource) {
-        for (const s of [els.attention, els.outside, els.expected, els.browse, els.checks, els.unmonitored]) {
+        for (const s of [els.attention, els.outside, els.expected, els.browse]) {
           s.hidden = true;
         }
         renderResource(data);
@@ -922,8 +930,6 @@
       renderAttention(data);
       renderExpected(data);
       renderBrowse();
-      renderChecksTable(data);
-      renderUnmonitored(data.unmonitored);
     });
   }
 
@@ -932,6 +938,7 @@
       window.history.pushState({}, "", viewURL(id));
     }
     state.selectedResource = id;
+    setRecheckFeedback("", false);
     if (!state.data) return;
     renderDetails(state.data);
     if (id) {
@@ -942,162 +949,26 @@
     }
   }
 
-  function renderChecksTable(data) {
-    els.checks.hidden = false;
-    els.checksHeading.textContent = `Required checks (${data.counts.required})`;
-
-    if (data.checks.length === 0) {
-      els.checksEmpty.hidden = false;
-      els.checksTableWrap.hidden = true;
-      els.checksTbody.replaceChildren();
-    } else {
-      els.checksEmpty.hidden = true;
-      els.checksTableWrap.hidden = false;
-      const sorted = [...data.checks].sort(
-        (a, b) => checkSortRank(a) - checkSortRank(b) || checkIdentityKey(a).localeCompare(checkIdentityKey(b))
-      );
-      els.checksTbody.replaceChildren(...sorted.map(buildCheckTableRow));
-    }
-
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
-    els.tzNote.textContent = `Times shown in ${tz}. Hover any timestamp for UTC.`;
-  }
-
-  function buildCheckTableRow(ch) {
-    const tr = document.createElement("tr");
-    tr.setAttribute("role", "row");
-
-    // 1. Check
-    const tdCheck = document.createElement("td");
-    tdCheck.setAttribute("role", "rowheader");
-    tdCheck.dataset.label = "Check";
-    const p1 = document.createElement("span");
-    p1.className = "cell-line check-primary";
-    p1.appendChild(resourceLink(ch.resource, checkTitle(ch)));
-    const p2 = document.createElement("span");
-    p2.className = "cell-sub check-secondary";
-    p2.textContent = checkPlace(ch);
-    tdCheck.append(p1, p2);
-
-    // 2. Status
-    const tdStatus = document.createElement("td");
-    tdStatus.setAttribute("role", "cell");
-    tdStatus.dataset.label = "Status";
-    const bg = document.createElement("div");
-    bg.className = "badge-group";
-    bg.append(...checkBadges(ch));
-    tdStatus.appendChild(bg);
-
-    // 3. Latest attempt
-    const tdLatest = document.createElement("td");
-    tdLatest.setAttribute("role", "cell");
-    tdLatest.dataset.label = "Latest attempt";
-    if (!ch.latest) {
-      const l1 = document.createElement("span");
-      l1.className = "cell-line muted";
-      l1.textContent = "No result recorded yet";
-      tdLatest.appendChild(l1);
-    } else {
-      const l1 = document.createElement("span");
-      l1.className = "cell-line";
-      l1.textContent = explainOutcome(ch.latest.outcome, ch.latest.http_status);
-      const l2 = document.createElement("span");
-      l2.className = "cell-sub mono";
-      l2.textContent = ch.latest.http_status ? `HTTP ${ch.latest.http_status} · ${ch.latest.outcome}` : `No HTTP status · ${ch.latest.outcome}`;
-      const l3 = document.createElement("span");
-      l3.className = "cell-sub";
-      l3.appendChild(makeTimeEl(ch.latest.measured_at, "ago-with-abs"));
-      tdLatest.append(l1, l2, l3);
-    }
-
-    // 4. Valid until
-    const tdValid = document.createElement("td");
-    tdValid.setAttribute("role", "cell");
-    tdValid.dataset.label = "Valid until";
-    if (!ch.latest || !ch.latest.valid_until) {
-      const v1 = document.createElement("span");
-      v1.className = "cell-line muted";
-      v1.textContent = "Never";
-      tdValid.appendChild(v1);
-    } else {
-      const v1 = document.createElement("span");
-      v1.className = "cell-line";
-      v1.appendChild(makeTimeEl(ch.latest.valid_until, "abs"));
-      const v2 = document.createElement("span");
-      v2.className = "cell-sub";
-      v2.appendChild(makeTimeEl(ch.latest.valid_until, "until"));
-      tdValid.append(v1, v2);
-    }
-
-    // 5. Last confirmed
-    const tdConf = document.createElement("td");
-    tdConf.setAttribute("role", "cell");
-    tdConf.dataset.label = "Last confirmed";
-    if (!ch.last_confirmed) {
-      const c1 = document.createElement("span");
-      c1.className = "cell-line muted";
-      c1.textContent = "Never";
-      tdConf.appendChild(c1);
-    } else {
-      const c1 = document.createElement("span");
-      c1.className = "cell-line";
-      const statusPart = ch.last_confirmed.http_status ? ` (HTTP ${ch.last_confirmed.http_status})` : "";
-      c1.textContent = (ch.last_confirmed.outcome === "ok" ? "OK" : "Failing") + statusPart;
-      const c2 = document.createElement("span");
-      c2.className = "cell-sub";
-      c2.appendChild(makeTimeEl(ch.last_confirmed.measured_at, "ago-with-abs"));
-      tdConf.append(c1, c2);
-    }
-
-    // 6. Action
-    const tdAction = document.createElement("td");
-    tdAction.setAttribute("role", "cell");
-    tdAction.dataset.label = "Action";
-    tdAction.appendChild(makeRecheckButton(ch.id, ch.recheckable !== false));
-
-    tr.append(tdCheck, tdStatus, tdLatest, tdValid, tdConf, tdAction);
-    return tr;
-  }
-
   function isCheckRunning(checkId) {
     if (state.pendingRechecks.has(checkId)) return true;
     return state.rechecks.some((op) => op.check_id === checkId && op.status === "running");
   }
 
-  function makeRecheckButton(checkId, recheckable = true) {
+  function makeRecheckButton(checkId) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "btn btn-secondary btn-sm recheck-btn";
+    btn.className = "btn btn-secondary recheck-btn";
     btn.dataset.checkId = checkId;
-    btn.dataset.recheckable = recheckable ? "true" : "false";
     applyRecheckButtonState(btn, checkId);
-    btn.addEventListener("click", () => {
-      if (btn.dataset.recheckable !== "false") {
-        triggerRecheck(checkId);
-      }
-    });
+    btn.addEventListener("click", () => triggerRecheck(checkId));
     return btn;
   }
 
   function applyRecheckButtonState(btn, checkId) {
-    if (btn.dataset.recheckable === "false") {
-      btn.disabled = true;
-      btn.textContent = "Read-only";
-      btn.title = "Read-only feed check cannot be rechecked on demand.";
-      return;
-    }
-    if (!state.canRecheck) {
-      btn.disabled = true;
-      btn.textContent = "Recheck";
-      btn.title = "Read-only session cannot trigger rechecks.";
-      return;
-    }
     const running = isCheckRunning(checkId);
-    btn.disabled = running;
-    btn.textContent = running ? "Rechecking…" : "Recheck";
-    btn.title = running
-      ? "A fresh measurement is already running for this check."
-      : "Run a fresh on-demand measurement for this check.";
+    btn.disabled = running || !state.canRecheck;
+    btn.textContent = running ? t("Checking…", "Sprawdzam…") : t("Check now", "Sprawdź teraz");
+    btn.title = state.canRecheck ? "" : t("This session can only read.", "Ta sesja pozwala tylko czytać.");
   }
 
   function syncRecheckButtons() {
@@ -1119,134 +990,47 @@
     els.recheckFeedback.hidden = false;
   }
 
-  function opBadge(op) {
-    if (op.status === "running") {
-      return makeBadge("stale", "Running");
-    }
-    if (op.status === "interrupted") {
-      return makeBadge("none", "Interrupted");
-    }
-    if (op.outcome === "ok") {
-      return makeBadge("ok", "OK");
-    }
-    if (["unexpected_status", "unexpected_body", "body_too_large"].includes(op.outcome)) {
-      return makeBadge("problem", "Problem");
-    }
-    return makeBadge("unreachable", "Unreachable");
+  function opResult(op) {
+    if (op.status === "running") return { kind: "stale", text: t("Checking…", "Sprawdzam…") };
+    if (op.status === "interrupted") return { kind: "none", text: t("Interrupted", "Przerwane") };
+    const kind = op.outcome === "ok" ? "ok" : ["unexpected_status", "unexpected_body", "body_too_large"].includes(op.outcome) ? "problem" : "unreachable";
+    return { kind, text: explainOutcome(op.outcome, op.http_status) };
   }
 
   function renderRechecks(ops) {
     state.rechecks = Array.isArray(ops) ? ops : [];
-    els.rechecks.hidden = false;
-    els.rechecksHeading.textContent = `Recent rechecks (${state.rechecks.length})`;
+    els.rechecks.hidden = state.rechecks.length === 0;
     syncRecheckButtons();
+
+    const awaited = state.rechecks.find((op) => op.id === state.awaitedRecheck);
+    if (awaited && awaited.status !== "running") {
+      state.awaitedRecheck = "";
+      setRecheckFeedback(`${t("Checked", "Sprawdzone")}: ${targetName(awaited.target)}. ${opResult(awaited).text}.`, opResult(awaited).kind === "problem");
+    }
 
     const sig = JSON.stringify(state.rechecks);
     if (sig === state.rechecksSignature) {
       return;
     }
     state.rechecksSignature = sig;
-
-    if (state.rechecks.length === 0) {
-      els.rechecksEmpty.hidden = false;
-      els.rechecksTableWrap.hidden = true;
-      els.rechecksTbody.replaceChildren();
-      return;
-    }
-
-    els.rechecksEmpty.hidden = true;
-    els.rechecksTableWrap.hidden = false;
-    els.rechecksTbody.replaceChildren(...state.rechecks.map(buildRecheckRow));
+    els.rechecksList.replaceChildren(...state.rechecks.map(buildRecheckRow));
   }
 
   function buildRecheckRow(op) {
-    const tr = document.createElement("tr");
-    tr.setAttribute("role", "row");
-
-    // 1. Check
-    const tdCheck = document.createElement("td");
-    tdCheck.setAttribute("role", "rowheader");
-    tdCheck.dataset.label = "Check";
-    const p1 = document.createElement("span");
-    p1.className = "cell-line check-primary";
-    p1.textContent = checkTitle(op);
-    const p2 = document.createElement("span");
-    p2.className = "cell-sub check-secondary";
-    p2.textContent = checkPlace(op);
-    tdCheck.append(p1, p2);
-
-    // 2. Status
-    const tdStatus = document.createElement("td");
-    tdStatus.setAttribute("role", "cell");
-    tdStatus.dataset.label = "Status";
-    const bg = document.createElement("div");
-    bg.className = "badge-group";
-    bg.appendChild(opBadge(op));
-    tdStatus.appendChild(bg);
-
-    // 3. Result
-    const tdResult = document.createElement("td");
-    tdResult.setAttribute("role", "cell");
-    tdResult.dataset.label = "Result";
-    if (op.status === "running") {
-      const r1 = document.createElement("span");
-      r1.className = "cell-line muted";
-      r1.textContent = "Fresh measurement in progress…";
-      tdResult.appendChild(r1);
-    } else if (op.status === "interrupted") {
-      const r1 = document.createElement("span");
-      r1.className = "cell-line muted";
-      r1.textContent = "Interrupted before completion";
-      tdResult.appendChild(r1);
-    } else {
-      const r1 = document.createElement("span");
-      r1.className = "cell-line";
-      r1.textContent = explainOutcome(op.outcome, op.http_status);
-      const r2 = document.createElement("span");
-      r2.className = "cell-sub mono";
-      r2.textContent = op.http_status ? `HTTP ${op.http_status} · ${op.outcome}` : `No HTTP status · ${op.outcome}`;
-      tdResult.append(r1, r2);
-      if (op.fields && Object.keys(op.fields).length > 0) {
-        const r3 = document.createElement("span");
-        r3.className = "cell-sub mono";
-        r3.textContent = Object.entries(op.fields)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([k, v]) => `${k}=${v}`)
-          .join(" · ");
-        tdResult.appendChild(r3);
-      }
+    const { kind, text } = opResult(op);
+    // Remote sign-in admits exactly one subject, so its ID means the reader.
+    const by = op.initiator.startsWith("oidc:") ? t("you", "Twoje") : op.initiator;
+    const meta = el("div", "attention-meta", makeTimeEl(op.measured_at || op.requested_at, "ago-with-abs"), t(" · started by ", " · zlecenie: "), by);
+    for (const [key, value] of Object.entries(op.fields || {}).sort(([a], [b]) => a.localeCompare(b))) {
+      meta.append(` · ${key}=${value}`);
     }
-
-    // 4. Source & initiator
-    const tdSource = document.createElement("td");
-    tdSource.setAttribute("role", "cell");
-    tdSource.dataset.label = "Source & initiator";
-    const s1 = document.createElement("span");
-    s1.className = "cell-line mono";
-    s1.textContent = op.source;
-    const s2 = document.createElement("span");
-    s2.className = "cell-sub";
-    s2.textContent = `Initiator: ${op.initiator}`;
-    tdSource.append(s1, s2);
-
-    // 5. Time
-    const tdTime = document.createElement("td");
-    tdTime.setAttribute("role", "cell");
-    tdTime.dataset.label = "Time";
-    if (op.measured_at) {
-      const t1 = document.createElement("span");
-      t1.className = "cell-line";
-      t1.appendChild(makeTimeEl(op.measured_at, "ago-with-abs"));
-      tdTime.appendChild(t1);
-    }
-    const t2 = document.createElement("span");
-    t2.className = op.measured_at ? "cell-sub" : "cell-line";
-    t2.appendChild(document.createTextNode("Requested "));
-    t2.appendChild(makeTimeEl(op.requested_at, "ago-with-abs"));
-    tdTime.appendChild(t2);
-
-    tr.append(tdCheck, tdStatus, tdResult, tdSource, tdTime);
-    return tr;
+    return el(
+      "li",
+      "attention-row",
+      el("strong", "", targetName(op.target)),
+      makeBadge(kind, text),
+      el("div", "attention-details", meta)
+    );
   }
 
   function scheduleRecheckPoll() {
@@ -1277,7 +1061,7 @@
         headers: { Accept: "application/json" },
       });
       if (res.status === 401) {
-        showSignIn("Your session ended. Sign in again.");
+        showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
         return;
       }
       if (!res.ok) return;
@@ -1291,7 +1075,7 @@
 
   async function triggerRecheck(checkId) {
     if (!state.authenticated || !state.canRecheck) {
-      setRecheckFeedback("This session does not have permission to run rechecks.", true);
+      setRecheckFeedback(t("This session can only read.", "Ta sesja pozwala tylko czytać."), true);
       return;
     }
     if (state.pendingRechecks.has(checkId)) {
@@ -1309,71 +1093,28 @@
         body: JSON.stringify({ check_id: checkId }),
       });
       if (res.status === 401) {
-        showSignIn("Your session ended. Sign in again.");
+        showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
         return;
       }
       const payload = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setRecheckFeedback(payload.error || `Recheck failed (HTTP ${res.status}).`, true);
+        setRecheckFeedback(payload.error || t(`The check failed (HTTP ${res.status}).`, `Nie udało się sprawdzić (HTTP ${res.status}).`), true);
         return;
       }
       if (payload.operation) {
         const merged = [payload.operation, ...state.rechecks.filter((op) => op.id !== payload.operation.id)].slice(0, 20);
         renderRechecks(merged);
-        if (payload.deduplicated) {
-          setRecheckFeedback(`Joined the active recheck for ${checkId}.`, false);
-        } else {
-          setRecheckFeedback(`Started a fresh measurement for ${checkId}.`, false);
-        }
-        announceIfChanged(`Recheck started for ${checkId}.`);
+        state.awaitedRecheck = payload.operation.id;
+        const started = `${t("Checking", "Sprawdzam")}: ${targetName(payload.operation.target)}…`;
+        setRecheckFeedback(started, false);
         scheduleRecheckPoll();
       }
     } catch {
-      setRecheckFeedback("Could not reach Khnum to start a recheck.", true);
+      setRecheckFeedback(t("Can't reach Khnum.", "Nie mogę połączyć się z Khnumem."), true);
     } finally {
       state.pendingRechecks.delete(checkId);
       syncRecheckButtons();
     }
-  }
-
-  function renderUnmonitored(items) {
-    els.unmonitored.hidden = false;
-    els.unmonitoredSummary.textContent = `Not monitored (${items.length})`;
-    if (items.length === 0) {
-      els.unmonitoredLead.hidden = true;
-      els.unmonitoredTableWrap.hidden = true;
-      els.unmonitoredEmpty.hidden = false;
-      els.unmonitoredTbody.replaceChildren();
-      return;
-    }
-    els.unmonitoredLead.hidden = false;
-    els.unmonitoredTableWrap.hidden = false;
-    els.unmonitoredEmpty.hidden = true;
-    const rows = items.map((item) => {
-      const tr = document.createElement("tr");
-      tr.setAttribute("role", "row");
-
-      const tdHost = document.createElement("td");
-      tdHost.setAttribute("role", "rowheader");
-      tdHost.dataset.label = "Host";
-      tdHost.className = "mono";
-      tdHost.textContent = item.installation ? `${item.host} · ${item.installation}` : item.host;
-
-      const tdSvc = document.createElement("td");
-      tdSvc.setAttribute("role", "cell");
-      tdSvc.dataset.label = "Service";
-      tdSvc.className = "mono";
-      tdSvc.textContent = item.service;
-
-      const tdReason = document.createElement("td");
-      tdReason.setAttribute("role", "cell");
-      tdReason.dataset.label = "Reason";
-      tdReason.textContent = item.reason;
-
-      tr.append(tdHost, tdSvc, tdReason);
-      return tr;
-    });
-    els.unmonitoredTbody.replaceChildren(...rows);
   }
 
   function renderOverview(data) {
@@ -1386,29 +1127,13 @@
     const variant = ["healthy", "expected", "degraded", "incomplete", "empty"].includes(data.verdict) ? data.verdict : "none";
     const iconKind =
       variant === "healthy" ? "ok" : variant === "degraded" ? "problem" : variant === "incomplete" || variant === "expected" ? "stale" : "none";
-    const heading = verdictHeadingText(variant);
+    const heading = verdictHeadingText(data);
     const summary = verdictSummaryText(data);
 
     setVerdictBanner(variant, iconKind, heading, summary);
     els.staleDataLabel.hidden = true;
 
-    const c = data.counts;
-    els.verdictCounts.hidden = false;
-    els.countCurrent.textContent = `${c.current} / ${c.required}`;
-    els.countCurrent.className = c.required === 0 ? "count-value count-none" : "count-value";
-
-    els.countProblems.textContent = String(c.problems);
-    els.countProblems.className = c.problems > 0 ? "count-value count-bad" : "count-value";
-
-    els.countGaps.textContent = String(c.gaps);
-    els.countGaps.className = c.gaps > 0 ? "count-value count-gap" : "count-value";
-
-    els.countExpectedItem.hidden = c.expected === 0;
-    els.countExpected.textContent = String(c.expected);
-
-    renderCoverageNote(c);
-
-    document.title = `${heading} · ${data.scope.label} · Khnum`;
+    document.title = `${heading} · Khnum`;
     announceIfChanged(`${heading}: ${summary}`);
 
     const sig = JSON.stringify({
@@ -1477,7 +1202,7 @@
 
     if (isManual) {
       els.refreshBtn.disabled = true;
-      els.refreshBtn.textContent = "Refreshing…";
+      els.refreshBtn.textContent = t("Refreshing…", "Odświeżam…");
     }
 
     try {
@@ -1493,7 +1218,7 @@
 
       if (res.status === 401) {
         const wasAuthed = state.authenticated;
-        showSignIn(wasAuthed ? "Your session ended. Sign in again." : "");
+        showSignIn(wasAuthed ? t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie.") : "");
         return;
       }
 
@@ -1505,16 +1230,14 @@
         setVerdictBanner(
           "none",
           "none",
-          "Scope not found",
-          `The scope "${requestedScope}" is not declared in this configuration.`
+          t("Scope not found", "Nie znaleziono zakresu"),
+          t(`The scope "${requestedScope}" is not declared in this configuration.`, `W konfiguracji nie ma zakresu „${requestedScope}”.`)
         );
-        els.verdictCounts.hidden = true;
-        els.coverageNote.hidden = true;
-        for (const s of [els.resource, els.attention, els.outside, els.expected, els.browse, els.checks]) {
+        els.topbarScope.hidden = false;
+        for (const s of [els.resource, els.attention, els.outside, els.expected, els.browse]) {
           s.hidden = true;
         }
-        els.unmonitored.hidden = true;
-        document.title = "Scope not found · Khnum";
+        document.title = t("Scope not found · Khnum", "Nie znaleziono zakresu · Khnum");
         return;
       }
 
@@ -1539,16 +1262,15 @@
     } catch (err) {
       if (controller !== state.abortController) return;
       if (!state.authenticated) {
-        showSignIn("Can't reach Khnum. Check that it is still running.");
+        showSignIn(t("Can't reach Khnum. Check that it is still running.", "Nie mogę połączyć się z Khnumem. Sprawdź, czy działa."));
         return;
       }
       state.pollFailed = true;
       updateFreshnessLabel();
       if (!state.data) {
-        setVerdictBanner("none", "none", "Can't load status", "Check that Khnum is running and try Refresh view.");
-        els.verdictCounts.hidden = true;
-        els.coverageNote.hidden = true;
-        announceIfChanged("Can't load status.");
+        const failed = t("Can't load the status", "Nie mogę wczytać stanu");
+        setVerdictBanner("none", "none", failed, t("Check that Khnum is running, then refresh.", "Sprawdź, czy Khnum działa, i odśwież."));
+        announceIfChanged(failed);
       } else if (isViewUnconfirmed()) {
         renderUnconfirmedState();
       }
@@ -1559,7 +1281,7 @@
         state.isFetching = false;
         if (isManual) {
           els.refreshBtn.disabled = false;
-          els.refreshBtn.textContent = "Refresh view";
+          els.refreshBtn.textContent = t("Refresh", "Odśwież");
         }
       }
     }
@@ -1575,7 +1297,7 @@
       (els.scopeSelect.selectedOptions[0] && els.scopeSelect.selectedOptions[0].textContent) || newScopeId || "scope";
     clearStatusDOM(true);
     if (state.authenticated) {
-      setVerdictBanner("none", "none", `Loading ${label}…`, "Fetching stored observations for the selected scope.");
+      setVerdictBanner("none", "none", t(`Loading ${label}…`, `Wczytuję ${label}…`), "");
       updateFreshnessLabel();
       fetchOverview(false);
     }
@@ -1585,7 +1307,7 @@
   els.toggleToken.addEventListener("click", () => {
     const showing = els.tokenInput.type === "text";
     els.tokenInput.type = showing ? "password" : "text";
-    els.toggleToken.textContent = showing ? "Show" : "Hide";
+    els.toggleToken.textContent = showing ? t("Show", "Pokaż") : t("Hide", "Ukryj");
     els.toggleToken.setAttribute("aria-pressed", String(!showing));
     els.tokenInput.focus();
   });
@@ -1594,13 +1316,13 @@
     e.preventDefault();
     const token = els.tokenInput.value.trim();
     if (!token) {
-      setTokenError("Enter the session token.");
+      setTokenError(t("Enter the session token.", "Wpisz token sesji."));
       els.tokenInput.focus();
       return;
     }
     clearTokenError();
     els.signinSubmit.disabled = true;
-    els.signinSubmit.textContent = "Signing in…";
+    els.signinSubmit.textContent = t("Signing in…", "Loguję…");
 
     try {
       const res = await fetch("/session", {
@@ -1610,7 +1332,7 @@
         body: JSON.stringify({ token }),
       });
       if (res.status === 401) {
-        setTokenError("That token wasn't accepted. Use the token from the current Khnum process.");
+        setTokenError(t("That token wasn't accepted. Use the token from the current Khnum process.", "Token nie pasuje. Użyj tego, który wypisał działający Khnum."));
         els.tokenInput.select();
         els.tokenInput.focus();
         return;
@@ -1620,18 +1342,18 @@
       }
       els.tokenInput.value = "";
       els.tokenInput.type = "password";
-      els.toggleToken.textContent = "Show";
+      els.toggleToken.textContent = t("Show", "Pokaż");
       els.toggleToken.setAttribute("aria-pressed", "false");
       state.focusVerdictNext = true;
       showApp();
-      setVerdictBanner("none", "none", "Loading…", "");
+      setVerdictBanner("none", "none", t("Loading…", "Wczytuję…"), "");
       await fetchOverview(false);
     } catch {
-      setTokenError("Can't reach Khnum. Check that it is still running.");
+      setTokenError(t("Can't reach Khnum. Check that it is still running.", "Nie mogę połączyć się z Khnumem. Sprawdź, czy działa."));
       els.tokenInput.focus();
     } finally {
       els.signinSubmit.disabled = false;
-      els.signinSubmit.textContent = "Sign in";
+      els.signinSubmit.textContent = t("Sign in", "Zaloguj się");
     }
   });
 
@@ -1645,12 +1367,12 @@
         headers: { Accept: "application/json" },
       });
       if (!res.ok) {
-        showSignIn("Couldn't confirm sign-out. Try again.");
+        showSignIn(t("Couldn't confirm sign-out. Try again.", "Nie udało się potwierdzić wylogowania. Spróbuj ponownie."));
         return;
       }
       showSignIn("");
     } catch {
-      showSignIn("Couldn't confirm sign-out. Try again.");
+      showSignIn(t("Couldn't confirm sign-out. Try again.", "Nie udało się potwierdzić wylogowania. Spróbuj ponownie."));
     }
   }
 
@@ -1672,10 +1394,6 @@
   });
 
   els.app.addEventListener("click", (e) => {
-    if (e.target.closest('a[href="#unmonitored"]') && state.selectedResource) {
-      showResource("", true);
-      return;
-    }
     const link = e.target.closest("a[data-resource], #resource-back");
     if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();

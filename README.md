@@ -69,8 +69,8 @@ curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8090/api/overview?scop
 
 ### Trigger a fresh recheck and return to the result
 
-From the panel, click **Recheck** on any check row to run a fresh measurement
-(distinct from **Refresh view**, which only reloads stored results). Repeated
+From the panel, open a machine or service and click **Check now** to run a fresh
+measurement (distinct from **Refresh**, which only reloads stored results). Repeated
 clicks while a recheck is running join the same operation, and the operation
 persists in SQLite after closing the tab.
 
@@ -225,6 +225,7 @@ under `resources` only to add something to it:
     "host": "app-01",
     "installation": "app-01-main",
     "service": "api",
+    "name": "Customer API",
     "depends_on": ["db-01/db-01-main/db"],
     "diagnostics": [{ "label": "Logs", "url": "https://logs.example.com/api" }]
   },
@@ -242,6 +243,9 @@ under `resources` only to add something to it:
 
 - A machine's ID is its `host`. A service's ID is `host/installation/service`,
   or `host/service` when no installation is known.
+- `name` is what the panel shows for a machine or service, so the IDs can stay
+  stable and technical. Without it the panel shows `service` or `host`.
+  `description` adds one sentence, for example what a check does not prove.
 - `depends_on` lists IDs. Every service also depends on its machine. Cycles
   are allowed.
 - The panel groups problems and gaps under the resource they depend on and
@@ -259,5 +263,8 @@ under `resources` only to add something to it:
 - `diagnostics` takes a `label` with an optional `url`. The panel shows it
   where Khnum has no details of its own. A service without any uses those of
   its machine.
+
+Set `"language": "pl"` at the top level to show the panel in Polish. The default
+is English.
 
 Khnum reads the configuration at startup, so restart it after a change.

@@ -268,11 +268,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	page := strings.Replace(string(indexHTML), `lang="en"`, `lang="`+s.cfg.Language+`"`, 1)
 	if s.remote != nil {
-		_, _ = io.WriteString(w, strings.Replace(string(indexHTML), "<body>", `<body data-remote>`, 1))
-		return
+		page = strings.Replace(page, "<body>", `<body data-remote>`, 1)
 	}
-	_, _ = w.Write(indexHTML)
+	_, _ = io.WriteString(w, page)
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
