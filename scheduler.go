@@ -9,6 +9,7 @@ import (
 
 // Scheduler periodically executes trusted local checks and Gatus feed polls, recording samples in SQLite.
 type Scheduler struct {
+	alerts     *alerts
 	cfg        *PanelConfig
 	store      *Store
 	probe      func(ctx context.Context, spec CheckSpec) Sample
@@ -26,20 +27,24 @@ func NewScheduler(cfg *PanelConfig, store *Store, logger *log.Logger) *Scheduler
 		logger:     logger,
 		fetchGatus: fetchGatusFeed,
 		probe: func(ctx context.Context, spec CheckSpec) Sample {
-			obs := observeCheck(ctx, spec, cfg.ProbePolicyFor(spec))
-			return Sample{
-				CheckID:    spec.ID,
-				Target:     spec.Target,
-				Source:     spec.URL,
-				Revision:   spec.revision,
-				MeasuredAt: obs.Started,
-				ReceivedAt: obs.Received,
-				ValidFor:   spec.validForDur,
-				Status:     obs.Status,
-				Outcome:    obs.Outcome,
-				Fields:     obs.Fields,
-			}
+			return probeSample(ctx, spec, cfg.ProbePolicyFor(spec))
 		},
+	}
+}
+
+func probeSample(ctx context.Context, spec CheckSpec, policy ProbePolicy) Sample {
+	obs := observeCheck(ctx, spec, policy)
+	return Sample{
+		CheckID:    spec.ID,
+		Target:     spec.Target,
+		Source:     spec.URL,
+		Revision:   spec.revision,
+		MeasuredAt: obs.Started,
+		ReceivedAt: obs.Received,
+		ValidFor:   spec.validForDur,
+		Status:     obs.Status,
+		Outcome:    obs.Outcome,
+		Fields:     obs.Fields,
 	}
 }
 
@@ -61,7 +66,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 	})
 	for _, spec := range s.cfg.Checks {
-		if spec.external {
+		if spec.external || s.alerts != nil && s.alerts.dependent(spec.ID) {
 			continue
 		}
 		spec := spec
@@ -177,6 +182,10 @@ func (s *Scheduler) runCheckLoop(ctx context.Context, spec CheckSpec) {
 }
 
 func (s *Scheduler) runOnce(ctx context.Context, spec CheckSpec) {
+	if s.alerts != nil {
+		s.alerts.cycle(ctx, s, spec)
+		return
+	}
 	sample := s.probe(ctx, spec)
 	if ctx.Err() != nil {
 		return

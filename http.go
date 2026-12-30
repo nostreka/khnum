@@ -25,6 +25,8 @@ var errDisallowedAddress = errors.New("resolved target address is not allowed")
 
 // ProbePolicy configures DNS/IP verification, size caps and allowed response fields for checks.
 type ProbePolicy struct {
+	bearerFile     string
+	document       *map[string]any // transient input for local alert conditions
 	Timeout        time.Duration
 	MaxBodyBytes   int
 	ResponseFields []string
@@ -196,10 +198,17 @@ func readHTTPPolicy(ctx context.Context, client *http.Client, source, expect str
 }
 
 // getHTTP returns either a response or the outcome that explains why there is none.
-func getHTTP(ctx context.Context, client *http.Client, source string) (*http.Response, string) {
+func getHTTP(ctx context.Context, client *http.Client, source, bearerFile string) (*http.Response, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, "read_error"
+	}
+	if bearerFile != "" {
+		token, err := loadCLIToken(bearerFile)
+		if err != nil {
+			return nil, "read_error"
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

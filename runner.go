@@ -79,6 +79,7 @@ func panelWithRunner(data []byte, path, tokenPath string) (*PanelConfig, *probeR
 
 func runRunner(args []string) int {
 	fs := flag.NewFlagSet("runner", flag.ContinueOnError)
+	alertsPath := fs.String("alerts", "", "optional local alert rules file")
 	path := fs.String("list", "", "trusted probe list to watch")
 	db := fs.String("db", "runner.db", "dedicated runner database")
 	origin := fs.String("panel", "", "HTTPS panel origin or loopback HTTP origin")
@@ -112,6 +113,13 @@ func runRunner(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	r := runner{source: *path, loaded: *db + ".loaded.json", store: store, origin: *origin, token: token, allowed: networks}
+	if *alertsPath != "" {
+		r.alerts, err = readAlerts(*alertsPath, store)
+		if err != nil {
+			log.Print(err)
+			return 2
+		}
+	}
 	if err := r.run(ctx, 2*time.Second); err != nil {
 		log.Print(err)
 		return 1
@@ -120,6 +128,7 @@ func runRunner(args []string) int {
 }
 
 type runner struct {
+	alerts                        *alerts
 	source, loaded, origin, token string
 	allowed                       []netip.Prefix
 	store                         *Store
@@ -164,6 +173,11 @@ func (r *runner) load(path string) (*generation, error) {
 			}
 		}
 	}
+	if r.alerts != nil {
+		if err := r.alerts.validate(cfg); err != nil {
+			return nil, err
+		}
+	}
 	data, err := json.Marshal(list)
 	return &generation{list, cfg, data}, err
 }
@@ -173,6 +187,7 @@ func (r *runner) run(ctx context.Context, period time.Duration) error {
 	if cacheErr != nil && !os.IsNotExist(cacheErr) {
 		log.Printf("cannot load saved list: %v", cacheErr)
 	}
+	var alertErr chan error
 	var stop func()
 	defer func() {
 		if stop != nil {
@@ -210,6 +225,13 @@ func (r *runner) run(ctx context.Context, period time.Duration) error {
 		} else {
 			lastError = ""
 		}
+		if r.alerts != nil && alertErr == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			alertErr = make(chan error, 1)
+			go func() { alertErr <- r.alerts.run(ctx); close(alertErr) }()
+			defer func() { cancel(); <-alertErr }()
+		}
 		if stop == nil {
 			stop = r.start(ctx, active, period)
 			log.Printf("loaded runner %q revision %q (%d checks)", active.list.Runner, active.list.Revision, len(active.cfg.Checks))
@@ -217,6 +239,8 @@ func (r *runner) run(ctx context.Context, period time.Duration) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case err := <-alertErr:
+			return err
 		case <-ticker.C:
 		}
 	}
@@ -231,7 +255,9 @@ func (r *runner) start(ctx context.Context, g *generation, period time.Duration)
 
 func (r *runner) serveGeneration(ctx context.Context, g *generation, period time.Duration) {
 	done := make(chan struct{})
-	go func() { defer close(done); NewScheduler(g.cfg, r.store, nil).Run(ctx) }()
+	s := NewScheduler(g.cfg, r.store, nil)
+	s.alerts = r.alerts
+	go func() { defer close(done); s.Run(ctx) }()
 	defer func() { <-done }()
 	for ctx.Err() == nil {
 		more, err := r.forward(ctx, g)
