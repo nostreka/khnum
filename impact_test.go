@@ -167,3 +167,19 @@ func TestInvalidResources(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceNamesAreShownBesideStableIDs(t *testing.T) {
+	cfg := impactConfig(t, `,"language":"pl","resources":[
+		{"host":"app-01","name":"Zeus"},
+		{"host":"app-01","service":"api","name":"Poczta","description":"Webmail"}]`, "app-01/api", "db-01/db")
+	views := make(map[string]ResourceView)
+	for _, r := range overviewAt(t, cfg, impactNow, map[string]string{"app-01/api": "ok"}, nil).Resources {
+		views[r.ID] = r
+	}
+	if views["app-01"].Name != "Zeus" || views["app-01/main/api"].Name != "Poczta" || views["app-01/main/api"].Description != "Webmail" || views["db-01/main/db"].Name != "" {
+		t.Fatalf("resources = %+v", views)
+	}
+	if _, err := ParsePanelConfig([]byte(`{"language":"xx","scopes":[{"id":"a","name":"A","checks":[]}],"checks":[]}`)); err == nil {
+		t.Fatal("unknown language was accepted")
+	}
+}
