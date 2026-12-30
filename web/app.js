@@ -84,6 +84,7 @@
     rechecks: [],
     rechecksSignature: "",
     pendingRechecks: new Set(),
+    openUpdates: new Set(),
     openBackups: new Set(),
     awaitedRecheck: "",
     lastSignature: "",
@@ -1177,6 +1178,36 @@
     els.resourceTechList.replaceChildren(...rows.filter(([, value]) => value).flatMap(([label, value]) => [el("dt", "", label), el("dd", "", value)]));
   }
 
+  function updateFacts(id, scan) {
+    if (!scan.host) return el("p", "", t("No scan data for this machine.", "Brak danych ze skanu tej maszyny."));
+    const facts = [];
+    if (scan.checked_at) facts.push(el("p", "", t("Last checked ", "Ostatnia kontrola "), makeTimeEl(scan.checked_at, "ago-with-abs")));
+    if (scan.unknown) {
+      facts.push(el("p", "attention-unknown", scan.paused
+        ? t("Checks paused. Showing the last results.", "Kontrole wstrzymane. Poniżej ostatnie wyniki.")
+        : t("Incomplete or outdated scan. Some updates may be missing.", "Skan niepełny lub nieaktualny. Lista może nie obejmować wszystkich aktualizacji.")));
+    }
+    const count = scan.updates?.length || 0;
+    if (count) {
+      const list = el("details", "update-list", el("summary", "", t(`Pending updates (${count})`, `Zaległe aktualizacje (${count})`)),
+        el("ul", "", ...scan.updates.map((u) => el("li", "", u.component, u.installed ? ` · ${u.installed}` : "", u.candidate ? ` → ${u.candidate}` : ""))));
+      list.open = state.openUpdates.has(id);
+      list.addEventListener("toggle", () => state.openUpdates[list.open ? "add" : "delete"](id));
+      facts.push(list);
+    } else if (!scan.unknown) {
+      facts.push(el("p", "", t("No pending updates in the checks below.", "Brak zaległych aktualizacji w sprawdzonym zakresie.")));
+    }
+    facts.push(el("p", "", scan.rebootRequired == null ? t("Restart status unknown.", "Nie wiadomo, czy potrzebny jest restart.")
+      : scan.rebootRequired ? (scan.unknown ? t("Last scan indicated a restart was needed.", "Ostatni skan wskazał potrzebę restartu.") : t("Restart required.", "Wymagany restart."))
+      : t("No restart required.", "Restart nie jest wymagany.")));
+    const gaps = { stale: t("outdated", "wynik nieaktualny"), missing: t("no data", "brak danych"), failed: t("failed", "błąd kontroli"), incomplete: t("incomplete", "niepełny wynik") };
+    if (scan.checks?.length) {
+      facts.push(el("strong", "", t("Scan coverage", "Zakres skanu")), el("ul", "", ...scan.checks.map((c) =>
+        el("li", "", c.name, c.gap ? ` · ${gaps[c.gap] || c.gap}` : "", c.observedAt ? ` · ${formatLocalTime(c.observedAt)}` : ""))));
+    } else facts.push(el("p", "", t("Scan coverage unknown.", "Brak informacji o zakresie skanu.")));
+    return el("div", "update-facts", ...facts);
+  }
+
   function renderResource(data) {
     const id = state.selectedResource;
     const r = state.resources.get(id);
@@ -1205,6 +1236,7 @@
     } else {
       body.push(card(unmonitored ? unmonitored.reason : r.kind === "machine" ? t("The machine itself is not checked.", "Samej maszyny nie sprawdzam.") : t("Nothing checks this service.", "Tej usługi nic nie sprawdza.")));
     }
+    if (r.updates) body.push(block(t("Updates and restart", "Aktualizacje i restart"), card(updateFacts(id, r.updates))));
     const unit = data.deployments && data.deployments.units.find((u) => u.resource === id);
     if (unit) {
       body.push(block(t("Deployment", "Wdrożenie"), ...(data.deployments.unknown ? [el("p", "attention-unknown", ...deploymentsUnknownText(data.deployments))] : []), card(deploymentFacts(unit))));

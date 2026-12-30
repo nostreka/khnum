@@ -661,6 +661,9 @@ a {
   padding: var(--s2) var(--s4) var(--s3);
 }
 
+.update-facts { overflow-wrap: anywhere; }
+.update-list summary { cursor: pointer; font-weight: 600; }
+
 /* Badges */
 .badge {
   display: inline-flex;
