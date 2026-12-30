@@ -173,7 +173,7 @@ func TestNativeTLSRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o := observeCheck(context.Background(), spec, policy); o.Outcome != "read_error" || o.Status != 0 {
+	if o := observeCheck(context.Background(), spec, policy); o.Outcome != "certificate_error" || o.Status != 0 {
 		t.Fatalf("untrusted certificate: %+v", o)
 	}
 	policy.RootCAs = x509.NewCertPool()

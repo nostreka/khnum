@@ -209,8 +209,8 @@ func (s *Store) resources(ctx context.Context, f FilesystemsSpec, now time.Time)
 // opens the two metrics addresses only. Its file is read for every request, so
 // replacing or removing it works at once.
 func (s *Server) canReadMetrics(r *http.Request) bool {
-	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && s.cfg.MetricsTokenFile != "" {
-		raw, err := os.ReadFile(s.cfg.MetricsTokenFile)
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && s.config().MetricsTokenFile != "" {
+		raw, err := os.ReadFile(s.config().MetricsTokenFile)
 		if err == nil && tokenEqual(token, strings.TrimSpace(string(raw))) {
 			return true
 		}
@@ -258,10 +258,11 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 500, "could not read machines")
 		return
 	}
-	machines := make([]machineView, 0, len(s.cfg.Filesystems))
-	for _, f := range s.cfg.Filesystems {
+	cfg := s.config()
+	machines := make([]machineView, 0, len(cfg.Filesystems))
+	for _, f := range cfg.Filesystems {
 		m := machineView{Host: f.Host, Installation: f.Installation, Filesystems: []filesystemView{}}
-		if res := s.cfg.resources[f.Host]; res != nil {
+		if res := cfg.resources[f.Host]; res != nil {
 			m.Name, m.Sleeps = res.Name, res.Sleeps
 		}
 		at, reading, err := s.store.latestResources(r.Context(), f, now)
@@ -296,7 +297,7 @@ func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 401, "authentication required")
 		return
 	}
-	for _, f := range s.cfg.Filesystems {
+	for _, f := range s.config().Filesystems {
 		if f.Host != r.URL.Query().Get("host") {
 			continue
 		}

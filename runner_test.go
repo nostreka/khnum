@@ -62,7 +62,7 @@ func TestRunnerReloadOutageAndRestart(t *testing.T) {
 		}
 	}
 	write(list)
-	cfg, receiver, err := panelWithRunner([]byte(`{}`), source, tokenPath)
+	inbox, cfg, err := newProbeInbox([]byte(`{}`), source, tokenPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestRunnerReloadOutageAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.mux.HandleFunc("POST /api/probes/v1", receiver.handle(panel, srv.now))
+	inbox.attach(srv)
 	var offline atomic.Bool
 	offline.Store(true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,8 +230,12 @@ func TestRunnerClockCorrection(t *testing.T) {
 		t.Fatal(err)
 	}
 	panel := testProbeStore(t, ":memory:")
-	receiver := probeReceiver{cfg, token, list.Runner, list.Revision}
-	server := httptest.NewServer(receiver.handle(panel, func() time.Time { return now }))
+	srv, err := NewServer(cfg, panel, "", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&probeInbox{fixed: list, tokens: map[string]string{list.Runner: token}}).attach(srv)
+	server := httptest.NewServer(srv.Handler())
 	defer server.Close()
 	r := runner{store: testProbeStore(t, ":memory:"), origin: server.URL, token: token}
 	record := func(c CheckSpec, at time.Time) {

@@ -30,6 +30,10 @@ func readProbeList(path string) (*probeList, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseProbeList(data)
+}
+
+func parseProbeList(data []byte) (*probeList, error) {
 	var l probeList
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
@@ -52,29 +56,6 @@ func readProbeList(path string) (*probeList, error) {
 		}
 	}
 	return &l, nil
-}
-
-func panelWithRunner(data []byte, path, tokenPath string) (*PanelConfig, *probeReceiver, error) {
-	if path == "" && tokenPath == "" {
-		cfg, err := ParsePanelConfig(data)
-		return cfg, nil, err
-	}
-	if path == "" || tokenPath == "" {
-		return nil, nil, errors.New("both -probe-list and -probe-token-file are required")
-	}
-	token, err := loadCLIToken(tokenPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	list, err := readProbeList(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	cfg, err := parsePanelConfig(data, list)
-	if err != nil {
-		return nil, nil, err
-	}
-	return cfg, &probeReceiver{cfg, token, list.Runner, list.Revision}, nil
 }
 
 func runRunner(args []string) int {
@@ -266,8 +247,20 @@ func (r *runner) serveGeneration(ctx context.Context, g *generation, period time
 		<-ctx.Done()
 		return
 	}
+	listed := false
 	for ctx.Err() == nil {
-		more, err := r.forward(ctx, g)
+		var more bool
+		var err error
+		if !listed {
+			err = r.sendList(ctx, g)
+			listed = err == nil
+		}
+		if err == nil {
+			more, err = r.forward(ctx, g)
+			if errors.Is(err, errPanelMismatch) {
+				listed = false
+			}
+		}
 		if err != nil && ctx.Err() == nil {
 			log.Printf("forward results: %v", err)
 		}

@@ -13,6 +13,7 @@ import (
 // A rule ID identifies one incident stream across list revisions.
 type alertRule struct {
 	ID                string     `json:"id"`
+	Description       string     `json:"description,omitempty"` // what a message says about it
 	Check             string     `json:"check,omitempty"`
 	SignalFile        string     `json:"signal_token_file,omitempty"`
 	Silence           string     `json:"silence,omitempty"`
@@ -32,6 +33,7 @@ type alertState struct {
 	Bad, Good           int
 	Open, Blocked       bool
 	Reason              string
+	Detail              string // response fields behind the reason
 }
 
 type alerts struct {
@@ -200,8 +202,9 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	now := a.now()
 	key := a.key(r)
 	var blocked bool
-	var reminder string
+	var reminder, detail string
 	err := a.update(ctx, r, func(s *alertState) (string, error) {
+		detail = s.Detail
 		blocked = s.Blocked || r.Paused
 		if blocked {
 			return "", nil
@@ -231,7 +234,7 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	}
 	subject := fmt.Sprintf("Khnum: %s (%s)", r.ID, kind)
 	if a.Email != nil {
-		if err = a.send(ctx, *a.Email, subject, subject+"\n"+at+"\n"); err != nil {
+		if err = a.send(ctx, *a.Email, subject, r.message(subject, at, detail)); err != nil {
 			a.retryDelay = min(30*time.Minute, max(time.Minute, 2*a.retryDelay))
 			a.retryAt = a.now().Add(a.retryDelay)
 			return fmt.Errorf("retry mail in %s: %w", a.retryDelay, err)
@@ -242,6 +245,17 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 		log.Printf("comparison %q at %s", subject, at)
 	}
 	return a.ack(context.WithoutCancel(ctx), key, id)
+}
+
+func (r alertRule) message(subject, at, detail string) string {
+	body := subject + "\n" + at + "\n"
+	if detail != "" {
+		body += "\n" + detail + "\n"
+	}
+	if r.Description != "" {
+		body += "\n" + r.Description + "\n"
+	}
+	return body
 }
 
 func (a *alerts) ack(ctx context.Context, key string, id int64) error {

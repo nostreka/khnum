@@ -118,7 +118,7 @@ func runServe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	cfg, receiver, err := panelWithRunner(data, *listPath, *probeToken)
+	inbox, cfg, err := newProbeInbox(data, *listPath, *probeToken)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -133,14 +133,17 @@ func runServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	cfg, err = inbox.restore(ctx, store, cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	srv, err := NewServer(cfg, store, "", nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	if receiver != nil {
-		srv.mux.HandleFunc("POST /api/probes/v1", receiver.handle(store, srv.now))
-	}
+	inbox.attach(srv)
 	if *remoteOrigin != "" {
 		if *tokenFile != "" || *readOnlyTokenFile != "" {
 			fmt.Fprintln(os.Stderr, "remote mode does not accept local token flags")

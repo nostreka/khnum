@@ -108,6 +108,16 @@ func TestSignalIncidents(t *testing.T) {
 	}
 }
 
+// Catches: a message that names a rule but not what is wrong or what to do.
+func TestAlertMessage(t *testing.T) {
+	r := alertRule{ID: "disks", Description: "Replace the drive."}
+	got := r.message("Khnum: disks (unexpected_body)", "2030-01-10T12:00:00Z", fieldsText(map[string]string{"smart": "ok", "raid": "md1 degraded"}))
+	want := "Khnum: disks (unexpected_body)\n2030-01-10T12:00:00Z\n\nraid: md1 degraded\nsmart: ok\n\nReplace the drive.\n"
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestAlertGates(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

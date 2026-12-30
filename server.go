@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,7 +37,7 @@ type Principal struct {
 // Server serves the health panel and authenticated JSON API.
 type Server struct {
 	remote        *remoteAuth
-	cfg           *PanelConfig
+	cfg           atomic.Pointer[PanelConfig] // replaced when a runner sends a new list
 	store         *Store
 	rechecks      *RecheckManager
 	token         string
@@ -101,7 +102,6 @@ func NewServer(cfg *PanelConfig, store *Store, token string, now func() time.Tim
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	s := &Server{
-		cfg:      cfg,
 		store:    store,
 		rechecks: NewRecheckManager(context.Background(), cfg, store, now),
 		token:    token,
@@ -109,9 +109,12 @@ func NewServer(cfg *PanelConfig, store *Store, token string, now func() time.Tim
 		sessions: make(map[string]sessionRecord),
 		mux:      http.NewServeMux(),
 	}
+	s.cfg.Store(cfg)
 	s.routes()
 	return s, nil
 }
+
+func (s *Server) config() *PanelConfig { return s.cfg.Load() }
 
 func (s *Server) SetRecheckManager(m *RecheckManager) {
 	if m != nil {
@@ -138,6 +141,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/session/logout", s.handleSessionLogout)
 	s.mux.HandleFunc("/api/resources", s.handleResources)
 	s.mux.HandleFunc("/api/machines", s.handleMachines)
+	s.mux.HandleFunc("/api/checks", s.handleChecks)
 	s.mux.HandleFunc("/api/overview", s.handleAPIOverview)
 	s.mux.HandleFunc("/api/rechecks", s.handleAPIRechecks)
 	s.mux.HandleFunc("/api/rechecks/", s.handleAPIRecheckByID)
@@ -276,7 +280,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	page := strings.Replace(string(indexHTML), `lang="en"`, `lang="`+s.cfg.Language+`"`, 1)
+	page := strings.Replace(string(indexHTML), `lang="en"`, `lang="`+s.config().Language+`"`, 1)
 	if s.remote != nil {
 		page = strings.Replace(page, "<body>", `<body data-remote>`, 1)
 	}
@@ -412,36 +416,37 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	scopeID := q.Get("scope")
+	cfg := s.config()
 	states, err := s.store.AllStates(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not read check state")
 		return
 	}
-	overview, err := EvaluateScope(s.cfg, scopeID, states, s.now())
+	overview, err := EvaluateScope(cfg, scopeID, states, s.now())
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if s.cfg.Updates != nil {
-		s.store.updates.apply(s.cfg, overview.Resources, s.now())
+	if cfg.Updates != nil {
+		s.store.updates.apply(cfg, overview.Resources, s.now())
 	}
-	if s.cfg.Backups != nil {
+	if cfg.Backups != nil {
 		feed, copies, err := s.store.Backups(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "could not read backup state")
 			return
 		}
-		view := s.cfg.Backups.EvaluateBackups(feed, copies, s.now())
-		s.cfg.linkBackups(view)
+		view := cfg.Backups.EvaluateBackups(feed, copies, s.now())
+		cfg.linkBackups(view)
 		overview.addBackups(view)
 	}
-	if s.cfg.Deployments != nil {
+	if cfg.Deployments != nil {
 		feed, err := s.store.Deployments(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "could not read deployment state")
 			return
 		}
-		overview.addDeployments(s.cfg.EvaluateDeployments(feed, s.now()))
+		overview.addDeployments(cfg.EvaluateDeployments(feed, s.now()))
 	}
 	overview.Capabilities = &SessionCapabilities{
 		Actor:      principal.Actor,
@@ -475,7 +480,7 @@ func (s *Server) handleAPIListRechecks(w http.ResponseWriter, r *http.Request) {
 	}
 	checkID := strings.TrimSpace(q.Get("check_id"))
 	if checkID != "" {
-		if _, ok := s.cfg.Check(checkID); !ok {
+		if _, ok := s.config().Check(checkID); !ok {
 			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("unknown check %q", checkID))
 			return
 		}

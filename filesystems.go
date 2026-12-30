@@ -220,7 +220,7 @@ func (s *Server) handleFilesystemReport(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	sender := s.cfg.filesystemSender(token)
+	sender := s.config().filesystemSender(token)
 	if sender == nil {
 		writeJSONError(w, http.StatusUnauthorized, "report token required")
 		return

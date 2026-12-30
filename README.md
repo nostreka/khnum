@@ -181,7 +181,8 @@ Use a trusted local JSON file. All fields are required.
 
 In panel configurations, leave out `service` to check the machine itself.
 
-Exit 1 from the single-check CLI also covers `read_error` and `body_too_large`.
+Exit 1 from the single-check CLI also covers `read_error`, `certificate_error`
+and `body_too_large`.
 Exit 2 indicates a usage, configuration or output error. Diagnostics go to
 stderr.
 
@@ -244,7 +245,26 @@ and check definitions, derives targets and lifetimes locally, and never runs
 these probes itself. A panel token cannot submit results.
 
 Replace the list atomically with a new revision and restart the panel with
-the matching file. Give each check a unique stable ID. A v1 list holds up to
+the matching file. When a program generates the list, let the runner send it
+instead. Declare the runner in the panel configuration, without
+`-probe-list` and `-probe-token-file`:
+
+```json
+"runners": [
+  {"name": "deployer", "label": "Routes", "token_file": "/run/khnum/deployer-token"}
+]
+```
+
+Each runner needs its own token. The runner sends its list to
+`PUT /api/probes/v1/list` when it loads a new revision and whenever the panel
+has another one. The panel checks the list, saves it, and replaces that
+runner's checks at once. A bad list leaves the last good one in place.
+Trust such a runner to name the targets it reports on. The panel still
+never runs its probes. A check with the `host` of a resource's `target`, or
+with the `service` and `installation` of its `deployment` (`service/installation`),
+belongs to that declared machine or service.
+
+Give each check a unique stable ID. A v1 list holds up to
 1024 checks and may be empty. Per-check `allowed_cidrs` can narrow the runner
 allowlist. Every resolved address must be allowed. The runner checks the file
 every two seconds and saves the accepted list atomically in `<db>.loaded.json`
@@ -254,6 +274,9 @@ A missing or invalid update leaves the last good list active across restarts.
 
 During a panel outage the runner keeps measuring. It retries in order from
 SQLite, retaining original measurement times and skipping retired definitions.
+A result keeps counting until its `valid_for` ends, even when the next attempts
+end in `timeout` or `read_error`. With an interval of 1m and `valid_for` of 3m,
+one or two lost connections, for example during a proxy reload, are no outage.
 Retries cannot renew freshness or duplicate a measurement. Each database
 retains the latest 100,000 new observation rows across checks, trimming every
 256 inserts. Older undelivered results beyond that window expire. Existing
@@ -283,6 +306,9 @@ add a top-level `email` object with the same SMTP fields as the backup
 example below. Use separate credentials for each purpose. Comparison and
 mail have independent counters and queues. Keep rule IDs stable across
 restarts and use new IDs for unrelated replacements.
+
+Give a rule a `description` to say in its messages what the problem means and
+what to do. Messages also carry the check's `response_fields`.
 
 A rule opens after `failures` consecutive failures and closes after
 `successes` consecutive successes. Set `resolve` to send a recovery and
@@ -641,8 +667,13 @@ reports cannot change a mean.
 
 To let another program, such as a dashboard, read these numbers, name a token
 file in the panel configuration as `"metrics_token_file": "/run/khnum/metrics-token"`.
-The token opens `GET /api/machines` and `GET /api/resources` and nothing else,
+The token opens `GET /api/machines`, `GET /api/resources` and `GET /api/checks` and nothing else,
 also when people sign in through OIDC. Khnum reads the file for every request.
+`GET /api/checks` lists every check except mounts with its `source`, resource,
+last outcome and `state`. `ok` and `failing` rest on a current result,
+`unknown` means there is none and `expected` that sleep or maintenance explains
+it. Treat a result as old once `valid_until` has passed.
+
 `GET /api/machines` lists every machine under `filesystems` with its last
 report: `state`, `measured_at`, `valid_until`, CPU, memory, uptime and the
 space on each mount. Numbers stay after they expire, so compare `valid_until`

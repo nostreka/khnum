@@ -167,7 +167,7 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL + runnerListSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -199,7 +199,7 @@ func (s *Store) Close() error {
 
 func isConfirmedOutcome(outcome string) bool {
 	switch outcome {
-	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large":
+	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large", "certificate_error":
 		return true
 	default:
 		return false
@@ -701,6 +701,7 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		}
 	}
 	switch {
+	case holdsThroughMiss(spec, st, now):
 	case !isConfirmedOutcome(st.LatestOutcome):
 		cv.Gap = strPtr("unreachable")
 	case st.LatestMeasuredAt.After(now):
@@ -709,6 +710,25 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		cv.Gap = strPtr("stale")
 	}
 	return cv
+}
+
+// holdsThroughMiss reports whether a runner's last certain result still counts
+// although a newer attempt got no answer. A single lost connection, such as a
+// proxy reload, is no outage. The result stops counting when its validity ends.
+func holdsThroughMiss(spec CheckSpec, st CheckState, now time.Time) bool {
+	return spec.runner != "" && (st.LatestOutcome == "timeout" || st.LatestOutcome == "read_error") &&
+		!st.LatestMeasuredAt.After(now) && !st.LastConfirmedAt.IsZero() && now.Before(st.LastConfirmedValidUntil)
+}
+
+// views describes every configured check at time now.
+func (c *PanelConfig) views(states map[string]CheckState, now time.Time) map[string]*CheckView {
+	views := make(map[string]*CheckView, len(c.Checks))
+	for _, spec := range c.Checks {
+		st, found := states[spec.ID]
+		views[spec.ID] = viewCheck(spec, st, found, now)
+	}
+	c.explainExpected(views, now)
+	return views
 }
 
 // EvaluateScope computes the honest health verdict for a scope at time `now`.
@@ -739,12 +759,7 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 	}
 
 	// Dependencies can lead outside the scope, so every check gets a view.
-	views := make(map[string]*CheckView, len(cfg.Checks))
-	for _, spec := range cfg.Checks {
-		st, found := states[spec.ID]
-		views[spec.ID] = viewCheck(spec, st, found, now)
-	}
-	cfg.explainExpected(views, now)
+	views := cfg.views(states, now)
 
 	counts := &overview.Counts
 	for _, cid := range scope.Checks {

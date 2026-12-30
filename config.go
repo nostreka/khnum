@@ -44,18 +44,20 @@ type PanelConfig struct {
 	Backups     *BackupsSpec      `json:"backups,omitempty"`
 	Deployments *DeploymentsSpec  `json:"deployments,omitempty"`
 	Filesystems []FilesystemsSpec `json:"filesystems,omitempty"`
+	Runners     []RunnerSpec      `json:"runners,omitempty"`
 	// MetricsTokenFile holds a token for programs that only read machine metrics.
 	MetricsTokenFile string `json:"metrics_token_file,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`
 
-	checkIndex  map[string]CheckSpec
-	scopeIndex  map[string]ScopeSpec
-	resources   map[string]*resource
-	resourceIDs []string
-	deployedAs  map[string]string // deployed unit to resource
-	targetHosts map[string]string // target in the lists to machine
+	runnerRevisions map[string]string // loaded list of each runner
+	checkIndex      map[string]CheckSpec
+	scopeIndex      map[string]ScopeSpec
+	resources       map[string]*resource
+	resourceIDs     []string
+	deployedAs      map[string]string // deployed unit to resource
+	targetHosts     map[string]string // target in the lists to machine
 }
 
 // GatusFeedSpec declares one read-only Gatus /api/v1/endpoints/statuses feed to poll.
@@ -163,25 +165,27 @@ func validateCheckCommon(t Target, expect, timeoutStr, validForStr string) (time
 
 // ParsePanelConfig validates a trusted local panel configuration file.
 func ParsePanelConfig(data []byte) (*PanelConfig, error) {
-	return parsePanelConfig(data, nil)
+	return parsePanelConfig(data)
 }
 
-func parsePanelConfig(data []byte, list *probeList) (*PanelConfig, error) {
+func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 	var cfg PanelConfig
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF {
 		return nil, fmt.Errorf("expected one JSON panel config with known fields")
 	}
-	if list != nil {
-		scope := ScopeSpec{ID: "runner/" + list.Runner, Name: list.Runner}
+	if err := cfg.addRunners(lists); err != nil {
+		return nil, err
+	}
+	for _, list := range lists {
+		scope := cfg.runnerScope(list.Runner)
 		for _, c := range list.Checks {
 			c.runner = list.Runner
 			c.external = true
 			cfg.Checks = append(cfg.Checks, c)
 			scope.Checks = append(scope.Checks, c.ID)
 		}
-		cfg.Scopes = append(cfg.Scopes, scope)
 	}
 	if cfg.Language == "" {
 		cfg.Language = "en"
@@ -260,6 +264,7 @@ func parsePanelConfig(data []byte, list *probeList) (*PanelConfig, error) {
 			// Include all settings so queued results cannot acquire a different lifetime.
 			definition, _ := json.Marshal(c)
 			c.revision = fmt.Sprintf("runner:%q:%x", c.runner, sha256.Sum256(definition))
+			c.Target = cfg.declaredTarget(c.Target)
 		}
 		cfg.checkIndex[c.ID] = *c
 	}
@@ -381,6 +386,60 @@ func parsePanelConfig(data []byte, list *probeList) (*PanelConfig, error) {
 		cfg.checkIndex[c.ID] = c
 	}
 	return &cfg, nil
+}
+
+// addRunners gives every runner a scope for its checks, also before its first list.
+func (c *PanelConfig) addRunners(lists []*probeList) error {
+	c.runnerRevisions = make(map[string]string, len(lists))
+	labels := make(map[string]string)
+	for i, r := range c.Runners {
+		if strings.TrimSpace(r.Name) != r.Name || r.Name == "" || r.TokenFile == "" {
+			return fmt.Errorf("runners[%d]: a trimmed name and token_file are required", i)
+		}
+		if _, dup := labels[r.Name]; dup {
+			return fmt.Errorf("runners[%d]: %q is listed more than once", i, r.Name)
+		}
+		labels[r.Name] = r.Label
+		c.Scopes = append(c.Scopes, ScopeSpec{ID: "runner/" + r.Name, Name: firstName(labels, r.Name, r.Name)})
+	}
+	for _, list := range lists {
+		if _, dup := c.runnerRevisions[list.Runner]; dup {
+			return fmt.Errorf("runner %q has more than one list", list.Runner)
+		}
+		c.runnerRevisions[list.Runner] = list.Revision
+		if _, declared := labels[list.Runner]; !declared {
+			c.Scopes = append(c.Scopes, ScopeSpec{ID: "runner/" + list.Runner, Name: list.Runner})
+		}
+	}
+	return nil
+}
+
+func (c *PanelConfig) runnerScope(runner string) *ScopeSpec {
+	for i := range c.Scopes {
+		if c.Scopes[i].ID == "runner/"+runner {
+			return &c.Scopes[i]
+		}
+	}
+	return nil
+}
+
+// declaredTarget finds the machine and service that a list names the way the
+// deployer does: the target as host and "deployment/unit" as service and
+// installation. Anything else stays as it is.
+func (c *PanelConfig) declaredTarget(t Target) Target {
+	for _, r := range c.Resources {
+		if t.Service != "" && r.Deployment == t.Service+"/"+t.Installation {
+			t.Host, t.Installation, t.Service = r.Host, r.Installation, r.Service
+			return t
+		}
+	}
+	for _, r := range c.Resources {
+		if r.Target != "" && r.Target == t.Host {
+			t.Host = r.Host
+			return t
+		}
+	}
+	return t
 }
 
 func (c *PanelConfig) Scope(id string) (ScopeSpec, bool) {

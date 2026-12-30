@@ -216,6 +216,17 @@ func (c *PanelConfig) buildResources() error {
 			link(id, dep)
 		}
 	}
+	// A service known only from a runner's list still belongs to its deployment.
+	for _, ch := range c.Checks {
+		unit := ch.Service + "/" + ch.Installation
+		if ch.runner == "" || ch.Service == "" || declared[ch.resource] || c.deployedAs[unit] != "" {
+			continue
+		}
+		c.deployedAs[unit] = ch.resource
+		if c.Deployments != nil && c.resources[ch.resource].Name == "" {
+			c.resources[ch.resource].Name = c.Deployments.nameOf(unit, ch.Service)
+		}
+	}
 	for i, spec := range c.Resources {
 		seen := map[string]bool{spec.Host: true}
 		for parent := spec.Parent; parent != ""; parent = c.resources[parent].Parent {
