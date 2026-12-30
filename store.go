@@ -243,12 +243,12 @@ func (s *Store) RecordSample(ctx context.Context, sample Sample) (RecordResult, 
 		existing = nil
 	}
 
-	// A retry after a lost runner acknowledgement must not append another row.
-	if existing != nil && strings.HasPrefix(sample.Revision, "runner:") && !measuredAt.After(existing.LatestMeasuredAt) {
-		return RecordResult{RejectReason: "already_received"}, nil
-	}
 	existingInFuture := existing != nil && existing.LatestMeasuredAt.After(receivedAt)
 	if existing != nil && !existingInFuture {
+		// A retry after a lost runner acknowledgement must not append another row.
+		if strings.HasPrefix(sample.Revision, "runner:") && !measuredAt.After(existing.LatestMeasuredAt) {
+			return RecordResult{RejectReason: "already_received"}, nil
+		}
 		// For Gatus-backed samples, a gap stores the poll time in LatestMeasuredAt while
 		// real results carry the source timestamp. When recovering from a gap, compare a
 		// confirmed Gatus sample against LastConfirmedAt instead of the gap's poll time,

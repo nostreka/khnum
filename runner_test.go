@@ -212,3 +212,52 @@ func TestProbeHistoryUpgrade(t *testing.T) {
 		t.Fatalf("retention: %d %d %v", count, old, err)
 	}
 }
+
+func TestRunnerClockCorrection(t *testing.T) {
+	ctx := t.Context()
+	list := &probeList{Version: 1, Runner: "west", Revision: "a"}
+	for _, id := range []string{"web", "api"} {
+		list.Checks = append(list.Checks, CheckSpec{ID: id, Target: Target{Host: "node", Installation: "main", Check: id}, URL: "https://example.org/" + id, Statuses: []string{"204"}, Timeout: "1s", Interval: "1m", ValidFor: "3m"})
+	}
+	cfg, err := parsePanelConfig([]byte(`{}`), list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	token, err := generateRandomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	panel := testProbeStore(t, ":memory:")
+	receiver := probeReceiver{cfg, token, list.Runner, list.Revision}
+	server := httptest.NewServer(receiver.handle(panel, func() time.Time { return now }))
+	defer server.Close()
+	r := runner{store: testProbeStore(t, ":memory:"), origin: server.URL, token: token}
+	record := func(c CheckSpec, at time.Time) {
+		t.Helper()
+		result, err := r.store.RecordSample(ctx, Sample{CheckID: c.ID, Target: c.Target, Source: c.URL, Revision: c.revision, MeasuredAt: at, ReceivedAt: at, ValidFor: c.validForDur, Status: 204, Outcome: "ok"})
+		if err != nil || !result.Accepted {
+			t.Errorf("record %s: %+v %v", c.ID, result, err)
+		}
+	}
+	record(cfg.Checks[0], now.Add(time.Hour))
+	for _, c := range cfg.Checks {
+		record(c, now)
+	}
+	if _, err := r.forward(ctx, &generation{list: list, cfg: cfg}); err != nil {
+		t.Fatal(err)
+	}
+	states, err := panel.AllStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cfg.Checks {
+		if !states[c.ID].LatestMeasuredAt.Equal(now) {
+			t.Errorf("missing corrected result for %s", c.ID)
+		}
+	}
+	var count int
+	if err := panel.db.QueryRow("SELECT count(*) FROM observations").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("panel received %d observations: %v", count, err)
+	}
+}

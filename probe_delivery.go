@@ -82,6 +82,11 @@ func (r *runner) forward(ctx context.Context, g *generation) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		// After a clock correction, keep future readings local so the panel
+		// can accept the rest of the batch and the cursor can advance.
+		if item.Measured.After(time.Now()) {
+			continue
+		}
 		if err = json.Unmarshal([]byte(fields), &item.Fields); err != nil {
 			return false, err
 		}
