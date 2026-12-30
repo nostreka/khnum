@@ -44,6 +44,8 @@ type PanelConfig struct {
 	Backups     *BackupsSpec      `json:"backups,omitempty"`
 	Deployments *DeploymentsSpec  `json:"deployments,omitempty"`
 	Filesystems []FilesystemsSpec `json:"filesystems,omitempty"`
+	// MetricsTokenFile holds a token for programs that only read machine metrics.
+	MetricsTokenFile string `json:"metrics_token_file,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`

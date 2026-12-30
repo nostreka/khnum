@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -138,6 +140,26 @@ func recordResources(ctx context.Context, tx *sql.Tx, samples []Sample, r Resour
 	return nil
 }
 
+// latestResources returns the last counters of a machine without its history,
+// or nil when it has not reported within the retention.
+func (s *Store) latestResources(ctx context.Context, f FilesystemsSpec, now time.Time) (time.Time, *ResourceReading, error) {
+	var at int64
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, `SELECT measured,reading FROM resource_latest WHERE host=? AND installation=? AND measured>? AND measured<=?`,
+		f.Host, f.Installation, now.Add(-resourceRetention).UnixNano(), now.UnixNano()).Scan(&at, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil, nil
+	}
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	var r ResourceReading
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return time.Time{}, nil, err
+	}
+	return time.Unix(0, at).UTC(), &r, nil
+}
+
 func (s *Store) resources(ctx context.Context, f FilesystemsSpec, now time.Time) (*resourceView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -183,12 +205,94 @@ func (s *Store) resources(ctx context.Context, f FilesystemsSpec, now time.Time)
 	return v, rows.Err()
 }
 
+// canReadMetrics accepts any signed-in caller and the metrics token. That token
+// opens the two metrics addresses only. Its file is read for every request, so
+// replacing or removing it works at once.
+func (s *Server) canReadMetrics(r *http.Request) bool {
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && s.cfg.MetricsTokenFile != "" {
+		raw, err := os.ReadFile(s.cfg.MetricsTokenFile)
+		if err == nil && tokenEqual(token, strings.TrimSpace(string(raw))) {
+			return true
+		}
+	}
+	_, ok := s.authenticate(r)
+	return ok
+}
+
+// machineView is the last report of one machine. A machine that has not
+// reported within the retention has no measured_at and no numbers.
+type machineView struct {
+	Host         string           `json:"host"`
+	Installation string           `json:"installation"`
+	Name         string           `json:"name,omitempty"`
+	Sleeps       string           `json:"sleeps,omitempty"`
+	State        string           `json:"state,omitempty"`
+	MeasuredAt   *time.Time       `json:"measured_at,omitempty"`
+	ValidUntil   *time.Time       `json:"valid_until,omitempty"`
+	CPU          *float64         `json:"cpu_percent,omitempty"`
+	RAMUsed      *uint64          `json:"ram_used_bytes,omitempty"`
+	RAMTotal     *uint64          `json:"ram_total_bytes,omitempty"`
+	Uptime       *uint64          `json:"uptime_seconds,omitempty"`
+	Filesystems  []filesystemView `json:"filesystems"`
+}
+
+// filesystemView has no numbers when the last report could not measure the mount.
+type filesystemView struct {
+	Mount      string           `json:"mount"`
+	MeasuredAt *time.Time       `json:"measured_at,omitempty"`
+	Usage      *FilesystemUsage `json:"usage,omitempty"`
+}
+
+func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, 405, "method not allowed")
+		return
+	}
+	if !s.canReadMetrics(r) {
+		writeJSONError(w, 401, "authentication required")
+		return
+	}
+	now := s.now().UTC()
+	states, err := s.store.AllStates(r.Context())
+	if err != nil {
+		writeJSONError(w, 500, "could not read machines")
+		return
+	}
+	machines := make([]machineView, 0, len(s.cfg.Filesystems))
+	for _, f := range s.cfg.Filesystems {
+		m := machineView{Host: f.Host, Installation: f.Installation, Filesystems: []filesystemView{}}
+		if res := s.cfg.resources[f.Host]; res != nil {
+			m.Name, m.Sleeps = res.Name, res.Sleeps
+		}
+		at, reading, err := s.store.latestResources(r.Context(), f, now)
+		if err != nil {
+			writeJSONError(w, 500, "could not read machines")
+			return
+		}
+		if reading != nil {
+			until := at.Add(f.checks[0].validForDur)
+			m.State, m.MeasuredAt, m.ValidUntil = reading.State, &at, &until
+			m.CPU, m.RAMUsed, m.RAMTotal, m.Uptime = reading.CPU, reading.RAMUsed, reading.RAMTotal, reading.Uptime
+		}
+		for _, spec := range f.checks {
+			view := filesystemView{Mount: spec.mount}
+			if st, ok := states[spec.ID]; ok && !st.LatestMeasuredAt.After(now) {
+				measured := st.LatestMeasuredAt
+				view.MeasuredAt, view.Usage = &measured, st.LatestFilesystem
+			}
+			m.Filesystems = append(m.Filesystems, view)
+		}
+		machines = append(machines, m)
+	}
+	writeJSON(w, 200, map[string]any{"now": now, "machines": machines})
+}
+
 func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, 405, "method not allowed")
 		return
 	}
-	if _, ok := s.authenticate(r); !ok {
+	if !s.canReadMetrics(r) {
 		writeJSONError(w, 401, "authentication required")
 		return
 	}

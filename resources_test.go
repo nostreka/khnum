@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -195,5 +196,56 @@ func TestResourceClockRecovery(t *testing.T) {
 				t.Fatalf("second sample: %+v", got)
 			}
 		})
+	}
+}
+
+// Catches: a dashboard token that opens the rest of the panel, a token that
+// works after it was withdrawn, and a silent machine that looks measured.
+func TestMetricsToken(t *testing.T) {
+	f := newReportFixture(t)
+	f.token("metrics", "metrics-token")
+	f.cfg.MetricsTokenFile = filepath.Join(f.dir, "metrics")
+	f.cfg.resources["a"].Name = "Alpha"
+	f.measure(f.now, `{"boot":"one","cpu_percent":12.5,"ram_used_bytes":25,"ram_total_bytes":100}`)
+	get := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		f.server.Handler().ServeHTTP(w, req)
+		return w
+	}
+	f.now = f.now.Add(time.Minute)
+	w := get("/api/machines", "metrics-token")
+	var v struct {
+		Now      time.Time
+		Machines []machineView
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Machines) != 2 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	a, b := v.Machines[0], v.Machines[1]
+	if a.Name != "Alpha" || a.State != "running" || *a.CPU != 12.5 || *a.RAMTotal != 100 || !a.ValidUntil.Equal(a.MeasuredAt.Add(5*time.Minute)) {
+		t.Fatalf("bad reading: %+v", a)
+	}
+	if len(a.Filesystems) != 2 || a.Filesystems[0].Usage.FreeBytes != 300 || a.Filesystems[1].Usage != nil {
+		t.Fatalf("bad disks: %+v", a.Filesystems)
+	}
+	if b.MeasuredAt != nil || b.CPU != nil || b.State != "" || b.Filesystems[0].MeasuredAt != nil {
+		t.Fatalf("silent machine looks measured: %+v", b)
+	}
+	for path, want := range map[string]int{"/api/resources?host=a": 200, "/api/overview?scope=main": 401, "/api/rechecks": 401} {
+		if got := get(path, "metrics-token").Code; got != want {
+			t.Errorf("%s: got %d, want %d", path, got, want)
+		}
+	}
+	if code, _ := f.send("metrics-token", reportJSON("a", "a-1", f.now, mountJSON("/", mountOK))); code != 401 {
+		t.Error("the metrics token can report:", code)
+	}
+	if get("/api/machines", "token-a").Code != 401 || get("/api/machines", "").Code != 401 {
+		t.Error("machines open without the metrics token")
+	}
+	f.token("metrics", "")
+	if get("/api/machines", "metrics-token").Code != 401 || get("/api/machines", "").Code != 401 {
+		t.Error("withdrawn token still works")
 	}
 }
