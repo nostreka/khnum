@@ -470,6 +470,77 @@ func TestSignalAsCheck(t *testing.T) {
 	}
 }
 
+// Catches: a failure reported during a pause or in the other mode that a new
+// list shows as a success, and an unknown outcome shown as either.
+func TestLastReportSurvivesPauseAndMode(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, c := range []struct {
+		name          string
+		pause, mail   bool // while the last report arrives, and after it
+		first, second bool
+		forget        bool // state from before outcomes were kept
+		want          string
+	}{
+		{name: "failure in a pause", pause: true, first: true, second: false, want: "failing"},
+		{name: "success in a pause", pause: true, first: false, second: true, want: "ok"},
+		{name: "failure before mail", mail: true, first: true, second: false, want: "failing"},
+		{name: "failure after mail was prepared", pause: true, mail: true, first: true, second: false, want: "failing"},
+		{name: "older state", first: true, second: true, forget: true, want: "unknown"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := testProbeStore(t, ":memory:")
+			at := now
+			rule := alertRule{ID: "import", SignalFile: "f", silence: 9 * time.Hour, Failures: 1, Successes: 1}
+			a := &alerts{db: store.db, store: store, now: func() time.Time { return at }, Rules: []alertRule{rule}}
+			if err := initAlertStorage(a.db); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.signal(ctx, "import", at, c.first); err != nil {
+				t.Fatal(err)
+			}
+			if c.pause && c.mail {
+				if _, err := a.db.Exec(`INSERT INTO alert_state SELECT 'mail/import', state FROM alert_state`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at = at.Add(time.Hour)
+			a.Rules[0].Paused = c.pause
+			if err := a.signal(ctx, "import", at, c.second); err != nil {
+				t.Fatal(err)
+			}
+			a.Rules[0].Paused = false
+			if c.mail {
+				a.Email = &EmailSpec{}
+			}
+			if c.forget {
+				if _, err := a.db.Exec(`UPDATE alert_state SET state=json_remove(state,'$.Reported')`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l, err := parseProbeList([]byte(`{"version":1,"runner":"west","revision":"a","checks":[{"id":"job","host":"h","installation":"i","check":"import","url":"signal:import","valid_for":"9h"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := parsePanelConfig([]byte(`{}`), l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.follow(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			states, err := store.AllStates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, found := states["job"]
+			if got := readingState(viewCheck(cfg.Checks[0], st, found, at), st, at); got != c.want {
+				t.Fatalf("got %s, want %s: %+v", got, c.want, st)
+			}
+		})
+	}
+}
+
 func TestGateInList(t *testing.T) {
 	check := func(id, gate string) string {
 		return strings.Replace(routeJSON(id, "mail", "main"), "{", fmt.Sprintf(`{"gate":%q,`, gate), 1)

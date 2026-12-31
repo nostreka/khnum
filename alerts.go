@@ -35,6 +35,7 @@ type alertState struct {
 	Open, Blocked       bool
 	Reason              string
 	Detail              string // response fields behind the reason
+	Reported            string // outcome of the signal at Last, empty before it was kept
 }
 
 type alerts struct {
@@ -111,7 +112,7 @@ func (a *alerts) update(ctx context.Context, r alertRule, change func(*alertStat
 				return err
 			}
 			if other.Last.After(s.Last) {
-				s.Last = other.Last
+				s.Last, s.Reported = other.Last, other.Reported
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -197,13 +198,14 @@ func (a *alerts) signal(ctx context.Context, id string, at time.Time, success bo
 		if r.ID == id && r.SignalFile != "" {
 			// First, so a sender repeats a report that could not be kept. A replay
 			// is no newer than the last one and changes nothing.
-			if err := a.recordSignal(ctx, id, at, success); err != nil {
+			if err := a.recordSignal(ctx, id, at, signalOutcome(success)); err != nil {
 				return err
 			}
 			return a.update(ctx, r, func(s *alertState) (string, error) {
 				if !at.After(s.Last) || a.now().Sub(at) >= r.silence {
 					return "", errSignalReplay
 				}
+				s.Reported = signalOutcome(success)
 				reason := "failed"
 				if success {
 					reason = ""
@@ -215,15 +217,18 @@ func (a *alerts) signal(ctx context.Context, id string, at time.Time, success bo
 	return errSignalReplay
 }
 
+func signalOutcome(success bool) string {
+	if success {
+		return "ok"
+	}
+	return "job_failed"
+}
+
 // recordSignal keeps a job's report as the result of the check that shows it.
-func (a *alerts) recordSignal(ctx context.Context, id string, at time.Time, success bool) error {
+func (a *alerts) recordSignal(ctx context.Context, id string, at time.Time, outcome string) error {
 	cfg := a.cfg.Load()
 	if cfg == nil {
 		return nil
-	}
-	outcome := "job_failed"
-	if success {
-		outcome = "ok"
 	}
 	for _, c := range cfg.Checks {
 		if c.URL != "signal:"+id {
@@ -249,8 +254,8 @@ func (a *alerts) follow(ctx context.Context, cfg *PanelConfig) error {
 		if err := a.update(ctx, r, func(s *alertState) (string, error) { last = *s; return "", nil }); err != nil {
 			return err
 		}
-		if !last.Last.IsZero() {
-			if err := a.recordSignal(ctx, r.ID, last.Last, last.Bad == 0); err != nil {
+		if last.Reported != "" {
+			if err := a.recordSignal(ctx, r.ID, last.Last, last.Reported); err != nil {
 				return err
 			}
 		}
