@@ -211,7 +211,7 @@ func noAnswer(outcome string) bool {
 
 func isConfirmedOutcome(outcome string) bool {
 	switch outcome {
-	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large", "certificate_error":
+	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large", "certificate_error", "job_failed":
 		return true
 	default:
 		return false

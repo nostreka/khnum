@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,6 +43,8 @@ type alerts struct {
 	Rules  []alertRule       `json:"rules"`
 	Auth   map[string]string `json:"bearer_files,omitempty"`
 	db     *sql.DB
+	store  *Store
+	cfg    atomic.Pointer[PanelConfig] // checks of the loaded list
 	tokens map[string]string
 	now    func() time.Time
 	send   func(context.Context, EmailSpec, string, string) error
@@ -192,6 +195,11 @@ func (s *alertState) observe(r alertRule, at time.Time, reason string) string {
 func (a *alerts) signal(ctx context.Context, id string, at time.Time, success bool) error {
 	for _, r := range a.Rules {
 		if r.ID == id && r.SignalFile != "" {
+			// First, so a sender repeats a report that could not be kept. A replay
+			// is no newer than the last one and changes nothing.
+			if err := a.recordSignal(ctx, id, at, success); err != nil {
+				return err
+			}
 			return a.update(ctx, r, func(s *alertState) (string, error) {
 				if !at.After(s.Last) || a.now().Sub(at) >= r.silence {
 					return "", errSignalReplay
@@ -205,6 +213,49 @@ func (a *alerts) signal(ctx context.Context, id string, at time.Time, success bo
 		}
 	}
 	return errSignalReplay
+}
+
+// recordSignal keeps a job's report as the result of the check that shows it.
+func (a *alerts) recordSignal(ctx context.Context, id string, at time.Time, success bool) error {
+	cfg := a.cfg.Load()
+	if cfg == nil {
+		return nil
+	}
+	outcome := "job_failed"
+	if success {
+		outcome = "ok"
+	}
+	for _, c := range cfg.Checks {
+		if c.URL != "signal:"+id {
+			continue
+		}
+		if _, err := a.store.RecordSample(ctx, Sample{CheckID: c.ID, Target: c.Target, Source: c.URL, Revision: c.revision,
+			MeasuredAt: at, ReceivedAt: a.now(), ValidFor: c.validForDur, Outcome: outcome}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// follow shows signals under the checks of a newly loaded list, starting with
+// the last report of each job.
+func (a *alerts) follow(ctx context.Context, cfg *PanelConfig) error {
+	a.cfg.Store(cfg)
+	for _, r := range a.Rules {
+		if r.SignalFile == "" {
+			continue
+		}
+		var last alertState
+		if err := a.update(ctx, r, func(s *alertState) (string, error) { last = *s; return "", nil }); err != nil {
+			return err
+		}
+		if !last.Last.IsZero() {
+			if err := a.recordSignal(ctx, r.ID, last.Last, last.Bad == 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *alerts) tick(ctx context.Context, r alertRule) error {

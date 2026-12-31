@@ -157,7 +157,13 @@ func (r *runner) load(path string) (*generation, error) {
 			}
 		}
 	}
-	if r.alerts != nil {
+	if r.alerts == nil {
+		for _, c := range cfg.Checks {
+			if isSignal(c.URL) {
+				return nil, fmt.Errorf("check %q needs -alerts to receive its signal", c.ID)
+			}
+		}
+	} else {
 		if err := r.alerts.validate(cfg); err != nil {
 			return nil, err
 		}
@@ -208,6 +214,11 @@ func (r *runner) run(ctx context.Context, period time.Duration) error {
 			}
 		} else {
 			lastError = ""
+		}
+		if r.alerts != nil && stop == nil {
+			if err := r.alerts.follow(ctx, active.cfg); err != nil {
+				return err
+			}
 		}
 		if r.alerts != nil && alertErr == nil {
 			var cancel context.CancelFunc

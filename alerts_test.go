@@ -396,3 +396,98 @@ func TestSharedMailBackoff(t *testing.T) {
 	now = now.Add(time.Minute)
 	tick(58) // first retry after a successful delivery
 }
+
+// Catches: a job that fails or falls silent without a trace in the panel, and a
+// new list that forgets its last report.
+func TestSignalAsCheck(t *testing.T) {
+	ctx := t.Context()
+	store := testProbeStore(t, ":memory:")
+	now := time.Now().UTC().Truncate(time.Second)
+	a := &alerts{db: store.db, store: store, now: func() time.Time { return now }, tokens: map[string]string{"import": "x"},
+		Rules: []alertRule{{ID: "import", SignalFile: "f", silence: 9 * time.Hour, Failures: 1, Successes: 1}}}
+	if err := initAlertStorage(a.db); err != nil {
+		t.Fatal(err)
+	}
+	list := func(signal string) string {
+		return fmt.Sprintf(`{"version":1,"runner":"west","revision":"a","checks":[{"id":"job","host":"h","installation":"i","service":"import","check":"import","url":%q,"valid_for":"9h"}]}`, signal)
+	}
+	load := func(data string) (*PanelConfig, error) {
+		l, err := parseProbeList([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsePanelConfig([]byte(`{}`), l)
+	}
+	if cfg, err := load(list("signal:other")); err != nil || a.validate(cfg) == nil {
+		t.Fatal("unknown signal accepted", err)
+	}
+	cfg, err := load(list("signal:import"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.validate(cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := func(state string) {
+		t.Helper()
+		states, err := store.AllStates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, found := states["job"]
+		if got := readingState(viewCheck(cfg.Checks[0], st, found, now), st, now); got != state {
+			t.Fatalf("got %s, want %s: %+v", got, state, st)
+		}
+	}
+	if err := a.signal(ctx, "import", now, false); err != nil {
+		t.Fatal(err)
+	}
+	want("unknown") // no list shows it yet
+	if err := a.follow(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	want("failing")
+	late := now
+	now = now.Add(time.Hour)
+	if err := a.signal(ctx, "import", now, true); err != nil {
+		t.Fatal(err)
+	}
+	want("ok")
+	if err := a.signal(ctx, "import", late, false); !errors.Is(err, errSignalReplay) {
+		t.Fatal("replay:", err)
+	}
+	want("ok")
+	now = now.Add(9 * time.Hour)
+	want("unknown")
+	for _, r := range []probeResult{{Outcome: "timeout"}, {Outcome: "ok", Status: 200}} {
+		r.Measured = now
+		if r.valid(cfg.Checks[0], now) {
+			t.Errorf("panel accepts %+v for a signal", r)
+		}
+	}
+	if !(probeResult{Outcome: "job_failed", Measured: now}).valid(cfg.Checks[0], now) {
+		t.Error("panel refuses a reported failure")
+	}
+}
+
+func TestGateInList(t *testing.T) {
+	check := func(id, gate string) string {
+		return strings.Replace(routeJSON(id, "mail", "main"), "{", fmt.Sprintf(`{"gate":%q,`, gate), 1)
+	}
+	f := newInboxFixture(t)
+	if _, err := f.send(routesJSON("a", check("root", ""), check("part", "root"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := f.checks("metrics-token"); got["part"].Gate != "root" || got["root"].Gate != "" {
+		t.Fatalf("got %+v", got)
+	}
+	for _, gate := range []string{"part", "missing"} {
+		l, err := parseProbeList([]byte(routesJSON("b", check("part", gate))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parsePanelConfig([]byte(`{}`), l); err == nil {
+			t.Errorf("gate %q accepted", gate)
+		}
+	}
+}
