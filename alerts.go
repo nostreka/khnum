@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS alert_queue (
  id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS alert_pending ON alert_queue(rule,id);`
 
+func initAlertStorage(db *sql.DB) error {
+	if _, err := db.Exec(alertSchema); err != nil {
+		return err
+	}
+	return addColumn(db, "alert_queue", "detail", "TEXT NOT NULL DEFAULT ''")
+}
+
 func (a *alerts) key(r alertRule) string {
 	if a.Email == nil {
 		return "compare/" + r.ID
@@ -115,7 +122,7 @@ func (a *alerts) update(ctx context.Context, r alertRule, change func(*alertStat
 		if event == "" {
 			continue
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO alert_queue(rule,kind,at) VALUES (?,?,?)", key, event, a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO alert_queue(rule,kind,at,detail) VALUES (?,?,?,?)", key, event, a.now().UTC().Format(time.RFC3339Nano), s.Detail); err != nil {
 			return err
 		}
 	}
@@ -222,7 +229,7 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	}
 	var id int64
 	var kind, at string
-	err = a.db.QueryRowContext(ctx, "SELECT id,kind,at FROM alert_queue WHERE rule=? ORDER BY id LIMIT 1", key).Scan(&id, &kind, &at)
+	err = a.db.QueryRowContext(ctx, "SELECT id,kind,at,detail FROM alert_queue WHERE rule=? ORDER BY id LIMIT 1", key).Scan(&id, &kind, &at, &detail)
 	if errors.Is(err, sql.ErrNoRows) {
 		if reminder == "" {
 			return nil

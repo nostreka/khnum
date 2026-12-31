@@ -57,6 +57,9 @@ func newProbeInbox(data []byte, listPath, tokenPath string) (*probeInbox, *Panel
 		return nil, nil, err
 	}
 	for _, r := range cfg.Runners {
+		if files[r.Name] != "" {
+			return nil, nil, fmt.Errorf("runner %q has a list from -probe-list and cannot send one", r.Name)
+		}
 		files[r.Name] = r.TokenFile
 	}
 	for name, path := range files {

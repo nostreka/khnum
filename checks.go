@@ -2,7 +2,6 @@ package main
 
 import (
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -21,9 +20,13 @@ type checkReading struct {
 	ValidUntil *time.Time        `json:"valid_until,omitempty"` // of the result behind the state
 }
 
+// One or two attempts without an answer can be a proxy reload or a new route.
+const missesOfAnOutage = 3
+
 // readingState is "unknown" without a current result, whatever the last one
-// said. A probe that got no answer for longer than its validity is failing.
-func readingState(v *CheckView) string {
+// said. Silence counts as failing only while attempts go on and after several
+// of them.
+func readingState(v *CheckView, st CheckState, now time.Time) string {
 	switch {
 	case v.Expected != nil && !v.NeedsAttention:
 		return "expected"
@@ -31,7 +34,7 @@ func readingState(v *CheckView) string {
 		return "ok"
 	case v.Gap == nil:
 		return "failing"
-	case *v.Gap == "unreachable" && !strings.HasPrefix(v.Latest.Outcome, "gatus_"):
+	case *v.Gap == "unreachable" && st.Misses >= missesOfAnOutage && now.Before(st.LatestValidUntil):
 		return "failing"
 	}
 	return "unknown"
@@ -42,7 +45,7 @@ func (s *Server) handleChecks(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 405, "method not allowed")
 		return
 	}
-	if !s.canReadMetrics(r) {
+	if !s.canRead(r, s.config().ChecksTokenFile) {
 		writeJSONError(w, 401, "authentication required")
 		return
 	}
@@ -61,7 +64,7 @@ func (s *Server) handleChecks(w http.ResponseWriter, r *http.Request) {
 		}
 		v := views[spec.ID]
 		reading := checkReading{ID: spec.ID, Resource: spec.resource, Runner: spec.runner, Source: spec.URL,
-			Name: cfg.resources[spec.resource].Name, State: readingState(v)}
+			Name: cfg.resources[spec.resource].Name, State: readingState(v, states[spec.ID], now)}
 		if v.Latest != nil {
 			reading.Outcome, reading.HTTPStatus, reading.Fields = v.Latest.Outcome, v.Latest.HTTPStatus, v.Latest.Fields
 			reading.MeasuredAt, reading.ValidUntil = &v.Latest.MeasuredAt, &v.Latest.ValidUntil

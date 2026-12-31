@@ -11,8 +11,9 @@ import (
 )
 
 const deployerPanel = `{
-	"runners": [{"name": "deployer", "label": "Routes", "token_file": %q}],
-	"metrics_token_file": %q,
+	"runners": [{"name": "deployer", "label": "Routes", "token_file": %[1]q}],
+	"metrics_token_file": %[2]q,
+	"checks_token_file": %[2]q,
 	"deployments": {"url": "https://deployer.example.org/fleet", "timeout": "5s", "interval": "1m", "names": {"files": "Files"}},
 	"resources": [
 		{"host": "machine-1", "name": "Server", "target": "app-01"},
@@ -119,7 +120,7 @@ func newInboxFixture(t *testing.T) *inboxFixture {
 		}
 		return path
 	}
-	f := &inboxFixture{t: t, path: filepath.Join(dir, "panel.db"), now: time.Now().UTC().Add(-time.Hour)}
+	f := &inboxFixture{t: t, path: filepath.Join(dir, "panel.db"), now: time.Now().UTC().Add(-3 * time.Hour)}
 	f.config = fmt.Sprintf(deployerPanel, write("runner", "runner-token-of-the-deployer"), write("metrics", "metrics-token"))
 	f.runner = runner{store: testProbeStore(t, ":memory:"), token: "runner-token-of-the-deployer"}
 	f.start()
@@ -266,4 +267,48 @@ func TestCheckStates(t *testing.T) {
 	step("ok", 200)
 	f.now = f.now.Add(4 * time.Minute)
 	want("unknown")
+
+	// The runner stops after one missed attempt, then comes back to an outage.
+	step("ok", 200)
+	step("read_error", 0)
+	f.now = f.now.Add(time.Hour)
+	want("unknown")
+	step("read_error", 0)
+	want("unknown")
+	step("read_error", 0)
+	want("failing")
+}
+
+// Catches: a new route that starts with an error reported as broken at once,
+// or never.
+func TestCheckStateFromTheFirstAttempt(t *testing.T) {
+	f := newInboxFixture(t)
+	g, err := f.send(routesJSON("a", routeJSON("route/mail", "mail", "main")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"unknown", "unknown", "failing"} {
+		f.now = f.now.Add(time.Minute)
+		if err := f.measure(g, "timeout", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, got := f.checks("metrics-token"); got["route/mail"].State != want {
+			t.Fatalf("attempt %d: %+v", i+1, got["route/mail"])
+		}
+	}
+}
+
+// Catches: a token for a runner with a fixed list that a declaration replaces.
+func TestFixedListKeepsItsRunner(t *testing.T) {
+	dir := t.TempDir()
+	list, fixed, declared := filepath.Join(dir, "list"), filepath.Join(dir, "fixed"), filepath.Join(dir, "declared")
+	for path, data := range map[string]string{list: routesJSON("a"), fixed: "token-of-the-fixed-list", declared: "token-of-the-declaration"} {
+		if err := writeTokenFile(path, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := fmt.Sprintf(`{"runners": [{"name": "deployer", "token_file": %q}]}`, declared)
+	if _, _, err := newProbeInbox([]byte(config), list, fixed); err == nil {
+		t.Fatal("two tokens for one runner")
+	}
 }

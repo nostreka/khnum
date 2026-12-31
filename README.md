@@ -667,12 +667,15 @@ reports cannot change a mean.
 
 To let another program, such as a dashboard, read these numbers, name a token
 file in the panel configuration as `"metrics_token_file": "/run/khnum/metrics-token"`.
-The token opens `GET /api/machines`, `GET /api/resources` and `GET /api/checks` and nothing else,
+The token opens `GET /api/machines` and `GET /api/resources` and nothing else,
 also when people sign in through OIDC. Khnum reads the file for every request.
-`GET /api/checks` lists every check except mounts with its `source`, resource,
-last outcome and `state`. `ok` and `failing` rest on a current result,
-`unknown` means there is none and `expected` that sleep or maintenance explains
-it. Treat a result as old once `valid_until` has passed.
+Name a token file as `checks_token_file` to let a program read `GET /api/checks`
+and nothing else. It may be the same file. The answer lists every check except
+mounts with its URL, resource, declared response fields, last outcome and
+`state`. `ok` and `failing` rest on a current result, `unknown` means there is
+none and `expected` that sleep or maintenance explains it. Without any answer a
+check is `failing` after three attempts in a row. Treat a result as old once
+`valid_until` has passed.
 
 `GET /api/machines` lists every machine under `filesystems` with its last
 report: `state`, `measured_at`, `valid_until`, CPU, memory, uptime and the

@@ -47,6 +47,9 @@ type PanelConfig struct {
 	Runners     []RunnerSpec      `json:"runners,omitempty"`
 	// MetricsTokenFile holds a token for programs that only read machine metrics.
 	MetricsTokenFile string `json:"metrics_token_file,omitempty"`
+	// ChecksTokenFile holds a token for programs that only read check results. It
+	// may name the same file.
+	ChecksTokenFile string `json:"checks_token_file,omitempty"`
 
 	Resources   []ResourceSpec    `json:"resources,omitempty"`
 	Maintenance []MaintenanceSpec `json:"maintenance,omitempty"`

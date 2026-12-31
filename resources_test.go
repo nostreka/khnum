@@ -233,7 +233,7 @@ func TestMetricsToken(t *testing.T) {
 	if b.MeasuredAt != nil || b.CPU != nil || b.State != "" || b.Filesystems[0].MeasuredAt != nil {
 		t.Fatalf("silent machine looks measured: %+v", b)
 	}
-	for path, want := range map[string]int{"/api/resources?host=a": 200, "/api/overview?scope=main": 401, "/api/rechecks": 401} {
+	for path, want := range map[string]int{"/api/resources?host=a": 200, "/api/overview?scope=main": 401, "/api/rechecks": 401, "/api/checks": 401} {
 		if got := get(path, "metrics-token").Code; got != want {
 			t.Errorf("%s: got %d, want %d", path, got, want)
 		}
