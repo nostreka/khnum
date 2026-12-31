@@ -296,6 +296,32 @@ func TestCheckStateFromTheFirstAttempt(t *testing.T) {
 			t.Fatalf("attempt %d: %+v", i+1, got["route/mail"])
 		}
 	}
+	// The panel's clock is set back to before the last attempt.
+	f.now = f.now.Add(-10 * time.Minute)
+	if _, got := f.checks("metrics-token"); got["route/mail"].State != "unknown" {
+		t.Fatalf("attempts from the future: %+v", got["route/mail"])
+	}
+}
+
+// Catches: a silent Gatus feed reported as an outage of every service in it.
+func TestSilentFeedIsNoOutage(t *testing.T) {
+	store := testProbeStore(t, ":memory:")
+	spec := CheckSpec{ID: "web", Target: Target{Host: "h", Installation: "i", Service: "web", Check: "gatus"}, URL: "https://monitor.example.org/", revision: "gatus:web", external: true}
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct{ outcome, want string }{{"read_error", "unknown"}, {"timeout", "unknown"}, {"read_error", "unknown"}, {"gatus_failed", "failing"}} {
+		now = now.Add(time.Minute)
+		if _, err := store.RecordSample(t.Context(), Sample{CheckID: spec.ID, Target: spec.Target, Source: spec.URL, Revision: spec.revision,
+			MeasuredAt: now, ReceivedAt: now, ValidFor: 3 * time.Minute, Outcome: c.outcome}); err != nil {
+			t.Fatal(err)
+		}
+		states, err := store.AllStates(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readingState(viewCheck(spec, states["web"], true, now), states["web"], now); got != c.want {
+			t.Fatalf("after %s: got %s, want %s", c.outcome, got, c.want)
+		}
+	}
 }
 
 // Catches: a token for a runner with a fixed list that a declaration replaces.

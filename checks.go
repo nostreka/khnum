@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -34,7 +35,9 @@ func readingState(v *CheckView, st CheckState, now time.Time) string {
 		return "ok"
 	case v.Gap == nil:
 		return "failing"
-	case *v.Gap == "unreachable" && st.Misses >= missesOfAnOutage && now.Before(st.LatestValidUntil):
+	case *v.Gap == "unreachable" && st.Misses >= missesOfAnOutage &&
+		!strings.HasPrefix(st.Revision, "gatus:") && // the feed was silent, not the service
+		!st.LatestMeasuredAt.After(now) && now.Before(st.LatestValidUntil):
 		return "failing"
 	}
 	return "unknown"
