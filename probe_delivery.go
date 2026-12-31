@@ -126,6 +126,9 @@ func (i probeResult) valid(c CheckSpec, now time.Time) bool {
 	if i.Status != 0 && (tcp || i.Status < 100 || i.Status > 999) {
 		return false
 	}
+	if isSignal(c.URL) {
+		return i.Status == 0 && (i.Outcome == "ok" || i.Outcome == "job_failed")
+	}
 	switch i.Outcome {
 	case "ok":
 		return tcp || statusAccepted(c.Statuses, i.Status)

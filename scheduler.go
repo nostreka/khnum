@@ -66,7 +66,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 	})
 	for _, spec := range s.cfg.Checks {
-		if spec.external || s.alerts != nil && s.alerts.dependent(spec.ID) {
+		if spec.external || isSignal(spec.URL) || s.alerts != nil && s.alerts.dependent(spec.ID) {
 			continue
 		}
 		spec := spec

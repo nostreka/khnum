@@ -109,7 +109,7 @@ type UnmonitoredItem struct {
 type CheckSpec struct {
 	ID string `json:"id,omitempty"`
 	Target
-	URL            string            `json:"url"` // http://, https:// or tcp://host:port
+	URL            string            `json:"url"` // http://, https://, tcp://host:port or signal:rule
 	Expect         string            `json:"expect,omitempty"`
 	Statuses       []string          `json:"statuses,omitempty"`    // accepted codes or ranges, e.g. "204", "200-399"
 	ExpectJSON     map[string]string `json:"expect_json,omitempty"` // top-level scalars that must all match
@@ -119,6 +119,7 @@ type CheckSpec struct {
 	Timeout        string            `json:"timeout"`
 	Interval       string            `json:"interval"`
 	ValidFor       string            `json:"valid_for"`
+	Gate           string            `json:"gate,omitempty"` // check that must pass before a runner makes this one
 
 	timeoutDur  time.Duration
 	intervalDur time.Duration
@@ -229,7 +230,11 @@ func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 			return nil, fmt.Errorf("check[%d]: service must not be blank; leave it out to check the machine", i)
 		}
 		interval, _ := time.ParseDuration(c.Interval)
-		if interval <= 0 {
+		if isSignal(c.URL) {
+			if c.runner == "" || c.Interval != "" {
+				return nil, fmt.Errorf("check[%d]: a signal belongs in a runner's list and has no interval", i)
+			}
+		} else if interval <= 0 {
 			return nil, fmt.Errorf("check[%d]: interval must be a positive duration", i)
 		}
 		if c.MaxBodyBytes < 0 || c.MaxBodyBytes > maxBody {
@@ -270,6 +275,12 @@ func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 			c.Target = cfg.declaredTarget(c.Target)
 		}
 		cfg.checkIndex[c.ID] = *c
+	}
+
+	for _, c := range cfg.Checks {
+		if gate, ok := cfg.checkIndex[c.Gate]; c.Gate != "" && (!ok || c.Gate == c.ID || gate.runner != c.runner) {
+			return nil, fmt.Errorf("check %q: gate must name another check of the same runner", c.ID)
+		}
 	}
 
 	for i := range cfg.GatusFeeds {

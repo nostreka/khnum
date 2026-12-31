@@ -14,6 +14,13 @@ import (
 
 // validateCheckSpec validates what a check probes and expects, returning its timeout and validity.
 func validateCheckSpec(c CheckSpec) (time.Duration, time.Duration, error) {
+	if isSignal(c.URL) {
+		if c.Expect != "" || c.Statuses != nil || c.ExpectJSON != nil || len(c.ResponseFields) > 0 || c.MaxBodyBytes != 0 || c.Timeout != "" || c.Gate != "" {
+			return 0, 0, fmt.Errorf("a signal only needs valid_for")
+		}
+		_, validFor, err := validateCheckCommon(c.Target, "", "1s", c.ValidFor)
+		return 0, validFor, err
+	}
 	if isTCP(c.URL) {
 		if _, err := tcpAddress(c.URL); err != nil {
 			return 0, 0, err
@@ -51,6 +58,13 @@ func validateCheckSpec(c CheckSpec) (time.Duration, time.Duration, error) {
 		}
 	}
 	return validateCheckCommon(c.Target, c.Expect, c.Timeout, c.ValidFor)
+}
+
+// isSignal tells a job's own report from a probe. The part after the colon
+// names the alert rule that receives it.
+func isSignal(rawURL string) bool {
+	rule, ok := strings.CutPrefix(rawURL, "signal:")
+	return ok && rule != ""
 }
 
 func isTCP(rawURL string) bool {

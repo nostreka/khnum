@@ -12,6 +12,7 @@ type checkReading struct {
 	Name       string            `json:"name,omitempty"` // of the resource
 	Resource   string            `json:"resource"`
 	Runner     string            `json:"runner,omitempty"`
+	Gate       string            `json:"gate,omitempty"` // without it this check is not made
 	Source     string            `json:"source"`
 	State      string            `json:"state"` // "ok", "failing", "unknown" or "expected"
 	Outcome    string            `json:"outcome,omitempty"`
@@ -66,7 +67,7 @@ func (s *Server) handleChecks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		v := views[spec.ID]
-		reading := checkReading{ID: spec.ID, Resource: spec.resource, Runner: spec.runner, Source: spec.URL,
+		reading := checkReading{ID: spec.ID, Resource: spec.resource, Runner: spec.runner, Gate: spec.Gate, Source: spec.URL,
 			Name: cfg.resources[spec.resource].Name, State: readingState(v, states[spec.ID], now)}
 		if v.Latest != nil {
 			reading.Outcome, reading.HTTPStatus, reading.Fields = v.Latest.Outcome, v.Latest.HTTPStatus, v.Latest.Fields

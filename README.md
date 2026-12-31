@@ -341,6 +341,16 @@ reports 409. Both modes share the replay check. Silence opens an incident
 once the last measurement reaches the configured age, starting at first
 monitoring if no report has arrived. Only actual successes can resolve it.
 
+To show a job in the panel, add a check for it to the runner's list. It has no
+`timeout` or `interval`:
+
+```json
+{"id":"import-job", "host":"app", "installation":"main", "service":"import",
+ "check":"import", "url":"signal:import", "valid_for":"9h"}
+```
+
+A reported failure is `job_failed`. Without a report the last one expires.
+
 **Dependent probes.** For example, with a `summary` HTTP check accepting
 status 200 and a separate `worker` check at the same interval, add these
 rules to evaluate a single summary response per cycle:
@@ -364,6 +374,8 @@ without retries, reminders or recovery until a fresh eligible reading.
 the JSON status string, `lists` requires arrays and `empty` requires empty
 arrays. Only declared scalar response fields are forwarded. A dependent
 check can have one direct gate and runs once if any of its rules needs it.
+Name the gate as `gate` on the check in the list too, so readers of
+`/api/checks` can tell that nobody makes it while the gate is closed.
 For authenticated GETs, map exact HTTPS URLs to bearer token file paths in
 the top-level `bearer_files` object.
 

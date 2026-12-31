@@ -21,7 +21,7 @@ func readAlerts(path string, store *Store) (*alerts, error) {
 	defer f.Close()
 	d := json.NewDecoder(f)
 	d.DisallowUnknownFields()
-	a := &alerts{db: store.db, now: time.Now, send: sendEmail, tokens: map[string]string{}}
+	a := &alerts{db: store.db, store: store, now: time.Now, send: sendEmail, tokens: map[string]string{}}
 	if d.Decode(a) != nil || d.Decode(new(any)) != io.EOF || len(a.Rules) == 0 {
 		return nil, fmt.Errorf("expected an alert configuration with rules")
 	}
@@ -84,6 +84,11 @@ func readAlerts(path string, store *Store) (*alerts, error) {
 // A group runs at the root check's cadence. A dependent belongs to exactly
 // one group so it cannot also run outside its gate.
 func (a *alerts) validate(cfg *PanelConfig) error {
+	for _, c := range cfg.Checks {
+		if id, ok := strings.CutPrefix(c.URL, "signal:"); ok && a.tokens[id] == "" {
+			return fmt.Errorf("check %q shows an unknown signal %q", c.ID, id)
+		}
+	}
 	parents := map[string]string{}
 	for _, r := range a.Rules {
 		if r.Check == "" {
@@ -92,6 +97,9 @@ func (a *alerts) validate(cfg *PanelConfig) error {
 		c, ok := cfg.Check(r.Check)
 		if !ok {
 			return fmt.Errorf("unknown alert check %q", r.Check)
+		}
+		if isSignal(c.URL) {
+			return fmt.Errorf("rule %q needs signal_token_file for a signal", r.ID)
 		}
 		if prev, seen := parents[r.Check]; seen && prev != r.Gate {
 			return fmt.Errorf("inconsistent gates for %q", r.Check)
