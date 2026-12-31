@@ -37,7 +37,7 @@ func TestSignalIncidents(t *testing.T) {
 			}
 		}
 		a.db = testProbeStore(t, path).db
-		if _, err := a.db.Exec(alertSchema); err != nil {
+		if err := initAlertStorage(a.db); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -105,6 +105,68 @@ func TestSignalIncidents(t *testing.T) {
 	want := []string{"Khnum: job (no signal)", "Khnum: job (recovered)", "Khnum: job (failed)", "Khnum: job (recovered)", "Khnum: job (failed)", "Khnum: job (reminder: no signal)"}
 	if !slices.Equal(messages, want) {
 		t.Fatalf("got %v", messages)
+	}
+}
+
+// Catches: an outage message that waits for the mail server and then quotes the
+// healthy reading that followed.
+func TestQueuedMessageKeepsItsReading(t *testing.T) {
+	ctx := t.Context()
+	db := testProbeStore(t, ":memory:").db
+	// A queue from before readings were kept.
+	for _, q := range []string{alertSchema, `INSERT INTO alert_queue(rule,kind,at) VALUES ('mail/disks','earlier','then')`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := initAlertStorage(db); err != nil {
+		t.Fatal(err)
+	}
+	r := alertRule{ID: "disks", Failures: 1, Successes: 1, Resolve: true}
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	offline := true
+	var bodies []string
+	a := &alerts{db: db, Rules: []alertRule{r}, Email: &EmailSpec{}, now: func() time.Time { return now }, send: func(_ context.Context, _ EmailSpec, _, body string) error {
+		if offline {
+			return errors.New("unavailable")
+		}
+		bodies = append(bodies, body)
+		return nil
+	}}
+	for _, reading := range []struct{ raid, reason string }{{"md1 degraded", "unexpected_body"}, {"ok", ""}} {
+		now = now.Add(time.Minute)
+		if err := a.update(ctx, r, func(s *alertState) (string, error) {
+			s.Detail = fieldsText(map[string]string{"raid": reading.raid})
+			return s.observe(r, now, reading.reason), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.tick(ctx, r); err == nil && reading.reason != "" {
+			t.Fatal("mail went out while the server was away")
+		}
+	}
+	offline = false
+	now = now.Add(time.Hour)
+	for range 4 {
+		if err := a.tick(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(bodies) != 3 || strings.Contains(bodies[0], "raid") || !strings.Contains(bodies[1], "raid: md1 degraded") || !strings.Contains(bodies[2], "raid: ok") {
+		t.Fatalf("got %q", bodies)
+	}
+}
+
+// Catches: a message that names a rule but not what is wrong or what to do.
+func TestAlertMessage(t *testing.T) {
+	r := alertRule{ID: "disks", Description: "Replace the drive."}
+	got := r.message("unexpected_body", "Khnum: disks (unexpected_body)", "2030-01-10T12:00:00Z", fieldsText(map[string]string{"smart": "ok", "raid": "md1 degraded"}))
+	want := "Khnum: disks (unexpected_body)\n2030-01-10T12:00:00Z\n\nraid: md1 degraded\nsmart: ok\n\nReplace the drive.\n"
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+	if got := r.message(recovered, "Khnum: disks (recovered)", "2030-01-10T12:05:00Z", "raid: ok"); strings.Contains(got, r.Description) {
+		t.Fatalf("a recovery asks for a repair: %q", got)
 	}
 }
 
@@ -258,7 +320,7 @@ func TestSharedMailBackoff(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	a := &alerts{db: testProbeStore(t, ":memory:").db, Email: &EmailSpec{}, now: func() time.Time { return now }}
-	if _, err := a.db.Exec(alertSchema); err != nil {
+	if err := initAlertStorage(a.db); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"a", "b", "quiet"} {

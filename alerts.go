@@ -13,6 +13,7 @@ import (
 // A rule ID identifies one incident stream across list revisions.
 type alertRule struct {
 	ID                string     `json:"id"`
+	Description       string     `json:"description,omitempty"` // what a message says about it
 	Check             string     `json:"check,omitempty"`
 	SignalFile        string     `json:"signal_token_file,omitempty"`
 	Silence           string     `json:"silence,omitempty"`
@@ -32,6 +33,7 @@ type alertState struct {
 	Bad, Good           int
 	Open, Blocked       bool
 	Reason              string
+	Detail              string // response fields behind the reason
 }
 
 type alerts struct {
@@ -49,11 +51,20 @@ type alerts struct {
 	retryDelay time.Duration
 }
 
+const recovered = "recovered"
+
 const alertSchema = `
 CREATE TABLE IF NOT EXISTS alert_state (rule TEXT PRIMARY KEY, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alert_queue (
  id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS alert_pending ON alert_queue(rule,id);`
+
+func initAlertStorage(db *sql.DB) error {
+	if _, err := db.Exec(alertSchema); err != nil {
+		return err
+	}
+	return addColumn(db, "alert_queue", "detail", "TEXT NOT NULL DEFAULT ''")
+}
 
 func (a *alerts) key(r alertRule) string {
 	if a.Email == nil {
@@ -113,7 +124,7 @@ func (a *alerts) update(ctx context.Context, r alertRule, change func(*alertStat
 		if event == "" {
 			continue
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO alert_queue(rule,kind,at) VALUES (?,?,?)", key, event, a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO alert_queue(rule,kind,at,detail) VALUES (?,?,?,?)", key, event, a.now().UTC().Format(time.RFC3339Nano), s.Detail); err != nil {
 			return err
 		}
 	}
@@ -171,7 +182,7 @@ func (s *alertState) observe(r alertRule, at time.Time, reason string) string {
 		if s.Open && s.Good >= r.Successes {
 			s.Open = false
 			if r.Resolve {
-				return "recovered"
+				return recovered
 			}
 		}
 	}
@@ -200,8 +211,9 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	now := a.now()
 	key := a.key(r)
 	var blocked bool
-	var reminder string
+	var reminder, detail string
 	err := a.update(ctx, r, func(s *alertState) (string, error) {
+		detail = s.Detail
 		blocked = s.Blocked || r.Paused
 		if blocked {
 			return "", nil
@@ -219,7 +231,7 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	}
 	var id int64
 	var kind, at string
-	err = a.db.QueryRowContext(ctx, "SELECT id,kind,at FROM alert_queue WHERE rule=? ORDER BY id LIMIT 1", key).Scan(&id, &kind, &at)
+	err = a.db.QueryRowContext(ctx, "SELECT id,kind,at,detail FROM alert_queue WHERE rule=? ORDER BY id LIMIT 1", key).Scan(&id, &kind, &at, &detail)
 	if errors.Is(err, sql.ErrNoRows) {
 		if reminder == "" {
 			return nil
@@ -231,7 +243,7 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	}
 	subject := fmt.Sprintf("Khnum: %s (%s)", r.ID, kind)
 	if a.Email != nil {
-		if err = a.send(ctx, *a.Email, subject, subject+"\n"+at+"\n"); err != nil {
+		if err = a.send(ctx, *a.Email, subject, r.message(kind, subject, at, detail)); err != nil {
 			a.retryDelay = min(30*time.Minute, max(time.Minute, 2*a.retryDelay))
 			a.retryAt = a.now().Add(a.retryDelay)
 			return fmt.Errorf("retry mail in %s: %w", a.retryDelay, err)
@@ -242,6 +254,17 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 		log.Printf("comparison %q at %s", subject, at)
 	}
 	return a.ack(context.WithoutCancel(ctx), key, id)
+}
+
+func (r alertRule) message(kind, subject, at, detail string) string {
+	body := subject + "\n" + at + "\n"
+	if detail != "" {
+		body += "\n" + detail + "\n"
+	}
+	if r.Description != "" && kind != recovered {
+		body += "\n" + r.Description + "\n"
+	}
+	return body
 }
 
 func (a *alerts) ack(ctx context.Context, key string, id int64) error {

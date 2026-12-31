@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"log"
+	"maps"
 	"slices"
+	"strings"
 )
 
 // Conditions inspect only the current response. Lists never enter samples,
@@ -80,6 +82,14 @@ func (a *alerts) measure(ctx context.Context, s *Scheduler, c CheckSpec) reading
 	return v
 }
 
+func fieldsText(fields map[string]string) string {
+	lines := make([]string, 0, len(fields))
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		lines = append(lines, key+": "+fields[key])
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (a *alerts) cycle(ctx context.Context, s *Scheduler, root CheckSpec) {
 	first := a.measure(ctx, s, root)
 	results := map[string]reading{root.ID: first}
@@ -102,6 +112,7 @@ func (a *alerts) cycle(ctx context.Context, s *Scheduler, root CheckSpec) {
 				state.Blocked = true
 				return "", nil
 			}
+			state.Detail = fieldsText(v.sample.Fields)
 			reason := v.sample.Outcome
 			if reason == "ok" {
 				reason = ""

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"time"
@@ -100,71 +98,19 @@ func (r *runner) forward(ctx context.Context, g *generation) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", r.origin+"/api/probes/v1", bytes.NewReader(data))
+		status, err := r.post(ctx, http.MethodPost, "/api/probes/v1", data)
 		if err != nil {
 			return false, err
 		}
-		req.Header.Set("Authorization", "Bearer "+r.token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Origin", r.origin)
-		client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		resp, err := client.Do(req)
-		if err != nil {
-			return false, err
+		if status == http.StatusConflict {
+			return false, errPanelMismatch
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			return false, fmt.Errorf("panel returned HTTP %d", resp.StatusCode)
+		if status != http.StatusNoContent {
+			return false, fmt.Errorf("panel returned HTTP %d", status)
 		}
 	}
 	_, err = r.store.db.ExecContext(ctx, `UPDATE probe_history SET delivered=?`, last)
 	return count == batchLimit, err
-}
-
-type probeReceiver struct {
-	cfg                     *PanelConfig
-	token, runner, revision string
-}
-
-func (p *probeReceiver) handle(store *Store, now func() time.Time) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !tokenEqual(r.Header.Get("Authorization"), "Bearer "+p.token) {
-			writeJSONError(w, 401, "runner token required")
-			return
-		}
-		var batch probeBatch
-		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
-		d.DisallowUnknownFields()
-		if d.Decode(&batch) != nil || d.Decode(new(any)) != io.EOF || len(batch.Results) == 0 || len(batch.Results) > batchLimit {
-			writeJSONError(w, 400, "invalid result batch")
-			return
-		}
-		if batch.Runner != p.runner || batch.Revision != p.revision {
-			writeJSONError(w, 409, "runner or revision mismatch")
-			return
-		}
-		received := now().UTC()
-		var samples []Sample
-		for _, item := range batch.Results {
-			spec, ok := p.cfg.Check(item.ID)
-			if !ok || spec.runner != p.runner || spec.revision != item.Definition || !item.valid(spec, received) {
-				writeJSONError(w, 409, "unexpected probe or result")
-				return
-			}
-			samples = append(samples, Sample{
-				CheckID: spec.ID, Target: spec.Target, Revision: spec.revision, Source: spec.URL,
-				ValidFor: spec.validForDur, MeasuredAt: item.Measured, ReceivedAt: received,
-				Outcome: item.Outcome, Status: item.Status, Fields: item.Fields,
-			})
-		}
-		for _, s := range samples {
-			if _, err := store.RecordSample(r.Context(), s); err != nil {
-				writeJSONError(w, 500, "cannot record result")
-				return
-			}
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
 }
 
 func (i probeResult) valid(c CheckSpec, now time.Time) bool {
@@ -189,6 +135,8 @@ func (i probeResult) valid(c CheckSpec, now time.Time) bool {
 		return !tcp && statusAccepted(c.Statuses, i.Status)
 	case "timeout", "read_error", "disallowed_address":
 		return true
+	case "certificate_error":
+		return !tcp && i.Status == 0
 	}
 	return false
 }

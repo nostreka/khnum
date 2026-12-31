@@ -67,7 +67,7 @@ func readAlerts(path string, store *Store) (*alerts, error) {
 			return nil, err
 		}
 	}
-	if _, err = a.db.Exec(alertSchema); err != nil {
+	if err = initAlertStorage(a.db); err != nil {
 		return nil, err
 	}
 	// Wait for this run's gate before retrying or reminding a dependent.

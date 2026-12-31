@@ -55,6 +55,14 @@ func (f FeedSpec) fetch(ctx context.Context) ([]byte, string) {
 }
 
 // firstName returns the first declared name for the given keys, or the last key.
+// nameOf returns the declared name of a deployed unit, or nothing.
+func (d *DeploymentsSpec) nameOf(unit, deployment string) string {
+	if name := d.Names[unit]; name != "" {
+		return name
+	}
+	return d.Names[deployment]
+}
+
 func firstName(names map[string]string, keys ...string) string {
 	for _, key := range keys {
 		if name := names[key]; name != "" {

@@ -47,6 +47,7 @@ type CheckState struct {
 	LatestStatus            int
 	LatestOutcome           string
 	LatestFilesystem        *FilesystemUsage
+	Misses                  int // attempts in a row that got no answer
 	LastConfirmedOutcome    string
 	LastConfirmedStatus     int
 	LastConfirmedAt         time.Time
@@ -167,7 +168,7 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL + runnerListSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -175,16 +176,13 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	var hasSharedSpace bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('filesystem_measurements') WHERE name='shared_space')`).Scan(&hasSharedSpace); err != nil {
+	if err := addColumn(db, "filesystem_measurements", "shared_space", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if !hasSharedSpace {
-		if _, err := db.Exec(`ALTER TABLE filesystem_measurements ADD COLUMN shared_space TEXT NOT NULL DEFAULT ''`); err != nil {
-			db.Close()
-			return nil, err
-		}
+	if err := addColumn(db, "check_state", "misses", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if _, err := db.Exec(`UPDATE recheck_operations SET status = 'interrupted' WHERE status = 'running'`); err != nil {
 		db.Close()
@@ -193,13 +191,27 @@ func OpenStore(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// addColumn extends a table from an earlier version.
+func addColumn(db *sql.DB, table, name, definition string) error {
+	var exists bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, table, name).Scan(&exists); err != nil || exists {
+		return err
+	}
+	_, err := db.Exec("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition)
+	return err
+}
+
 func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func noAnswer(outcome string) bool {
+	return outcome == "timeout" || outcome == "read_error" || outcome == "disallowed_address"
+}
+
 func isConfirmedOutcome(outcome string) bool {
 	switch outcome {
-	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large":
+	case "ok", mountNotMounted, "gatus_failed", "unexpected_status", "unexpected_body", "body_too_large", "certificate_error":
 		return true
 	default:
 		return false
@@ -322,6 +334,12 @@ func recordSampleTx(ctx context.Context, tx *sql.Tx, sample Sample) (RecordResul
 		next.ProblemOpenedAt = existing.ProblemOpenedAt
 		next.ProblemLastSeenAt = existing.ProblemLastSeenAt
 	}
+	if noAnswer(sample.Outcome) {
+		next.Misses = 1
+		if existing != nil {
+			next.Misses += existing.Misses
+		}
+	}
 
 	if isConfirmedOutcome(sample.Outcome) {
 		next.LastConfirmedOutcome = sample.Outcome
@@ -369,7 +387,7 @@ func loadCheckStateTx(ctx context.Context, q interface {
 		SELECT check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json, misses
 		FROM check_state WHERE check_id = ?`, checkID)
 	st, err := scanCheckState(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -393,7 +411,7 @@ func scanCheckState(s interface{ Scan(...any) error }) (CheckState, error) {
 		&st.Source, &st.Revision,
 		&latestMeasured, &latestReceived, &latestValid, &st.LatestStatus, &st.LatestOutcome,
 		&st.LastConfirmedOutcome, &st.LastConfirmedStatus, &lastConfAt, &lastConfValid,
-		&probOpen, &st.ProblemOutcome, &st.ProblemStatus, &probOpened, &probLastSeen, &fields,
+		&probOpen, &st.ProblemOutcome, &st.ProblemStatus, &probOpened, &probLastSeen, &fields, &st.Misses,
 	)
 	if err != nil {
 		return CheckState{}, err
@@ -437,8 +455,8 @@ func upsertCheckStateTx(ctx context.Context, tx *sql.Tx, st CheckState) error {
 			check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json, misses
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(check_id) DO UPDATE SET
 			host=excluded.host,
 			installation=excluded.installation,
@@ -459,13 +477,14 @@ func upsertCheckStateTx(ctx context.Context, tx *sql.Tx, st CheckState) error {
 			problem_outcome=excluded.problem_outcome,
 			problem_status=excluded.problem_status,
 			problem_opened_at=excluded.problem_opened_at,
-			problem_last_seen_at=excluded.problem_last_seen_at, fields_json=excluded.fields_json`,
+			problem_last_seen_at=excluded.problem_last_seen_at, fields_json=excluded.fields_json,
+			misses=excluded.misses`,
 		st.CheckID, st.Target.Host, st.Target.Installation, st.Target.Service, st.Target.Check,
 		st.Source, st.Revision,
 		formatTime(st.LatestMeasuredAt), formatTime(st.LatestReceivedAt), formatTime(st.LatestValidUntil),
 		st.LatestStatus, st.LatestOutcome,
 		st.LastConfirmedOutcome, st.LastConfirmedStatus, formatTime(st.LastConfirmedAt), formatTime(st.LastConfirmedValidUntil),
-		probOpen, st.ProblemOutcome, st.ProblemStatus, formatTime(st.ProblemOpenedAt), formatTime(st.ProblemLastSeenAt), string(fields),
+		probOpen, st.ProblemOutcome, st.ProblemStatus, formatTime(st.ProblemOpenedAt), formatTime(st.ProblemLastSeenAt), string(fields), st.Misses,
 	)
 	return err
 }
@@ -522,7 +541,7 @@ func (s *Store) AllStates(ctx context.Context) (map[string]CheckState, error) {
 		SELECT check_id, host, installation, service, check_name, source, revision,
 			latest_measured_at, latest_received_at, latest_valid_until, latest_status, latest_outcome,
 			last_confirmed_outcome, last_confirmed_status, last_confirmed_at, last_confirmed_valid_until,
-			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json
+			problem_open, problem_outcome, problem_status, problem_opened_at, problem_last_seen_at, fields_json, misses
 		FROM check_state`)
 	if err != nil {
 		return nil, err
@@ -701,6 +720,7 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		}
 	}
 	switch {
+	case holdsThroughMiss(spec, st, now):
 	case !isConfirmedOutcome(st.LatestOutcome):
 		cv.Gap = strPtr("unreachable")
 	case st.LatestMeasuredAt.After(now):
@@ -709,6 +729,25 @@ func viewCheck(spec CheckSpec, st CheckState, found bool, now time.Time) *CheckV
 		cv.Gap = strPtr("stale")
 	}
 	return cv
+}
+
+// holdsThroughMiss reports whether a runner's last certain result still counts
+// although a newer attempt got no answer. A single lost connection, such as a
+// proxy reload, is no outage. The result stops counting when its validity ends.
+func holdsThroughMiss(spec CheckSpec, st CheckState, now time.Time) bool {
+	return spec.runner != "" && noAnswer(st.LatestOutcome) &&
+		!st.LatestMeasuredAt.After(now) && !st.LastConfirmedAt.IsZero() && now.Before(st.LastConfirmedValidUntil)
+}
+
+// views describes every configured check at time now.
+func (c *PanelConfig) views(states map[string]CheckState, now time.Time) map[string]*CheckView {
+	views := make(map[string]*CheckView, len(c.Checks))
+	for _, spec := range c.Checks {
+		st, found := states[spec.ID]
+		views[spec.ID] = viewCheck(spec, st, found, now)
+	}
+	c.explainExpected(views, now)
+	return views
 }
 
 // EvaluateScope computes the honest health verdict for a scope at time `now`.
@@ -739,12 +778,7 @@ func EvaluateScope(cfg *PanelConfig, scopeID string, states map[string]CheckStat
 	}
 
 	// Dependencies can lead outside the scope, so every check gets a view.
-	views := make(map[string]*CheckView, len(cfg.Checks))
-	for _, spec := range cfg.Checks {
-		st, found := states[spec.ID]
-		views[spec.ID] = viewCheck(spec, st, found, now)
-	}
-	cfg.explainExpected(views, now)
+	views := cfg.views(states, now)
 
 	counts := &overview.Counts
 	for _, cid := range scope.Checks {

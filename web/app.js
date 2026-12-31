@@ -278,7 +278,7 @@
       badges.push(makeBadge("unreachable", ch.mount ? t("Not measured", "Brak pomiaru") : t("Unreachable", "Brak odpowiedzi")));
     } else if (ch.gap === "never_observed") {
       badges.push(makeBadge("none", t("Never observed", "Brak pomiaru")));
-    } else if (!ch.problem && ch.latest && ch.latest.outcome === "ok") {
+    } else if (!ch.problem && ch.latest) {
       badges.push(makeBadge("ok", ch.mount ? t("Measured", "Zmierzone") : t("OK", "Działa")));
     }
     return badges;
@@ -298,6 +298,8 @@
         return t("No answer in time", "Nie odpowiada na czas");
       case "disallowed_address":
         return t("The target address is not allowed", "Adres celu jest niedozwolony");
+      case "certificate_error":
+        return t("The certificate is not valid", "Certyfikat jest nieprawidłowy");
       case "read_error":
         return t("Could not read from the source", "Nie udało się odczytać źródła");
       case "not_mounted":
@@ -1784,7 +1786,7 @@
   function opResult(op) {
     if (op.status === "running") return { kind: "stale", text: t("Checking…", "Sprawdzam…") };
     if (op.status === "interrupted") return { kind: "none", text: t("Interrupted", "Przerwane") };
-    const kind = op.outcome === "ok" ? "ok" : ["unexpected_status", "unexpected_body", "body_too_large"].includes(op.outcome) ? "problem" : "unreachable";
+    const kind = op.outcome === "ok" ? "ok" : ["unexpected_status", "unexpected_body", "body_too_large", "certificate_error"].includes(op.outcome) ? "problem" : "unreachable";
     return { kind, text: explainOutcome(op.outcome, op.http_status) };
   }
 
