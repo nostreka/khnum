@@ -51,6 +51,8 @@ type alerts struct {
 	retryDelay time.Duration
 }
 
+const recovered = "recovered"
+
 const alertSchema = `
 CREATE TABLE IF NOT EXISTS alert_state (rule TEXT PRIMARY KEY, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alert_queue (
@@ -180,7 +182,7 @@ func (s *alertState) observe(r alertRule, at time.Time, reason string) string {
 		if s.Open && s.Good >= r.Successes {
 			s.Open = false
 			if r.Resolve {
-				return "recovered"
+				return recovered
 			}
 		}
 	}
@@ -241,7 +243,7 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	}
 	subject := fmt.Sprintf("Khnum: %s (%s)", r.ID, kind)
 	if a.Email != nil {
-		if err = a.send(ctx, *a.Email, subject, r.message(subject, at, detail)); err != nil {
+		if err = a.send(ctx, *a.Email, subject, r.message(kind, subject, at, detail)); err != nil {
 			a.retryDelay = min(30*time.Minute, max(time.Minute, 2*a.retryDelay))
 			a.retryAt = a.now().Add(a.retryDelay)
 			return fmt.Errorf("retry mail in %s: %w", a.retryDelay, err)
@@ -254,12 +256,12 @@ func (a *alerts) tick(ctx context.Context, r alertRule) error {
 	return a.ack(context.WithoutCancel(ctx), key, id)
 }
 
-func (r alertRule) message(subject, at, detail string) string {
+func (r alertRule) message(kind, subject, at, detail string) string {
 	body := subject + "\n" + at + "\n"
 	if detail != "" {
 		body += "\n" + detail + "\n"
 	}
-	if r.Description != "" {
+	if r.Description != "" && kind != recovered {
 		body += "\n" + r.Description + "\n"
 	}
 	return body
