@@ -1,0 +1,157 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Only the active, trusted policy can constrain a plan. The declaration
+// cannot supply these settings, even when proposing a policy change.
+type hostPolicy struct {
+	Machine         string `yaml:"machine"`
+	RequireApproval bool   `yaml:"require_approval"`
+	RequireWindow   bool   `yaml:"require_window"`
+}
+
+func readPolicy(path, host string) (hostPolicy, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return hostPolicy{}, err
+	}
+	defer f.Close()
+	d := yaml.NewDecoder(f)
+	d.KnownFields(true)
+	var policy hostPolicy
+	if err := d.Decode(&policy); err != nil {
+		return hostPolicy{}, err
+	}
+	if policy.Machine != host || d.Decode(new(any)) != io.EOF {
+		return hostPolicy{}, fmt.Errorf("expected one active policy for %q", host)
+	}
+	return policy, nil
+}
+
+func (h hostPolicy) settings() string {
+	return fmt.Sprintf("require_approval=%t require_window=%t", h.RequireApproval, h.RequireWindow)
+}
+
+func (p *machinePlan) comparePolicy(active, proposed hostPolicy, path string) {
+	if active == proposed {
+		return
+	}
+	risk := "routine"
+	if active.RequireApproval && !proposed.RequireApproval || active.RequireWindow && !proposed.RequireWindow {
+		risk = "policy_change"
+	}
+	r := declaredRole{name: "host_policy", location: path}
+	p.compare(r, "execution policy", active.settings(), proposed.settings(), "change requirements for future operations", risk)
+	p.Policy = append(p.Policy, p.scope(active, r.name).evaluate())
+}
+
+type scopePolicy struct {
+	Role     string   `json:"role"`
+	Risk     string   `json:"risk"`
+	Approval bool     `json:"requires_approval"`
+	Window   bool     `json:"requires_window"`
+	Blocked  []string `json:"blocked_by,omitempty"`
+}
+
+// The current roles activate resources together. Keep the inputs used
+// to evaluate a role together for re-evaluation after a merge.
+type changeScope struct {
+	Machine string
+	Policy  hostPolicy
+	Role    string
+	Actions []difference
+	Targets []observedTarget
+}
+
+func (p machinePlan) scope(policy hostPolicy, role string) changeScope {
+	s := changeScope{Machine: p.Machine, Policy: policy, Role: role}
+	for _, a := range p.Changes {
+		if a.Role == role {
+			a.Location = "" // diagnostics, not the effect of an action
+			s.Actions = append(s.Actions, a)
+		}
+	}
+	for _, t := range p.Observe {
+		if t.Role == role {
+			s.Targets = append(s.Targets, t)
+		}
+	}
+	return s
+}
+
+func (s changeScope) evaluate() scopePolicy {
+	d := scopePolicy{Role: s.Role, Risk: "routine", Approval: s.Policy.RequireApproval, Window: s.Policy.RequireWindow}
+	for _, a := range s.Actions {
+		switch a.Risk {
+		case "routine":
+		case "disruptive":
+			d.Window = true
+			if d.Risk == "routine" {
+				d.Risk = "disruptive"
+			}
+		case "destructive", "new_cost", "access_loss", "policy_change":
+			d.Approval = true
+			if d.Risk != "unknown" {
+				d.Risk = "high"
+			}
+		default:
+			d.Risk = "unknown"
+			d.Blocked = append(d.Blocked, a.Resource+": unknown effect")
+		}
+	}
+	for _, t := range s.Targets {
+		switch t.Decision {
+		case "create", "update", "unchanged":
+		default:
+			d.Blocked = append(d.Blocked, t.Target+": "+t.Decision)
+		}
+	}
+	return d
+}
+
+// Supplied by the trusted operation owner, never by the proposed change.
+// Operation identifies one attempt. Conditions include any material facts
+// outside the observed targets. Permissions reflect current authorization.
+type operationContext struct {
+	Operation, Installation, TargetID, Actor, Permissions, Conditions string
+}
+
+type planApproval struct {
+	Context     operationContext
+	Revision    string
+	ScopeDigest string
+	From, Until time.Time
+	ApplyNow    bool
+}
+
+func (s changeScope) fingerprint() string {
+	data, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	} // only strings, booleans and slices
+	return digest(string(data))
+}
+
+// Revision is retained for audit only. Recompute the scope and check access
+// again at start. The execution layer owns atomic consumption of the attempt.
+func (s changeScope) permits(ctx operationContext, authorized, inWindow bool, now time.Time, approval *planApproval) bool {
+	d := s.evaluate()
+	if !authorized || len(s.Actions) == 0 || len(d.Blocked) > 0 || s.Policy.Machine == "" || s.Machine != s.Policy.Machine ||
+		ctx.Operation == "" || ctx.Installation == "" || ctx.TargetID == "" || ctx.Actor == "" || ctx.Permissions == "" {
+		return false
+	}
+	if approval == nil {
+		return !d.Approval && (!d.Window || inWindow)
+	}
+	return approval.Revision != "" && approval.Context == ctx && approval.ScopeDigest == s.fingerprint() &&
+		!approval.From.IsZero() && !now.Before(approval.From) && now.Before(approval.Until) &&
+		(!d.Window || inWindow || approval.ApplyNow)
+}

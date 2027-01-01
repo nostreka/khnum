@@ -326,6 +326,6 @@ func (s *DeclarationSpec) live(roles []declaredRole, machine string) ([]observed
 			return nil, err
 		}
 	}
-	p.read(roles)
+	p.read(roles, hostPolicy{Machine: host})
 	return p.Observe, nil
 }
