@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,20 +93,98 @@ func TestPlanValidatesBeforeReading(t *testing.T) {
 	}
 }
 
-func TestWritableDiskProbeSkipsHTTP(t *testing.T) {
+func TestUnsafeDiskProbeSkipsHTTP(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "probe")
-	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0777); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(path, []byte("test"), 0600))
+	must(t, os.Chmod(path, 0777))
 	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unsafe probe activated") }))
 	defer s.Close()
 	var p machinePlan
-	allowed := p.checkDiskProbe(declaredRole{name: "disk_health"}, path)
-	p.probe(s.URL, allowed)
-	if allowed || len(p.Changes) != 1 || !strings.HasSuffix(p.Changes[0].Actual, " 0777") || p.Changes[0].Desired != "0:0 0755" || len(p.Missing) != 1 {
+	p.fileMode(declaredRole{name: "disk_health"}, path, "test", 0755, "use", "routine")
+	p.askDisks(s.URL, safeProbe(path))
+	if len(p.Changes) != 1 || !strings.HasSuffix(p.Changes[0].Actual, " 0777") || p.Changes[0].Desired != "0:0 0755" || len(p.Missing) != 1 {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestDiskAnswerIsNotDrift(t *testing.T) {
+	for _, tc := range []struct {
+		body              string
+		problems, missing int
+	}{
+		{`{"raid":"ok","smart":"ok"}`, 0, 0},
+		{`{"raid":"md0 degraded","smart":"ok"}`, 1, 0},
+		{`{"smart":"ok"}`, 0, 0},
+		{`{}`, 0, 1},
+		{`<html>`, 0, 1},
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(tc.body)) }))
+		var p machinePlan
+		p.askDisks(s.URL, true)
+		s.Close()
+		if len(p.Problems) != tc.problems || len(p.Missing) != tc.missing || len(p.Changes) != 0 {
+			t.Errorf("%s: %+v", tc.body, p)
+		}
+	}
+}
+
+// Only the kernel paths and smartctl are replaced. The rest is the installed program.
+func TestDiskProbe(t *testing.T) {
+	dir := t.TempDir()
+	member := func(array, degraded, state string) {
+		md := filepath.Join(dir, array, "md")
+		must(t, os.MkdirAll(filepath.Join(md, "dev-a"), 0o755))
+		for name, value := range map[string]string{"array_state": "clean", "level": "raid1", "degraded": degraded, "dev-a/state": state} {
+			must(t, os.WriteFile(filepath.Join(md, name), []byte(value+"\n"), 0o644))
+		}
+	}
+	member("md0", "0", "in_sync")
+	member("md1", "1", "in_sync")
+	member("md2", "0", "faulty")
+	smartctl := filepath.Join(dir, "smartctl")
+	must(t, os.WriteFile(smartctl, []byte(`#!/bin/sh
+case "$4" in
+/dev/sda) echo '{"smart_status":{"passed":true},"ata_smart_attributes":{"table":[{"id":197,"raw":{"value":0}}]}}' ;;
+/dev/sdb) echo '{"smart_status":{"passed":true},"ata_smart_attributes":{"table":[{"id":197,"raw":{"value":2}}]}}' ;;
+/dev/nvme0n1) echo '{"smart_status":{"passed":true},"nvme_smart_health_information_log":{"critical_warning":0,"media_errors":0,"percentage_used":95}}' ;;
+/dev/nvme1n1) echo '{"smart_status":{"passed":false}}' ;;
+esac
+`), 0o755))
+	script := filepath.Join(dir, "probe.py")
+	source := strings.NewReplacer(`"/sys/block"`, `"`+dir+`"`, "/usr/sbin/smartctl", smartctl).Replace(diskProbe)
+	must(t, os.WriteFile(script, []byte(source), 0o644))
+	config := filepath.Join(dir, "config.json")
+	for _, tc := range []struct{ method, config, want string }{
+		{"GET", `{"arrays":["md0"],"drives":["/dev/sda"]}`, `{"raid": "ok", "smart": "ok"}`},
+		{"GET", `{"arrays":["md0","md1","md2","md3"],"drives":[]}`, `{"raid": "md1 degraded, md2 faulty member, md3 missing"}`},
+		{"GET", `{"arrays":[],"drives":["/dev/sdb","/dev/nvme0n1","/dev/nvme1n1","/dev/sdc"]}`,
+			`{"smart": "sdb 2 pending sectors, nvme0n1 95% worn, nvme1n1 failing, sdc unreadable"}`},
+		{"HEAD", `{"arrays":["md1"],"drives":[]}`, ""},
+	} {
+		must(t, os.WriteFile(config, []byte(tc.config), 0o644))
+		cmd := exec.Command("python3", "-I", script, config)
+		cmd.Stdin = strings.NewReader(tc.method + " / HTTP/1.1\r\nHost: lab\r\n\r\n")
+		out, err := cmd.Output()
+		must(t, err)
+		head, body, _ := strings.Cut(string(out), "\r\n\r\n")
+		if !strings.HasPrefix(head, "HTTP/1.1 200 OK\r\n") || strings.TrimSpace(body) != tc.want {
+			t.Errorf("%s: %q", tc.config, out)
+		}
+	}
+}
+
+func TestSimulatedInstall(t *testing.T) {
+	const alone = "Reading package lists...\nInst smartmontools (7.4-2build1 Ubuntu:24.04/noble [amd64])\nConf smartmontools (7.4-2build1 Ubuntu:24.04/noble [amd64])\n"
+	for _, tc := range []struct{ out, version, others string }{
+		{alone, "7.4-2build1", ""},
+		{"Inst libc6 [2.39-0ubuntu8] (2.39-0ubuntu9 Ubuntu:24.04/noble [amd64])\n" + alone, "7.4-2build1", "libc6"},
+		{"Remv monitor [1.0]\n" + alone, "7.4-2build1", "monitor"},
+		{"Conf broken (1.0 local [all])\n" + alone, "7.4-2build1", "broken"},
+		{"0 upgraded, 0 newly installed\n", "", ""},
+	} {
+		version, others := simulatedInstall(tc.out, "smartmontools")
+		if version != tc.version || strings.Join(others, " ") != tc.others {
+			t.Errorf("%q: %q %q", tc.out, version, others)
+		}
 	}
 }

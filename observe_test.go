@@ -116,3 +116,27 @@ func TestReadBasis(t *testing.T) {
 		}
 	}
 }
+
+func TestObserveInterruptedActivation(t *testing.T) {
+	r := declaredRole{name: "disk_health", resources: builtInResources["disk_health"]}
+	const unit, file, active = "unit khnum-disk-health.socket", unitDir + "khnum-disk-health.socket", "loaded current enabled active"
+	written := basisEntry{Machine: "lab", Role: r.name, Target: file, Applied: "content"}
+	activated := basisEntry{Machine: "lab", Role: r.name, Target: unit, Applied: active}
+	for _, tc := range []struct {
+		basis planBasis
+		live  string
+		want  string
+	}{
+		{nil, "loaded current disabled inactive", "adoption_required"},
+		{planBasis{written}, "loaded current disabled inactive", "update"},
+		{planBasis{written, activated}, "loaded stale enabled active", "update"},
+		{planBasis{written, activated}, "loaded current disabled active", "drift"},
+		{planBasis{activated}, "loaded stale enabled active", "drift"},
+	} {
+		p := machinePlan{Machine: "lab", basis: tc.basis}
+		p.observe(r, unit, tc.live, active)
+		if got := p.Observe[0].Decision; got != tc.want {
+			t.Errorf("%+v: got %s, want %s", tc, got, tc.want)
+		}
+	}
+}

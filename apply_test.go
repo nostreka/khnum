@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,7 +54,7 @@ func TestAttemptWritesOnce(t *testing.T) {
 		if s.begin(&a) == nil {
 			t.Fatal("ID used twice")
 		}
-		must(t, s.finish(&a, s.write(&a, content)))
+		must(t, s.finish(&a, s.write(&a, content, 0o644)))
 		if a.Effect != "written" || a.Reason != "" {
 			t.Fatal(a)
 		}
@@ -135,7 +137,7 @@ func TestFinishedAttemptWhileAnotherRuns(t *testing.T) {
 		done <- result{got, err}
 	}()
 	time.Sleep(200 * time.Millisecond)
-	must(t, s.finish(&a, s.write(&a, "one")))
+	must(t, s.finish(&a, s.write(&a, "one", 0o644)))
 	b := next("op-b", "two")
 	must(t, s.begin(&b))
 	if r := <-done; r.err != nil || r.a.State != "finished" || r.a.Effect != "written" {
@@ -159,10 +161,10 @@ func TestInterruptedAttempt(t *testing.T) {
 			must(t, s.record(a, "writing", 0))
 		}},
 		{"after the file changed", "written", func(t *testing.T, s *targetState, a *attempt) {
-			must(t, s.write(a, "new"))
+			must(t, s.write(a, "new", 0o644))
 		}},
 		{"edited after the file changed", "unknown", func(t *testing.T, s *targetState, a *attempt) {
-			must(t, s.write(a, "new"))
+			must(t, s.write(a, "new", 0o644))
 			must(t, os.WriteFile(a.Target, []byte("edit"), 0o644))
 		}},
 		{"before the file changed, same content from elsewhere", "unknown", func(t *testing.T, s *targetState, a *attempt) {
@@ -218,7 +220,7 @@ func TestUnreadableEffectStaysOpen(t *testing.T) {
 	s, next := lab(t)
 	a := next("op", "new")
 	must(t, s.begin(&a))
-	must(t, s.write(&a, "new"))
+	must(t, s.write(&a, "new", 0o644))
 	must(t, os.Remove(a.Target))
 	must(t, os.Symlink("elsewhere", a.Target))
 	s.close()
@@ -240,7 +242,7 @@ func TestEditBeforeReplacement(t *testing.T) {
 		}
 		must(t, s.begin(&a))
 		must(t, os.WriteFile(a.Target, []byte("edit"), 0o644))
-		must(t, s.finish(&a, s.write(&a, "new")))
+		must(t, s.finish(&a, s.write(&a, "new", 0o644)))
 		data, err := os.ReadFile(a.Target)
 		if err != nil || string(data) != "edit" || a.Effect != "not_written" || a.Reason == "" {
 			t.Fatal(string(data), a, err)
@@ -252,8 +254,9 @@ func TestAuthorizeAcceptedScope(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	policy := hostPolicy{Machine: "lab"}
 	plan := func(installation, risk string) *machinePlan {
-		p := &machinePlan{Machine: "lab", Installation: installation}
-		p.file(declaredRole{name: "test_file"}, path, "new", "affect no service", risk)
+		r := declaredRole{name: "test_file", resources: []roleResource{{"file", path}}}
+		p := &machinePlan{Machine: "lab", Installation: installation, roles: []declaredRole{r}}
+		p.file(r, path, "new", "affect no service", risk)
 		return p
 	}
 	accepted := plan("one", "routine").scope(policy, "test_file").fingerprint()
@@ -282,6 +285,93 @@ func TestAuthorizeAcceptedScope(t *testing.T) {
 	if try(plan("one", "routine"), policy, accepted) == nil {
 		t.Error("edit after acceptance")
 	}
+}
+
+// A role with two files, one of them in a directory that does not exist yet.
+func TestStepsStopAndContinue(t *testing.T) {
+	s, _ := lab(t)
+	first, second := filepath.Join(s.dir, "first"), filepath.Join(s.dir, "new", "second")
+	r := declaredRole{name: "test_file", resources: []roleResource{{"file", first}, {"file", second}}}
+	policy := hostPolicy{Machine: "lab"}
+	start := func(id string) (*machinePlan, attempt) {
+		t.Helper()
+		basis, err := readBasis(s.basisPath(), "lab")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		p := &machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}, basis: basis}
+		p.file(r, first, "one", "use", "routine")
+		p.file(r, second, "two", "use", "routine")
+		// Expect the ownership that this test process can produce.
+		info, err := os.Stat(s.dir)
+		must(t, err)
+		owner := strings.Fields(fileAttributes(info))[0]
+		for i := range p.Observe {
+			p.Observe[i].Desired = strings.Replace(p.Observe[i].Desired, "0:0", owner, 1)
+		}
+		a := attempt{ID: id, Actor: "operator"}
+		must(t, p.authorize(policy, r.name, p.scope(policy, r.name).fingerprint(), &a))
+		must(t, s.begin(&a))
+		return p, a
+	}
+
+	p, a := start("op-1")
+	must(t, os.Mkdir(filepath.Dir(second), 0o755))
+	must(t, os.WriteFile(second, []byte("somebody else's"), 0o644))
+	must(t, s.run(p, &a))
+	if a.Effect != "partial" || !slices.Equal(a.Done, []string{first}) || !slices.Equal(a.Left, []string{second}) {
+		t.Fatal(a)
+	}
+	if data, _ := os.ReadFile(second); string(data) != "somebody else's" {
+		t.Fatal("overwrote a foreign file")
+	}
+	must(t, os.RemoveAll(filepath.Dir(second)))
+
+	// Killed after the first of the two steps of another attempt is journaled.
+	p, a = start("op-2")
+	before := inode(first)
+	if !slices.Equal(a.Left, []string{second}) {
+		t.Fatal("repeats a finished step", a.Left)
+	}
+	must(t, s.step(p, &a))
+	s.close()
+	got, err := inspectAttempt(s.dir, "op-2")
+	must(t, err)
+	if got.Effect != "written" || len(got.Left) != 0 || inode(first) != before {
+		t.Fatal(got)
+	}
+	if info, err := os.Stat(filepath.Dir(second)); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatal(info, err)
+	}
+}
+
+// The child keeps the target locked after the attempt itself is gone.
+func TestCommandKeepsLock(t *testing.T) {
+	s, next := lab(t)
+	a := next("op", "one")
+	release := filepath.Join(s.dir, "release")
+	done := make(chan error)
+	go func() {
+		done <- s.command(&a, "/bin/sh", "-c", "echo started; while ! test -e "+release+"; do sleep 0.05; done; exit 3")
+	}()
+	log := filepath.Join(s.dir, "attempts", "op.log")
+	for range 100 {
+		if data, _ := os.ReadFile(log); len(data) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.close()
+	if _, err := lockTarget(s.dir); !errors.Is(err, errTargetBusy) {
+		t.Error("unlocked while the command runs", err)
+	}
+	must(t, os.WriteFile(release, nil, 0o600))
+	if err := <-done; err == nil || !strings.Contains(err.Error(), log) {
+		t.Error(err)
+	}
+	again, err := lockTarget(s.dir)
+	must(t, err)
+	again.close()
 }
 
 func TestInstallationID(t *testing.T) {

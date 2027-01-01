@@ -13,16 +13,23 @@ import (
 
 type machinePlan struct {
 	basis        planBasis
-	files        map[string]string // desired content by path
-	Installation string            `json:"installation"`
-	skipHTTP     bool              // leave out requests to declared listeners
-	Policy       []scopePolicy     `json:"policy"`
-	Observe      []observedTarget  `json:"observe"`
-	Machine      string            `json:"machine"`
-	Evidence     []observation     `json:"evidence"`
-	Changes      []difference      `json:"changes"`
-	Missing      []string          `json:"missing_checks"`
-	Problems     []string          `json:"problems"`
+	roles        []declaredRole
+	files        map[string]plannedFile // by path
+	packages     map[string]string      // exact version to install, by name
+	Installation string                 `json:"installation"`
+	skipHTTP     bool                   // leave out requests to declared listeners
+	Policy       []scopePolicy          `json:"policy"`
+	Observe      []observedTarget       `json:"observe"`
+	Machine      string                 `json:"machine"`
+	Evidence     []observation          `json:"evidence"`
+	Changes      []difference           `json:"changes"`
+	Missing      []string               `json:"missing_checks"`
+	Problems     []string               `json:"problems"`
+}
+
+type plannedFile struct {
+	content string
+	mode    os.FileMode
 }
 
 type observation struct {
@@ -155,13 +162,14 @@ func (p *machinePlan) read(roles []declaredRole, policy hostPolicy) bool {
 	allowProbes := true
 	for _, r := range roles {
 		if r.machine == p.Machine && r.name == "disk_health" {
-			allowProbes = p.checkDiskProbe(r, diskProbePath)
+			allowProbes = safeProbe(diskProbePath)
 		}
 	}
 	found := false
 	for _, r := range roles {
 		if r.machine == p.Machine {
 			found = true
+			p.roles = append(p.roles, r)
 			p.inspect(r, allowProbes)
 			scope := p.scope(policy, r.name)
 			if len(scope.Actions) > 0 {

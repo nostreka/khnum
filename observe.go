@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -78,11 +79,11 @@ func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
 		x.Decision = "unknown"
 	case !known && live == "absent":
 		x.Decision = "create"
-	case !known:
+	case !known && !p.providedUnit(r, target):
 		x.Decision = "adoption_required"
 	case e.Adopt != "" && live != e.Adopt:
 		x.Decision = "adoption_mismatch"
-	case e.Applied != "" && live != e.Applied:
+	case e.Applied != "" && live != e.Applied && !(p.providedUnit(r, target) && live == strings.Replace(e.Applied, "loaded current", "loaded stale", 1)):
 		x.Decision = "drift"
 	case live == desired:
 		x.Decision = "unchanged"
@@ -90,6 +91,18 @@ func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
 		x.Decision = "update"
 	}
 	p.Observe = append(p.Observe, x)
+}
+
+// An attempt can stop after writing a unit file and before activating the unit.
+// systemd may load the new file by itself, which leaves the unit without a
+// basis, or keep an older definition. The file has its own drift check.
+func (p *machinePlan) providedUnit(r declaredRole, target string) bool {
+	name, ok := strings.CutPrefix(target, "unit ")
+	if !ok || !r.providesUnit(name) {
+		return false
+	}
+	i := p.basis.index(unitDir + name)
+	return i >= 0 && p.basis[i].Role == r.name && p.basis[i].Applied != ""
 }
 
 func (p *machinePlan) observation(target string) observedTarget {

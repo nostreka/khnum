@@ -110,15 +110,23 @@ admin responses stay out of the report. An unreadable file goes into
   The planner compares `/etc/caddy/Caddyfile` and independently compares
   `caddy adapt` of the declaration with the live JSON at `127.0.0.1:2019/config/`.
   A disabled admin API leaves that check unresolved.
-- Disk health expects `smartmontools`, an executable at
+- Disk health expects `smartmontools`, the probe supplied by Khnum at
   `/usr/local/libexec/khnum-disk-health`, a JSON device list and a systemd
-  socket on `127.0.0.1:9000` with a per-connection service. A Caddy listener
-  cannot claim this address or a wildcard on that port on the same host.
-  The address is valid as an upstream. Since socket activation runs the probe
-  as root, the planner expects a regular file owned by root:root with mode
-  0755. If that check fails, it skips both direct and proxied HEAD requests,
+  socket on `127.0.0.1:9000` with a per-connection service. The probe needs
+  Python 3. A Caddy listener cannot claim this address or a wildcard on that
+  port on the same host. The address is valid as an upstream. Since socket
+  activation runs the probe as root, the planner expects a regular file owned
+  by root:root with mode 0755 in a directory that only root can change. If that
+  check fails, it skips the request to the probe and proxied HEAD requests,
   including routes that may still use an older upstream.
-- HTTP checks send `HEAD /` to loopback listeners only, without redirects
+- The probe answers `GET /` with `raid` and `smart`. Each is `ok` or names
+  every affected device, such as `md0 degraded`. Anything else than `ok`
+  appears under `problems` and never under `changes`, because installing the
+  probe again cannot repair a drive.
+- The plan asks APT to simulate the `smartmontools` install. It is routine only
+  if APT would install that one package and change no other. The package starts
+  its `smartd` service. If APT cannot resolve it, run `apt-get update` first.
+- Other HTTP checks send `HEAD /` to loopback listeners only, without redirects
   or proxies. Use endpoints safe to probe. A non-2xx response appears under
   `problems` independently of configuration changes. Other addresses and
   failed requests leave missing checks.
@@ -132,9 +140,7 @@ one of those lists is nonempty. Exit 2 indicates a usage or input error.
 Only `create` and `update` pass this check. The exit code describes the
 comparison and never grants permission to apply. File contents, owner, group
 and mode form one target. The running Caddy configuration is tracked separately
-so a successful file write cannot certify a failed reload. The disk executable
-has no declared content digest yet, so its replacement remains `unknown` even
-when its permissions look correct.
+so a successful file write cannot certify a failed reload.
 
 Use `./khnum plan --basis STATE.json FILE` to supply a trusted local list of
 last verified values. For example, after verifying the installed package:
@@ -187,10 +193,10 @@ does not issue approvals or schedule work.
 
 #### Apply one accepted change
 
-`khnum apply` runs as root on the machine it changes. It currently replaces a
-single file when the change needs no approval or window. Of the built-in roles
-only `test_file` qualifies. It owns `/var/lib/khnum/test-file` and affects no
-service, so you can try the whole path with a declaration such as
+`khnum apply` runs as root on the machine it changes. It accepts a role whose
+changes need no approval or window. `disk_health` qualifies unless the definition
+of its existing socket changes. `test_file` owns `/var/lib/khnum/test-file` and
+affects no service, so you can try the whole path with a declaration such as
 
 ```yaml
 version: 1
@@ -215,6 +221,15 @@ After the first successful change, plan with
 only after reading the written file back. To adopt an existing file, add its
 `adopt` entry there. Pass the same `--policy` to both commands.
 
+A role with several resources is applied in order: package, files with their
+missing directories, then systemd units. Each step is read back and recorded
+before the next one begins. Repairing permissions replaces only that file and
+reloads systemd if it is a unit file. It does not restart the socket. Changed
+permissions count as `drift`, so put the reported `live` value under `adopt`
+first. After `disk_health` is in place, apply asks the probe and reports the
+answer in `checks` and `problems`. A failing drive or a missing answer there
+does not change `effect` or the exit code.
+
 - The digest covers the installation from `/etc/machine-id`, the policy, the
   planned actions and the observed state. A local edit after the review, or
   another installation under the same hostname, changes it and apply refuses.
@@ -229,19 +244,31 @@ only after reading the written file back. To adopt an existing file, add its
 | `state` | `effect` | Meaning |
 | --- | --- | --- |
 | `running` | | The process is still working |
-| `finished` | `written` | The file Khnum prepared is in place with the desired content, owner and mode |
-| `finished` | `not_written` | The write never began, or the file still has its earlier value |
-| `finished` | `unknown` | The file has another value, or somebody else may have put the same content there. Inspect it before planning again |
+| `finished` | `written` | Every step is in place and was read back. A file is the one Khnum prepared |
+| `finished` | `not_written` | Nothing was changed, or the target still has its earlier value |
+| `finished` | `partial` | The steps in `done` are in place, those in `left` are not. Plan again to continue |
+| `finished` | `unknown` | `target` has another value, or somebody else may have put the same content there. Inspect it before planning again |
 | `not_found` | | No write began under this ID. A delayed request may still arrive |
 
-If the process is gone, `khnum attempt` reads the file and records the effect.
-It never writes the file again. Until that is done, apply refuses every new
+`reason` explains a failed step. Output of APT and systemd is kept in
+`/var/lib/khnum/attempts/ID.log`. A package install that outlives a killed
+apply keeps the lock until it ends.
+
+If the process is gone, `khnum attempt` reads the target and records the effect.
+It never repeats the change. Until that is done, apply refuses every new
 attempt on the machine. An ID works once. `attempt` and a completed `apply`
 exit 0 only for `written`. A refused apply exits 1 and explains why on stderr.
 
 [examples/apply-vm.sh](examples/apply-vm.sh) cuts SSH and kills the process
-before and after the write in a disposable guest. It needs the same tools and
-image as the planner check below.
+before and after the write in a disposable guest.
+[examples/disk-health-vm.sh](examples/disk-health-vm.sh) installs `disk_health`
+on a clean guest, repairs permissions, degrades an array and kills apply during
+the package install. Both need the same tools and image as the planner check
+below. The second one also takes the `smartmontools` package from Ubuntu 24.04:
+
+```sh
+bash examples/disk-health-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb
+```
 
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
 and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official
