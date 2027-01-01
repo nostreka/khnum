@@ -87,6 +87,7 @@
     openUpdates: new Set(),
     openBackups: new Set(),
     awaitedRecheck: "",
+    runMachines: new Map(), // chosen for the next check of an operation
     lastSignature: "",
     lastSuccessAt: 0,
     serverOffsetMs: 0,
@@ -523,6 +524,7 @@
     $("operations").hidden = true;
     $("operations-list").replaceChildren();
     clearTimeout(operations.timer);
+    clearRuns();
     Object.assign(operations, { view: null, missing: false, failed: false, at: 0, signature: "" });
     els.browse.hidden = true;
     els.browseList.replaceChildren();
@@ -1256,6 +1258,170 @@
     return line;
   }
 
+  // Checks requested from here. They go on without this page, so opening it
+  // again shows the same ones.
+  const RUNS_EVERY_MS = 2000;
+  const runs = { list: [], signature: "", timer: null, sending: "", notice: null };
+  const runKey = (operation, mode) => `${operation} ${mode}`;
+
+  function clearRuns() {
+    clearTimeout(runs.timer);
+    Object.assign(runs, { list: [], signature: "", sending: "", notice: null });
+  }
+
+  function redrawRuns() {
+    if (state.data && operationsShown()) keepFocus(renderOperations);
+  }
+
+  async function fetchRuns() {
+    clearTimeout(runs.timer);
+    if (!state.authenticated || !operationsShown()) return;
+    try {
+      const res = await fetch("/api/operations/runs", { credentials: "same-origin", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+      if (!res.ok) return;
+      runs.list = (await res.json()).runs;
+      const signature = JSON.stringify(runs.list);
+      if (signature !== runs.signature) redrawRuns();
+      runs.signature = signature;
+    } catch {
+      // The next poll tries again. Khnum follows the check meanwhile.
+    } finally {
+      clearTimeout(runs.timer);
+      if (runs.list.some((r) => r.active)) runs.timer = setTimeout(fetchRuns, RUNS_EVERY_MS);
+    }
+  }
+
+  async function requestRun(o, step, machine, revision) {
+    const key = runKey(o.name, step.mode);
+    if (runs.sending) return;
+    runs.sending = key;
+    runs.notice = null;
+    redrawRuns();
+    try {
+      const res = await fetch("/api/operations/runs", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ revision, operation: o.name, mode: step.mode, machine }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+      if (res.status === 409) operations.at = 0; // show the new catalog at once
+      if (!res.ok) {
+        runs.notice = { key, text: {
+          403: t("You may not start this check.", "Nie masz prawa zlecić tej kontroli."),
+          409: t("The catalog has changed or is out of date. Nothing was started. Look at the scope and try again.", "Katalog się zmienił albo jest nieaktualny. Nic nie ruszyło. Sprawdź zakres i spróbuj ponownie."),
+          429: t("Too many checks are running. Nothing was started.", "Trwa już za dużo kontroli. Nic nie ruszyło."),
+        }[res.status] || t("Khnum could not start the check.", "Khnum nie mógł zlecić kontroli.") };
+      }
+    } catch {
+      runs.notice = { key, text: t("The connection broke. If the check was started, it appears here once Khnum answers.", "Połączenie się zerwało. Jeśli kontrola ruszyła, pojawi się tutaj, gdy Khnum odpowie.") };
+    } finally {
+      runs.sending = "";
+    }
+    redrawRuns();
+    fetchRuns();
+    fetchOperations();
+  }
+
+  function runText(run) {
+    const nothing = t("Nothing ran: ", "Nic nie ruszyło: ");
+    const lost = run.error && run.error !== "busy";
+    switch (run.status) {
+      case "requested":
+        if (run.error === "busy") return ["stale", t("The executor is busy. Khnum keeps trying.", "Wykonawca jest zajęty. Khnum próbuje dalej.")];
+        return ["stale", lost ? t("No answer, so it is not known yet whether it started. Khnum keeps asking.", "Brak odpowiedzi, więc nie wiadomo jeszcze, czy ruszyła. Khnum pyta dalej.") : t("Sending…", "Wysyłam…")];
+      case "queued":
+      case "running": {
+        const last = run.status === "queued" ? t("Waiting to start", "Czeka na start") : t("Running", "Trwa");
+        return ["stale", lost ? t(`No contact with the executor. Last known: ${last}. Khnum keeps asking.`, `Brak kontaktu z wykonawcą. Ostatnio: ${last}. Khnum pyta dalej.`) : `${last}…`];
+      }
+      case "succeeded":
+        return ["ok", t("The check passed", "Kontrola przeszła") + (run.mode === "check" && run.changed ? t(` · differences: ${run.changed}`, ` · różnice: ${run.changed}`) : "")];
+      case "failed":
+        return ["problem", t("The check failed or was interrupted. The reason is not known here.", "Kontrola nie przeszła albo została przerwana. Przyczyny stąd nie widać.")];
+      case "rejected":
+      case "refused":
+        return ["none", nothing + ({
+          revision_changed: t("the catalog has changed, try again", "katalog się zmienił, spróbuj ponownie"),
+          catalog_changed: t("the catalog has changed, try again", "katalog się zmienił, spróbuj ponownie"),
+          access_revoked: t("Khnum lost its permission", "Khnum stracił uprawnienie"),
+          not_granted: t("the executor does not let Khnum start it", "wykonawca nie pozwala Khnumowi jej zlecić"),
+          unavailable: t("the executor was busy or did not take it in time", "wykonawca był zajęty albo nie podjął jej na czas"),
+          expired: t("the executor did not take it in time", "wykonawca nie podjął jej na czas"),
+          not_accepted: t("the request did not arrive in time", "zlecenie nie dotarło na czas"),
+        }[run.reason] || t("the executor refused it", "wykonawca odmówił")) + "."];
+      default:
+        return ["stale", t("The result is unknown. The check may have run.", "Wynik nieznany. Kontrola mogła się wykonać.")];
+    }
+  }
+
+  function runLine(run, newest) {
+    const [kind, text] = runText(run);
+    const meta = el("span", "attention-meta", run.machine_name ? `${run.machine_name} · ` : "", makeTimeEl(run.finished_at || run.requested_at, "ago-with-abs"));
+    if (!run.initiator.startsWith("oidc:")) meta.append(t(" · started by ", " · zlecenie: "), run.initiator);
+    if (run.url) {
+      const link = el("a", "", t("In the executor's history ↗", "W historii wykonawcy ↗"));
+      link.href = run.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.dataset.key = `run ${run.id}`;
+      meta.append(" · ", link);
+    }
+    const line = el("div", "run-line", makeBadge(kind, text), meta);
+    // Older runs would only repeat the same current state.
+    if (newest && !run.active && !["rejected", "refused"].includes(run.status)) {
+      for (const fact of run.state) {
+        const now = !fact.outcome ? t("no result yet", "brak wyniku") : explainOutcome(fact.outcome, fact.http_status);
+        line.append(el("span", "attention-meta", t("Measured by Khnum: ", "Pomiar Khnuma: "), `${fact.machine} · ${fact.check}: ${now}`,
+          ...(fact.measured_at ? [" · ", makeTimeEl(fact.measured_at, "ago")] : []),
+          fact.outcome && !fact.current ? t(" · no current data", " · brak świeżych danych") : "",
+          fact.outcome && !fact.after_run ? t(" · from before the check ended", " · sprzed końca kontroli") : ""));
+      }
+      if (!run.state.length) line.append(el("span", "attention-meta", t("Khnum has no measurement of its own to compare.", "Khnum nie ma własnego pomiaru do porównania.")));
+    }
+    return line;
+  }
+
+  function runControls(o, step) {
+    const key = runKey(o.name, step.mode);
+    const own = runs.list.filter((r) => r.operation === o.name && r.mode === step.mode);
+    const box = el("div", "run-box");
+    if (step.request && operationsCurrent()) {
+      const { revision } = operations.view; // the one this row shows
+      let select;
+      if (step.choices.length) {
+        select = el("select", "search-input run-machine", ...step.choices.map((h) => { const option = el("option", "", h.name); option.value = h.key; return option; }));
+        select.setAttribute("aria-label", t("Machine", "Maszyna"));
+        select.dataset.key = `machine ${key}`;
+        select.value = state.runMachines.get(key) || step.choices[0].key;
+        if (select.selectedIndex < 0) select.selectedIndex = 0;
+      }
+      const button = el("button", "btn btn-secondary");
+      const sync = () => {
+        const busy = runs.sending === key || own.some((r) => r.active && (r.machine || "") === (select?.value || ""));
+        button.disabled = busy || !state.canRecheck;
+        button.textContent = busy ? t("Checking…", "Sprawdzam…") : t("Check now", "Sprawdź teraz");
+      };
+      button.type = "button";
+      button.title = state.canRecheck ? "" : t("This session can only read.", "Ta sesja pozwala tylko czytać.");
+      button.dataset.key = `run ${key}`;
+      button.addEventListener("click", () => requestRun(o, step, select?.value || "", revision));
+      select?.addEventListener("change", () => { state.runMachines.set(key, select.value); sync(); });
+      sync();
+      box.append(el("div", "run-start", ...(select ? [select] : []), button));
+    }
+    if (runs.notice?.key === key) box.append(el("p", "attention-meta", runs.notice.text));
+    const shown = new Set();
+    box.append(...own.slice(0, 5).map((run) => {
+      const newest = !shown.has(run.machine);
+      shown.add(run.machine);
+      return runLine(run, newest);
+    }));
+    return box.childElementCount ? box : "";
+  }
+
   function operationStep(o, step) {
     const [title, meaning] = {
       check: [t("Check before a change", "Kontrola przed zmianą"), t("Changes nothing. Does not prove that the result works.", "Niczego nie zmienia. Nie dowodzi, że całość działa.")],
@@ -1281,7 +1447,7 @@
       el("span", "", only ? t("Check", "Kontrola") : title),
       el("span", "attention-meta", only ? t("Only reads. Changes nothing.", "Tylko odczytuje. Niczego nie zmienia.") : meaning),
       step.choices.length ? el("span", "attention-meta", t("One of: ", "Jedna z: ") + hostNames(step.choices)) : "",
-      el("span", "attention-meta", ...lastRunLine(o, step.last)), action));
+      el("span", "attention-meta", ...lastRunLine(o, step.last)), action, runControls(o, step)));
   }
 
   function operationRow(o) {
@@ -1311,7 +1477,10 @@
     else if (!view.catalog_at) summary.push(t("The catalog was never read. ", "Katalogu jeszcze nie odczytano. "), view.error ? backupErrorText(view.error) : "");
     else {
       if (view.unknown || serverNowMs() >= Date.parse(view.valid_until)) summary.push(t("The catalog is out of date. Below is the one from ", "Katalog jest nieaktualny. Poniżej stan z "), makeTimeEl(view.catalog_at, "ago-with-abs"), ". ", view.error ? backupErrorText(view.error) + " " : "");
-      summary.push(t("Khnum starts nothing here. A successful run does not prove that a service works now.", "Khnum niczego tu nie uruchamia. Udane uruchomienie nie dowodzi, że usługa działa teraz."));
+      summary.push(view.requests
+        ? t("From here you can start only checks that change nothing. ", "Stąd zlecisz tylko kontrole, które niczego nie zmieniają. ")
+        : t("Khnum starts nothing here. ", "Khnum niczego tu nie uruchamia. "));
+      summary.push(t("A successful run does not prove that a service works now.", "Udane uruchomienie nie dowodzi, że usługa działa teraz."));
     }
     $("operations-summary").replaceChildren(...summary);
     const words = $("operations-input").value.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1877,6 +2046,7 @@
       } else if (page === "machines" && tab === "operations") {
         renderOperations();
         fetchOperations();
+        fetchRuns();
       } else if (page === "machines" && tab === "declaration") {
         if (declarationShown()) declaration.show();
         else empty();
@@ -2236,7 +2406,7 @@
       renderOverview(data);
       fetchMeasurements();
       fetchRechecks();
-      if (operationsShown()) fetchOperations();
+      if (operationsShown()) { fetchOperations(); fetchRuns(); }
       if (declarationShown()) declaration.show();
       updateFreshnessLabel();
       scheduleNextPoll();

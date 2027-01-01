@@ -15,7 +15,7 @@ import (
 )
 
 // OperationsSpec declares one read-only catalog of administrative operations.
-// Khnum shows it and starts nothing.
+// Khnum shows it and starts only the checks listed in Requests.
 type OperationsSpec struct {
 	FeedSpec
 	// RunURL is the page of the system that runs the operations. Khnum adds the
@@ -24,11 +24,17 @@ type OperationsSpec struct {
 	// Machines maps a name in the catalog to the ID of a known machine. The
 	// catalog has its own names, so they are never guessed from other lists.
 	Machines map[string]string `json:"machines,omitempty"`
+	Requests *RequestsSpec     `json:"requests,omitempty"`
 }
 
 func (s *OperationsSpec) validate() error {
 	if err := s.FeedSpec.validate(); err != nil {
 		return err
+	}
+	if s.Requests != nil {
+		if err := s.Requests.validate(); err != nil {
+			return fmt.Errorf("requests: %w", err)
+		}
 	}
 	if s.RunURL == "" {
 		return nil
@@ -48,6 +54,16 @@ func (c *PanelConfig) linkOperations() error {
 	for name, id := range c.Operations.Machines {
 		if r := c.resources[id]; r == nil || r.Service != "" {
 			return fmt.Errorf("operations: machine %q must name a known machine, got %q", name, id)
+		}
+	}
+	if c.Operations.Requests == nil {
+		return nil
+	}
+	for _, step := range c.Operations.Requests.Checks {
+		for _, id := range step.State {
+			if _, ok := c.checkIndex[id]; !ok {
+				return fmt.Errorf("operations: requests: unknown check %q", id)
+			}
 		}
 	}
 	return nil
@@ -90,6 +106,7 @@ type CatalogStep struct {
 	Blocked string `json:"blocked"`
 	Reason  string `json:"reason"`
 	Inputs  []struct {
+		Name  string   `json:"name"`
 		Host  bool     `json:"host"`
 		Hosts []string `json:"hosts"`
 	} `json:"inputs"`
@@ -143,6 +160,8 @@ type OperationsView struct {
 	ValidUntil *time.Time      `json:"valid_until"` // no link may be used later
 	Unknown    bool            `json:"unknown"`     // the latest read failed or the catalog is old
 	Error      string          `json:"error,omitempty"`
+	Revision   string          `json:"revision"` // a request names the one that was shown
+	Requests   bool            `json:"requests"` // some checks can be started from Khnum
 	Operations []OperationView `json:"operations"`
 }
 
@@ -158,6 +177,7 @@ type OperationView struct {
 }
 
 type OperationHost struct {
+	Key      string `json:"key"` // name in the catalog
 	Name     string `json:"name"`
 	Resource string `json:"resource,omitempty"`
 }
@@ -167,6 +187,7 @@ type OperationStepView struct {
 	Blocked string           `json:"blocked,omitempty"`
 	Reason  string           `json:"reason,omitempty"`
 	URL     string           `json:"url,omitempty"` // only for a step allowed now
+	Request bool             `json:"request"`       // can be started from Khnum now
 	Choices []OperationHost  `json:"choices"`       // the run takes one of these
 	Last    *OperationResult `json:"last"`          // nil when no run was recorded
 }
@@ -183,7 +204,7 @@ type OperationResult struct {
 func (c *PanelConfig) operationHosts(names []string) []OperationHost {
 	hosts := make([]OperationHost, 0, len(names))
 	for _, name := range names {
-		host := OperationHost{Name: name, Resource: c.Operations.Machines[name]}
+		host := OperationHost{Key: name, Name: name, Resource: c.Operations.Machines[name]}
 		if r := c.resources[host.Resource]; r != nil && r.Name != "" {
 			host.Name = r.Name
 		}
@@ -195,12 +216,13 @@ func (c *PanelConfig) operationHosts(names []string) []OperationHost {
 // EvaluateOperations builds the view of the last catalog.
 func (c *PanelConfig) EvaluateOperations(feed OperationFeedState, now time.Time) *OperationsView {
 	spec := c.Operations
-	view := &OperationsView{ReadAt: timePtr(feed.ReadAt), Unknown: true, Error: feed.Error, Operations: []OperationView{}}
+	view := &OperationsView{ReadAt: timePtr(feed.ReadAt), Unknown: true, Requests: spec.Requests != nil, Error: feed.Error, Operations: []OperationView{}}
 	catalog := feed.Catalog
 	if catalog == nil {
 		return view
 	}
 	view.CatalogAt = timePtr(catalog.CatalogAt)
+	view.Revision = catalog.Revision
 	oldest := catalog.CatalogAt
 	if feed.ReadAt.Before(oldest) {
 		oldest = feed.ReadAt
@@ -228,6 +250,8 @@ func (c *PanelConfig) EvaluateOperations(feed OperationFeedState, now time.Time)
 			}
 			if s.Blocked == "" && !view.Unknown {
 				step.URL = spec.stepURL(o.Name, s.Mode)
+				_, _, simple := s.hostInput()
+				step.Request = simple && !item.Procedure && spec.Requests.find(o.Name, s.Mode) != nil
 			}
 			item.Steps = append(item.Steps, step)
 		}

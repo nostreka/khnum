@@ -1169,7 +1169,8 @@ checks:
 
 `operations` polls one JSON catalog of administrative operations. **Machines →
 Operations** shows what each one reaches, which steps are allowed and the last
-recorded run of every step. Khnum starts none of them.
+recorded run of every step. Khnum starts none of them, unless you let it
+[request a check](#request-a-check-from-the-panel).
 
 ```json
 "operations": {
@@ -1220,6 +1221,60 @@ recorded run of every step. Khnum starts none of them.
   intervals, Khnum keeps the last one and removes every link. `valid_until` in
   the view says when that happens, so an open page does it without contact too.
 - `GET /api/operations` returns the same view to a signed-in reader.
+
+### Request a check from the panel
+
+`requests` adds **Check now** to the listed steps. The system behind the catalog
+still runs them with its own permissions. Only `check` and `verify` can be
+listed, never `apply`.
+
+```json
+"requests": {
+  "url": "https://runner.example.org/checks",
+  "token_file": "/run/khnum/operations-requester",
+  "history_url": "https://runner.example.org/history",
+  "checks": [
+    { "operation": "disk-probe", "mode": "verify", "state": ["app-01-raid", "app-02-raid"] }
+  ]
+}
+```
+
+Khnum chooses a UUID, saves it and sends the check to `url/<UUID>` with `PUT`.
+It reads the result there with `GET`, with the `timeout` and `allowed_cidrs` of
+the catalog. Both answer with the same document:
+
+```json
+{
+  "id": "3f0c1f2e-7c55-4f0e-9a51-0f1f6f3c2b11",
+  "name": "disk-probe", "mode": "verify", "revision": "5f0c…", "parameters": {},
+  "status": "rejected", "reason": "revision_changed", "finished_at": "2030-01-10T12:00:09Z"
+}
+```
+
+The request holds `revision`, `name`, `mode`, `parameters` and `expires`, five
+minutes ahead. A step can take at most one input, the machine, and the catalog
+must give that input a `name`. Repeating a request must never start a second run.
+
+- Only `status` tells how the check went: `queued`, `running`, `succeeded`,
+  `failed` or `rejected`. HTTP 200 alone means nothing. An answer about another
+  run or with another status counts as no answer.
+- A run goes on without the page, and Khnum returns to it after a restart. While
+  nothing answers, the panel shows the last known state and says so. After 24
+  hours the result stays `unknown`.
+- A lost answer never leads to a second run. Khnum sends the same UUID again
+  while the person who asked is still signed in and allowed to. Otherwise it
+  only reads, also when the permission to start the check was withdrawn. A
+  request that did not arrive before it expired is `refused`.
+- `state` lists checks of Khnum that measure the same thing. Their newest result
+  stands beside the run, with a note when it is older than the run.
+- `history_url` links a run to `history_url?name=<operation>#run-<UUID>`.
+- Starting one needs the same permission as **Check now** elsewhere. Agents can
+  only read the runs.
+
+`GET /api/operations/runs` lists the last 50, `GET /api/operations/runs/<UUID>`
+returns one and `POST /api/operations/runs` with the shown
+`revision`, `operation`, `mode` and `machine` starts one. After a change of the
+catalog it answers 409, because the same name can then cover other machines. Khnum never reads or keeps the output of commands.
 
 ## Measure disk space
 

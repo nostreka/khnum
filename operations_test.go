@@ -74,7 +74,7 @@ func TestOperationFactsStayApart(t *testing.T) {
 	}
 	view := read("session-token", http.StatusOK)
 	probe, other, restore := view.Operations[0], view.Operations[1], view.Operations[2]
-	if view.Unknown || len(probe.Hosts) != 2 || probe.Hosts[0] != (OperationHost{"Server one", "h1"}) || probe.Hosts[1].Name != "app-02" {
+	if view.Unknown || len(probe.Hosts) != 2 || probe.Hosts[0] != (OperationHost{"app-01", "Server one", "h1"}) || probe.Hosts[1].Name != "app-02" {
 		t.Fatalf("scope: %+v", view)
 	}
 	if want := time.Date(2030, 1, 10, 12, 15, 0, 0, time.UTC); view.ValidUntil == nil || !view.ValidUntil.Equal(want) {

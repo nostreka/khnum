@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +45,7 @@ type Server struct {
 	cfg           atomic.Pointer[PanelConfig] // replaced when a runner sends a new list
 	store         *Store
 	rechecks      *RecheckManager
+	runs          *OperationRuns
 	token         string
 	readOnlyToken string
 	now           func() time.Time
@@ -107,6 +110,7 @@ func NewServer(cfg *PanelConfig, store *Store, token string, now func() time.Tim
 	s := &Server{
 		store:    store,
 		rechecks: NewRecheckManager(context.Background(), cfg, store, now),
+		runs:     NewOperationRuns(context.Background(), store, now, log.New(os.Stderr, "khnum: ", log.LstdFlags)),
 		token:    token,
 		now:      now,
 		sessions: make(map[string]sessionRecord),
@@ -146,6 +150,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/machines", s.handleMachines)
 	s.mux.HandleFunc("/api/checks", s.handleChecks)
 	s.mux.HandleFunc("/api/operations", s.handleOperations)
+	s.mux.HandleFunc(operationRunsPath, s.handleOperationRuns)
+	s.mux.HandleFunc(operationRunsPath+"/", s.handleOperationRuns)
 	s.mux.HandleFunc("/api/declaration", s.handleDeclaration)
 	s.mux.HandleFunc(changePath, s.handleChange)
 	s.mux.HandleFunc("/api/events", s.handleEvents)
