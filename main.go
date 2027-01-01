@@ -38,6 +38,8 @@ type Config struct {
 func main() {
 	if len(os.Args) >= 2 {
 		switch os.Args[1] {
+		case "validate":
+			os.Exit(runValidate(os.Args[2:], os.Stdout, os.Stderr))
 		case "runner":
 			os.Exit(runRunner(os.Args[2:]))
 		case "serve":
@@ -61,6 +63,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
 		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS [-panel ORIGIN -token-file PATH] [-alerts FILE] [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
+		fmt.Fprintln(os.Stderr, "  khnum validate FILE")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()
