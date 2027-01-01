@@ -156,6 +156,35 @@ last verified values. For example, after verifying the installed package:
   Advance each entry to `desired` only after successful execution and a matching
   readback. Planning never updates the basis or applies changes.
 
+The plan's `policy` array summarizes each changed role on this machine.
+Steps in a role share activation, so drift in the Caddyfile blocks a reload
+even when the running configuration has its own valid basis. Check `blocked_by`
+first. Unknown effects require investigation and cannot be approved away.
+Other roles retain their own decisions.
+
+Routine actions need neither approval nor a window by default. Disruption
+requires a maintenance window. Destruction, new costs and possible loss of
+access require explicit approval. A mixed role keeps the highest risk and
+both requirements when applicable. To add restrictions, use
+`./khnum plan --policy POLICY.json FILE` with a trusted local file such as
+
+```json
+{"machine":"lab-01","require_approval":false,"require_window":true}
+```
+
+Both switches default to false. Keep this file separate from proposed changes.
+Add `--proposed-policy NEW.json` to compare a candidate for the same machine.
+Removing either restriction requires explicit approval under the active rules.
+The candidate never governs the plan that introduces it.
+
+The planner only reports requirements. The internal approval check binds one
+attempt to the installation, machine identity, actor, current permissions,
+conditions, active policy, observed targets and ordered actions with their
+effects. Recompute these after merging. Source locations and revision IDs
+may change without changing the outcome. An explicit apply-now approval
+can waive the window for that attempt during its validity interval. The CLI
+does not issue approvals, schedule work or write to the target.
+
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
 and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official
 Caddy 2.11.4 amd64 package. From the source tree run

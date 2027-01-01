@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 type machinePlan struct {
 	basis    planBasis
+	Policy   []scopePolicy    `json:"policy"`
 	Observe  []observedTarget `json:"observe"`
 	Machine  string           `json:"machine"`
 	Evidence []observation    `json:"evidence"`
@@ -40,16 +42,24 @@ func (p *machinePlan) compare(r declaredRole, resource, actual, desired, effect,
 }
 
 func runPlan(args []string, out, stderr io.Writer) int {
-	var basisPath string
-	if len(args) == 3 && args[0] == "--basis" {
-		basisPath = args[1]
-		args = args[2:]
-		if basisPath == "" {
-			return 2
-		}
+	var basisPath, policyPath, proposedPath string
+	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&basisPath, "basis", "", "trusted state")
+	flags.StringVar(&policyPath, "policy", "", "active host policy")
+	flags.StringVar(&proposedPath, "proposed-policy", "", "proposed host policy")
+	if flags.Parse(args) != nil {
+		return 2
 	}
-	if len(args) != 1 || runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "Usage: khnum plan [--basis STATE.json] FILE (local Linux host)")
+	invalid := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Value.String() == "" {
+			invalid = true
+		}
+	})
+	args = flags.Args()
+	if invalid || proposedPath != "" && policyPath == "" || len(args) != 1 || runtime.GOOS != "linux" {
+		fmt.Fprintln(stderr, "Usage: khnum plan [--basis STATE.json] [--policy POLICY.json [--proposed-policy NEW.json]] FILE (local Linux host)")
 		return 2
 	}
 	f, err := os.Open(args[0])
@@ -68,13 +78,29 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	p := machinePlan{Machine: host, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
+	policy := hostPolicy{Machine: host}
+	if policyPath != "" {
+		policy, err = readPolicy(policyPath, host)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	p := machinePlan{Machine: host, Policy: []scopePolicy{}, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
 	if basisPath != "" {
 		p.basis, err = readBasis(basisPath, host)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
+	}
+	if proposedPath != "" {
+		proposed, err := readPolicy(proposedPath, host)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		p.comparePolicy(policy, proposed, proposedPath)
 	}
 	// Even a proxy listed before disk_health can activate the root service.
 	allowProbes := true
@@ -92,6 +118,10 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		found = true
 		r.location = args[0] + ":" + r.location
 		p.inspect(r, allowProbes)
+		scope := p.scope(policy, r.name)
+		if len(scope.Actions) > 0 {
+			p.Policy = append(p.Policy, scope.evaluate())
+		}
 	}
 	if !found {
 		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)
