@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"reflect"
+
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +36,8 @@ func localOutput(input, path string, args ...string) (string, string, error) {
 }
 
 func (p *machinePlan) installed(r declaredRole, name string) {
+	var live string
+	defer func() { p.observe(r, "package "+name, live, "installed") }()
 	src := "dpkg-query " + name
 	value, msg, err := localOutput("", "/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", name)
 	if err != nil {
@@ -51,10 +53,18 @@ func (p *machinePlan) installed(r declaredRole, name string) {
 		p.unknown(src, "empty status")
 		return
 	}
+	live = state
 	p.compare(r, name, state, "installed", "install package. Dependencies and scripts may affect services", "unknown")
 }
 
 func (p *machinePlan) unit(r declaredRole, name string) {
+	var live string
+	desired := "loaded current"
+	template := strings.Contains(name, "@.")
+	if !template {
+		desired += " enabled active"
+	}
+	defer func() { p.observe(r, "unit "+name, live, desired) }()
 	// Resolve an instance of a template without starting it.
 	target := strings.Replace(name, "@.", "@plan.", 1)
 	src := "systemctl show " + target
@@ -71,6 +81,7 @@ func (p *machinePlan) unit(r declaredRole, name string) {
 	}
 	switch props["LoadState"] {
 	case "not-found":
+		live = "absent"
 		p.compare(r, name, "absent", "loaded", "provide unit and reload systemd", "unknown")
 		return
 	case "loaded":
@@ -78,17 +89,25 @@ func (p *machinePlan) unit(r declaredRole, name string) {
 		p.unknown(src, "unit not readable or masked")
 		return
 	}
-	if props["NeedDaemonReload"] != "yes" && props["NeedDaemonReload"] != "no" {
+	switch props["NeedDaemonReload"] {
+	default:
 		p.unknown(src, "reload state unavailable")
-	} else if props["NeedDaemonReload"] == "yes" {
+	case "yes":
 		p.compare(r, name+" definition", "stale", "current", "reload systemd unit definitions", "disruptive")
+		live = "loaded stale"
+	case "no":
+		live = "loaded current"
 	}
-	if strings.Contains(name, "@.") {
+	if template {
 		return
 	}
 	if props["UnitFileState"] == "" || props["ActiveState"] == "" {
+		live = ""
 		p.unknown(src, "incomplete unit state")
 		return
+	}
+	if live != "" {
+		live += " " + props["UnitFileState"] + " " + props["ActiveState"]
 	}
 	p.compare(r, name+" boot", props["UnitFileState"], "enabled", "enable at boot", "routine")
 	p.compare(r, name+" state", props["ActiveState"], "active", "start listener", "disruptive")
@@ -97,8 +116,11 @@ func (p *machinePlan) unit(r declaredRole, name string) {
 func digest(data string) string { return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(data))) }
 
 func (p *machinePlan) file(r declaredRole, path, want, effect string) {
+	var live string
+	defer func() { p.observe(r, path, live, "0:0 0644 "+digest(want)) }()
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
+		live = "absent"
 		p.record(path, "absent")
 		p.compare(r, path, "absent", "root:root 0644 "+digest(want), "create file and "+effect, "disruptive")
 		return
@@ -122,6 +144,7 @@ func (p *machinePlan) file(r declaredRole, path, want, effect string) {
 		return
 	}
 	actual := digest(string(data))
+	live = attrs + " " + actual
 	p.record(path, actual)
 	p.compare(r, path, actual, digest(want), "replace file and "+effect, "disruptive")
 }
@@ -157,6 +180,8 @@ func (p *machinePlan) probe(url string, allowed bool) {
 
 func (p *machinePlan) running(r declaredRole, config string) {
 	const url = "http://127.0.0.1:2019/config/"
+	var live, desired string
+	defer func() { p.observe(r, "running config", live, desired) }()
 	expected, _, err := localOutput(config, "/usr/bin/caddy", "adapt", "--config", "-", "--adapter", "caddyfile")
 	if err != nil {
 		p.unknown(url, "cannot adapt desired Caddyfile")
@@ -173,24 +198,29 @@ func (p *machinePlan) running(r declaredRole, config string) {
 		p.unknown(url, "invalid admin response")
 		return
 	}
-	p.compareRunning(r, url, data, []byte(expected))
+	live, desired = p.compareRunning(r, url, data, []byte(expected))
 }
 
-func (p *machinePlan) compareRunning(r declaredRole, url string, data, expected []byte) {
+func (p *machinePlan) compareRunning(r declaredRole, url string, data, expected []byte) (string, string) {
 	var actual, want map[string]any
 	if json.Unmarshal(data, &actual) != nil || json.Unmarshal(expected, &want) != nil || actual["apps"] == nil || want["apps"] == nil {
 		p.unknown(url, "invalid config")
-		return
+		return "", ""
 	}
-	if reflect.DeepEqual(actual, want) {
+	a, _ := json.Marshal(actual)
+	w, _ := json.Marshal(want)
+	if bytes.Equal(a, w) {
 		p.record(url, "matches adapted declaration")
-		return
+	} else {
+		p.record(url, "differs from adapted declaration")
+		p.compare(r, "running config", "different", "declared routes", "reload Caddy, potentially changing listeners and upstreams", "disruptive")
 	}
-	p.record(url, "differs from adapted declaration")
-	p.compare(r, "running config", "different", "declared routes", "reload Caddy, potentially changing listeners and upstreams", "disruptive")
+	return digest(string(a)), digest(string(w))
 }
 
 func (p *machinePlan) checkDiskProbe(r declaredRole, path string) bool {
+	// No declared digest for the executable yet. Mode alone cannot authorize replacement.
+	p.observe(r, path, "", "")
 	const desired = "0:0 0755"
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {

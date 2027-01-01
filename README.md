@@ -126,6 +126,36 @@ admin responses stay out of the report. An unreadable file goes into
 Exit 0 means no changes, missing checks or problems. Exit 1 means at least
 one of those lists is nonempty. Exit 2 indicates a usage or input error.
 
+#### Protect local edits with observe
+
+`changes` includes blocked differences. Check `observe` for each target.
+Only `create` and `update` pass this check. The exit code describes the
+comparison and never grants permission to apply. File contents, owner, group
+and mode form one target. The running Caddy configuration is tracked separately
+so a successful file write cannot certify a failed reload. The disk executable
+has no declared content digest yet, so its replacement remains `unknown` even
+when its permissions look correct.
+
+Use `./khnum plan --basis STATE.json FILE` to supply a trusted local list of
+last verified values. For example, after verifying the installed package:
+
+```json
+[{"machine":"lab-01","role":"caddy","target":"package caddy","applied":"installed"}]
+```
+
+- `base` is the last verified `applied` value, `live` is the current reading
+  and `desired` comes from the new declaration. Any departure from `base`,
+  including deletion, blocks writes as `drift`. Compare both `live` and
+  `desired` with `base` to distinguish a local edit from a requested change.
+- Without an entry, only confirmed absence permits `create`. For an existing
+  target, review the exact `live` value and explicitly supply it under `adopt`
+  instead of `applied` to take ownership. A changed reading invalidates that
+  adoption. Never seed `applied` from an unverified snapshot.
+- Unknown readings or ownership block that target. Independent targets keep
+  their own decisions. Keep the basis writable only by the trusted operator.
+  Advance each entry to `desired` only after successful execution and a matching
+  readback. Planning never updates the basis or applies changes.
+
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
 and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official
 Caddy 2.11.4 amd64 package. From the source tree run

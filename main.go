@@ -66,7 +66,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS [-panel ORIGIN -token-file PATH] [-alerts FILE] [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum validate FILE")
-		fmt.Fprintln(os.Stderr, "  khnum plan FILE")
+		fmt.Fprintln(os.Stderr, "  khnum plan [--basis STATE.json] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()

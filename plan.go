@@ -9,11 +9,13 @@ import (
 )
 
 type machinePlan struct {
-	Machine  string        `json:"machine"`
-	Evidence []observation `json:"evidence"`
-	Changes  []difference  `json:"changes"`
-	Missing  []string      `json:"missing_checks"`
-	Problems []string      `json:"problems"`
+	basis    planBasis
+	Observe  []observedTarget `json:"observe"`
+	Machine  string           `json:"machine"`
+	Evidence []observation    `json:"evidence"`
+	Changes  []difference     `json:"changes"`
+	Missing  []string         `json:"missing_checks"`
+	Problems []string         `json:"problems"`
 }
 
 type observation struct {
@@ -38,8 +40,16 @@ func (p *machinePlan) compare(r declaredRole, resource, actual, desired, effect,
 }
 
 func runPlan(args []string, out, stderr io.Writer) int {
+	var basisPath string
+	if len(args) == 3 && args[0] == "--basis" {
+		basisPath = args[1]
+		args = args[2:]
+		if basisPath == "" {
+			return 2
+		}
+	}
 	if len(args) != 1 || runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "Usage: khnum plan FILE (local Linux host)")
+		fmt.Fprintln(stderr, "Usage: khnum plan [--basis STATE.json] FILE (local Linux host)")
 		return 2
 	}
 	f, err := os.Open(args[0])
@@ -58,7 +68,14 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	p := machinePlan{host, []observation{}, []difference{}, []string{}, []string{}}
+	p := machinePlan{Machine: host, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
+	if basisPath != "" {
+		p.basis, err = readBasis(basisPath, host)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
 	// Even a proxy listed before disk_health can activate the root service.
 	allowProbes := true
 	for _, r := range roles {
