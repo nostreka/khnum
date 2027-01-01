@@ -166,8 +166,9 @@ last verified values. For example, after verifying the installed package:
 
 - `base` is the last verified `applied` value, `live` is the current reading
   and `desired` comes from the new declaration. Any departure from `base`,
-  including deletion, blocks writes as `drift`. Compare both `live` and
-  `desired` with `base` to distinguish a local edit from a requested change.
+  including deletion, blocks writes as `drift` unless `live` already equals
+  `desired`. Compare both `live` and `desired` with `base` to distinguish a
+  local edit from a requested change.
 - Without an entry, only confirmed absence permits `create`. For an existing
   target, review the exact `live` value and explicitly supply it under `adopt`
   instead of `applied` to take ownership. A changed reading invalidates that
@@ -176,6 +177,42 @@ last verified values. For example, after verifying the installed package:
   their own decisions. Keep the basis writable only by the trusted operator.
   Advance each entry to `desired` only after successful execution and a matching
   readback. Planning never updates the basis or applies changes.
+
+#### Choose what happens to local edits
+
+Khnum observes every resource by default. To choose otherwise, name its
+`target` from `observe` in the trusted policy file described below. The
+declaration in Git cannot set this.
+
+```json
+{
+  "machine": "lab-01",
+  "drift": {"/etc/khnum/disk-health.json": "reconcile", "/etc/caddy/Caddyfile": "ignore"}
+}
+```
+
+- `observe` shows the edit as `drift` and blocks the role until somebody decides.
+- `reconcile` puts the declared value back, shown as `restore`. The risk decides
+  when, as for any other change. Undoing an edit of the Caddyfile waits for a window.
+  A process that took up the edit is a separate target, such as `running config`.
+- `ignore` stops reading and writing the resource. A change that would affect it
+  through another one is blocked as `affects_ignored`. Caddy's or etcd's package,
+  file, unit and process count as one service here. A package hold depends only
+  on its package, and a systemd unit file only on its unit.
+
+To settle a `drift`, pick one of these.
+
+- To keep the edit, commit the same value to the declaration. Once `live`
+  equals `desired`, `khnum follow` and `khnum apply` build on it.
+- To undo it, replace the target's entry in `/var/lib/khnum/basis.yaml` with one
+  that has the reported `live` value under `adopt` instead of `applied`. The next
+  run replaces exactly that value.
+
+Switching to `reconcile` never undoes an edit that is already there, nor one
+made while the resource was ignored. Khnum starts to undo edits once `follow` or
+`apply` has seen the resource without one, and marks it with `reconcile` in
+`basis.yaml`. Run `follow` right after changing the policy, and pass the same
+`--policy` to every command, because a run without it ends `reconcile`.
 
 The plan's `policy` array summarizes each changed role on this machine.
 Steps in a role share activation, so drift in the Caddyfile blocks a reload
@@ -195,7 +232,8 @@ both requirements when applicable. To add restrictions, use
 
 Both switches default to false. Keep this file separate from proposed changes.
 Add `--proposed-policy NEW.json` to compare a candidate for the same machine.
-Removing either restriction requires explicit approval under the active rules.
+Removing either restriction or changing `drift` requires explicit approval
+under the active rules.
 The candidate never governs the plan that introduces it.
 
 The planner only reports requirements. The internal approval check binds one
@@ -429,11 +467,13 @@ its service answers now (`ok`, `failing` or `unknown`).
 | `in_place` | The machine matches the branch |
 | `pending` | The change is being applied |
 | `waiting` | Check `reasons` for the missing window or approval, a hold, rejection or cancellation |
-| `blocked` | A local edit, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
+| `blocked` | A local edit, a resource set to `ignore` that the change would affect, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
 | `failed` | The attempt changed nothing or only a part. One commit gets three attempts at the same change, one in each run. After that fix the cause and push a commit or apply by hand |
 | `unknown` | The effect of the last attempt is not established. Nothing is tried again until you look at the machine and apply the role by hand |
 
 - Roles are independent. One that waits or is blocked does not hold up others.
+- `ignored` lists the resources of a role that the policy leaves alone. They
+  do not count for `in_place`.
 - `since` and `scope` of a waiting change stay the same when a new commit does
   not change its effect, so nobody has to decide about it twice.
 - The branch has to continue from the last commit that was read. A rewritten or restored
@@ -460,8 +500,9 @@ addresses of Caddy routes and the lists of arrays and drives.
 - **Show changes** displays the difference in the file and what it means for
   the machine. For the machine Khnum runs on it also compares the edited
   declaration with the present state, like `khnum plan`, but sends no requests
-  to the declared listeners. Set `basis` to the absolute path of a
-  `--basis` file to use its last verified values.
+  to the declared listeners. Set `basis` and `policy` to the absolute paths of
+  the `--basis` and `--policy` files to use the last verified values and the
+  choices for local edits.
 - **Send for review** publishes a Git pull request. **Save to main** commits
   directly to the configured branch. Both go through receive hooks, record
   the caller as author and the preview revision as parent. Neither changes a

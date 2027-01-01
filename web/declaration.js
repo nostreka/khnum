@@ -204,6 +204,9 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
   const decision = {
     create: t("will be created", "powstanie"),
     update: t("will be changed", "zmieni się"),
+    restore: t("the local change will be undone", "ręczna zmiana zostanie cofnięta"),
+    ignored: t("left alone, as the policy says", "pominięte zgodnie z polityką"),
+    affects_ignored: t("blocked: would also affect something the policy leaves alone", "zablokowane: wpłynęłoby też na coś, co polityka każe pomijać"),
     drift: t("blocked: changed outside Khnum", "zablokowane: zmienione poza Khnumem"),
     adoption_required: t("blocked: already exists and was not taken over", "zablokowane: już istnieje i nie zostało przejęte"),
     adoption_mismatch: t("blocked: changed since the takeover was agreed", "zablokowane: zmieniło się od zgody na przejęcie"),
@@ -254,7 +257,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
         el("p", "", el("strong", "", names[r.role] || r.role),
           ` · ${states[r.state] || r.state}${t(" since ", " od ")}${at(r.since)}`,
           r.attempt ? el("span", "muted-note", t(` · last attempt ${at(r.attempted_at)}`, ` · ostatnia próba ${at(r.attempted_at)}`)) : ""),
-        ...details((r.reasons || []).map(reason)),
+        ...details((r.reasons || []).concat((r.ignored || []).map((target) => `${target}: ignored`)).map(reason)),
         ...(r.health ? [el("p", "", t("Health", "Kondycja"), ` · ${health[r.health] || r.health}`), ...details(r.problems)] : []),
       ]),
     ];

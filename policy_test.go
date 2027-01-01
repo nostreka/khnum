@@ -43,6 +43,8 @@ func TestActivePolicy(t *testing.T) {
 		"machine: lab\nallow_cost: true",
 		"machine: lab\n---\nmachine: lab",
 		"machine: lab\nrequire_window: true\nrequire_window: false",
+		"machine: lab\ndrift: {/etc/caddy/Caddyfile: overwrite}",
+		"machine: lab\ndrift: {/etc/passwd: ignore}",
 	} {
 		if _, err := read(input); err == nil {
 			t.Errorf("accepted %q", input)
@@ -66,6 +68,47 @@ func TestActivePolicy(t *testing.T) {
 	p = machinePlan{Machine: "lab"}
 	p.comparePolicy(active, hostPolicy{Machine: "lab"}, "proposed.json")
 	if d := p.Policy[0]; !d.Approval || !d.Window {
+		t.Fatal(d)
+	}
+}
+
+func TestIgnoredTargets(t *testing.T) {
+	socket := unitDir + "khnum-disk-health.socket"
+	for _, tc := range []struct {
+		role, ignored, changed string
+		blocked                bool
+	}{
+		{"caddy", caddyfilePath, runningConfig, true},
+		{"caddy", runningConfig, caddyfilePath, true},
+		{"caddy", caddyfilePath, "package caddy", true},
+		{"caddy", "hold caddy", "package caddy", true},
+		{"caddy", "hold caddy", caddyfilePath, false},
+		{"etcd", "listener etcd", "/etc/default/etcd", true},
+		{"disk_health", "/etc/khnum/disk-health.json", diskProbePath, false},
+		{"disk_health", "unit khnum-disk-health.socket", socket, true},
+		{"disk_health", socket, "unit khnum-disk-health.socket", true},
+		{"disk_health", socket, "unit khnum-disk-health@.service", false},
+	} {
+		p := machinePlan{Machine: "lab", drift: map[string]string{tc.ignored: "ignore"}}
+		r := declaredRole{name: tc.role}
+		if !p.ignores(r, tc.ignored) || p.ignores(r, tc.changed) {
+			t.Fatal(tc)
+		}
+		p.observe(r, tc.changed, "absent", "new")
+		if d := p.scope(hostPolicy{}, tc.role).evaluate(); (len(d.Blocked) > 0) != tc.blocked {
+			t.Errorf("%+v: %v", tc, d.Blocked)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "policy")
+	must(t, os.WriteFile(path, []byte("machine: lab\ndrift: {/etc/caddy/Caddyfile: ignore, running config: observe}"), 0o600))
+	proposed, err := readPolicy(path, "lab")
+	must(t, err)
+	if len(proposed.Drift) != 1 {
+		t.Fatal(proposed)
+	}
+	p := machinePlan{Machine: "lab"}
+	p.comparePolicy(hostPolicy{Machine: "lab"}, proposed, path)
+	if d := p.Policy[0]; !d.Approval {
 		t.Fatal(d)
 	}
 }

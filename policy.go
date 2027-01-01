@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -16,6 +18,20 @@ type hostPolicy struct {
 	Machine         string `yaml:"machine"`
 	RequireApproval bool   `yaml:"require_approval"`
 	RequireWindow   bool   `yaml:"require_window"`
+	// What to do with local edits, by target. Targets left out are observed.
+	Drift map[string]string `yaml:"drift" json:",omitempty"`
+}
+
+func managedTarget(target string) bool {
+	if target == "hold caddy" { // only with a declared version
+		return true
+	}
+	for _, resources := range builtInResources {
+		if slices.ContainsFunc(resources, func(r roleResource) bool { return r.target() == target }) {
+			return true
+		}
+	}
+	return false
 }
 
 func readPolicy(path, host string) (hostPolicy, error) {
@@ -33,19 +49,36 @@ func readPolicy(path, host string) (hostPolicy, error) {
 	if policy.Machine != host || d.Decode(new(any)) != io.EOF {
 		return hostPolicy{}, fmt.Errorf("expected one active policy for %q", host)
 	}
+	for target, mode := range policy.Drift {
+		if !managedTarget(target) {
+			return hostPolicy{}, fmt.Errorf("drift: no role manages %q", target)
+		}
+		switch mode {
+		case "observe":
+			delete(policy.Drift, target)
+		case "reconcile", "ignore":
+		default:
+			return hostPolicy{}, fmt.Errorf("drift: expected observe, reconcile or ignore for %q", target)
+		}
+	}
 	return policy, nil
 }
 
 func (h hostPolicy) settings() string {
-	return fmt.Sprintf("require_approval=%t require_window=%t", h.RequireApproval, h.RequireWindow)
+	s := fmt.Sprintf("require_approval=%t require_window=%t", h.RequireApproval, h.RequireWindow)
+	for _, target := range slices.Sorted(maps.Keys(h.Drift)) {
+		s += fmt.Sprintf(" %s %q", h.Drift[target], target)
+	}
+	return s
 }
 
 func (p *machinePlan) comparePolicy(active, proposed hostPolicy, path string) {
-	if active == proposed {
+	if active.settings() == proposed.settings() {
 		return
 	}
 	risk := "routine"
-	if active.RequireApproval && !proposed.RequireApproval || active.RequireWindow && !proposed.RequireWindow {
+	if active.RequireApproval && !proposed.RequireApproval || active.RequireWindow && !proposed.RequireWindow ||
+		!maps.Equal(active.Drift, proposed.Drift) {
 		risk = "policy_change"
 	}
 	r := declaredRole{name: "host_policy", location: path}
@@ -111,9 +144,14 @@ func (s changeScope) evaluate() scopePolicy {
 	}
 	for _, t := range s.Targets {
 		switch t.Decision {
-		case "create", "update", "unchanged":
+		case "create", "update", "restore", "unchanged", "ignored":
 		default:
 			d.Blocked = append(d.Blocked, t.Target+": "+t.Decision)
+		}
+		if t.allowsWrite() && slices.ContainsFunc(s.Targets, func(o observedTarget) bool {
+			return o.Decision == "ignored" && coupled(s.Role, t.Target, o.Target)
+		}) {
+			d.Blocked = append(d.Blocked, t.Target+": affects_ignored")
 		}
 	}
 	return d

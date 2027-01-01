@@ -140,6 +140,9 @@ func (p *machinePlan) service(r declaredRole, s serviceRole) {
 	}
 	p.file(r, s.File, s.config(r.client), "configure "+s.Unit, risk)
 	target := "listener " + r.name
+	if p.ignores(r, target) {
+		return
+	}
 	p.observe(r, target, live, r.client.String())
 	if live == "" {
 		p.unknown(target, "cannot determine the service's loopback listener")

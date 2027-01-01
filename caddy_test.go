@@ -231,7 +231,7 @@ func TestDifferencesThatAreNoEdit(t *testing.T) {
 		{"hold caddy", "held", "absent", "held", false, "drift"},
 		{runningConfig, "old", "new", "new", true, "unchanged"},
 		{runningConfig, "old", "new", "newer", true, "update"},
-		{runningConfig, "old", "new", "new", false, "drift"},
+		{runningConfig, "old", "new", "new", false, "unchanged"},
 		{runningConfig, "", "new", "new", true, "unchanged"},
 		{runningConfig, "", "new", "new", false, "adoption_required"},
 	} {

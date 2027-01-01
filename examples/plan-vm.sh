@@ -14,6 +14,8 @@ printf 'instance-id: plan-test\nlocal-hostname: lab-01\n' >seed/meta-data
 cat >seed/user-data <<'CLOUD'
 #cloud-config
 users: []
+bootcmd:
+  - systemctl mask --now --no-block snapd.service snapd.socket snapd.seeded.service serial-getty@ttyS0.service
 runcmd:
   - mkdir /lab
   - mount -o ro LABEL=LAB /lab

@@ -40,15 +40,17 @@ func newFollowLab(t *testing.T) *followLab {
 		}
 		r := roles[0]
 		r.resources = []roleResource{{"file", l.file}}
-		p := machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}}
+		p := machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}, drift: l.policy.Drift}
 		if path := s.currentBasis(); path != "" {
 			p.basis, err = readBasis(path, "lab")
 			must(t, err)
 		}
 		a := next("x", r.content)
 		p.files = map[string]plannedFile{l.file: {content: r.content, mode: 0o644, check: l.check}}
-		p.compare(r, l.file, a.Before, a.Desired, "affect no service", "routine")
-		p.observe(r, l.file, a.Before, a.Desired)
+		if !p.ignores(r, l.file) {
+			p.compare(r, l.file, a.Before, a.Desired, "affect no service", "routine")
+			p.observe(r, l.file, a.Before, a.Desired)
+		}
 		if l.planned != nil {
 			l.planned()
 		}
@@ -147,6 +149,62 @@ func TestFollowKeepsLocalEdits(t *testing.T) {
 	l.follow("blocked", "hotfix", 2)
 	edit("one")
 	l.follow("in_place", "three", 3)
+}
+
+func TestFollowDriftPolicy(t *testing.T) {
+	l := newFollowLab(t)
+	edit := func(content string) { must(t, os.WriteFile(l.file, []byte(content), 0o644)) }
+	mode := func(m string) { l.policy.Drift = map[string]string{l.file: m} }
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+
+	// The declaration accepts an edit, so the next change builds on it.
+	edit("hotfix")
+	l.follow("blocked", "hotfix", 1)
+	l.push("hotfix", "accept")
+	l.follow("in_place", "hotfix", 1)
+	l.push("two", "second")
+	l.follow("in_place", "two", 2)
+
+	// An edit from before reconcile stays until somebody decides.
+	edit("conflict")
+	mode("reconcile")
+	l.follow("blocked", "conflict", 2)
+	l.push("three", "third")
+	l.follow("blocked", "conflict", 2)
+	basis, err := readBasis(l.state.basisPath(), "lab")
+	must(t, err)
+	basis[0] = basisEntry{Machine: "lab", Role: "test_file", Target: l.file, Adopt: liveFile(l.file)}
+	must(t, l.state.saveBasis(basis))
+	l.follow("in_place", "three", 3)
+
+	// Later edits are undone, also when the same one keeps coming back.
+	for n := range followTries + 2 {
+		edit("again")
+		l.follow("in_place", "three", 4+n)
+	}
+	attempts := 3 + followTries + 2
+	must(t, os.Remove(l.file))
+	attempts++
+	l.follow("in_place", "three", attempts)
+	l.policy.RequireWindow = true
+	edit("waits")
+	l.follow("waiting", "waits", attempts)
+	l.policy.RequireWindow = false
+	attempts++
+	l.follow("in_place", "three", attempts)
+
+	mode("ignore")
+	edit("mine")
+	l.push("four", "fourth")
+	if role := l.follow("in_place", "mine", attempts); len(role.Ignored) != 1 {
+		t.Fatalf("%+v", role)
+	}
+	// Neither policy takes back what was edited in the meantime.
+	mode("reconcile")
+	l.follow("blocked", "mine", attempts)
+	l.policy.Drift = nil
+	l.follow("blocked", "mine", attempts)
 }
 
 func TestFollowWaitsWithOneQuestion(t *testing.T) {

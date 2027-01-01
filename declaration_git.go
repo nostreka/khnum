@@ -33,6 +33,8 @@ type DeclarationSpec struct {
 	Path       string `json:"path"`
 	// Basis is the list of last verified values, as in khnum plan --basis.
 	Basis string `json:"basis,omitempty"`
+	// Policy is the active host policy, as in khnum plan --policy.
+	Policy string `json:"policy,omitempty"`
 
 	owner *syscall.Credential
 }
@@ -41,8 +43,8 @@ var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 var commitID = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func (s *DeclarationSpec) validate() error {
-	if !filepath.IsAbs(s.Repository) || s.Basis != "" && !filepath.IsAbs(s.Basis) {
-		return errors.New("repository and basis must be absolute paths")
+	if !filepath.IsAbs(s.Repository) || s.Basis != "" && !filepath.IsAbs(s.Basis) || s.Policy != "" && !filepath.IsAbs(s.Policy) {
+		return errors.New("repository, basis and policy must be absolute paths")
 	}
 	if !branchName.MatchString(s.Branch) {
 		return errors.New("branch must name a branch")
@@ -524,6 +526,12 @@ func (s *DeclarationSpec) live(roles []declaredRole, machine string) ([]observed
 			return nil, err
 		}
 	}
-	p.read(roles, hostPolicy{Machine: host})
+	policy := hostPolicy{Machine: host}
+	if s.Policy != "" {
+		if policy, err = readPolicy(s.Policy, host); err != nil {
+			return nil, err
+		}
+	}
+	p.read(roles, policy)
 	return p.Observe, nil
 }

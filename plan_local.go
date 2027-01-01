@@ -42,6 +42,9 @@ func localOutput(input, path string, args ...string) (string, string, error) {
 }
 
 func (p *machinePlan) installed(r declaredRole, name string) {
+	if p.ignores(r, "package "+name) {
+		return
+	}
 	var live string
 	desired := "installed"
 	if r.version != "" {
@@ -76,6 +79,9 @@ func (p *machinePlan) installed(r declaredRole, name string) {
 
 // Without a hold, the next system upgrade would leave the declared version.
 func (p *machinePlan) held(r declaredRole, name string) {
+	if p.ignores(r, "hold "+name) {
+		return
+	}
 	var live string
 	defer func() { p.observe(r, "hold "+name, live, "held") }()
 	src := "dpkg-query " + name + " selection"
@@ -157,6 +163,9 @@ func (r declaredRole) packagedUnit(unit string) (pkg string, ok bool) {
 }
 
 func (p *machinePlan) unit(r declaredRole, name string) {
+	if p.ignores(r, "unit "+name) {
+		return
+	}
 	var live string
 	desired := "loaded current"
 	template := strings.Contains(name, "@.")
@@ -229,6 +238,9 @@ func (p *machinePlan) fileMode(r declaredRole, path, want string, mode os.FileMo
 		p.files = map[string]plannedFile{}
 	}
 	p.files[path] = plannedFile{content: want, mode: mode}
+	if p.ignores(r, path) {
+		return
+	}
 	attrsWanted := fmt.Sprintf("0:0 %04o", mode)
 	// Apply creates its own state directory before it compares the machine.
 	if dir := filepath.Dir(path); dir != stateDir {
@@ -381,7 +393,7 @@ func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 		p.file(r, testFilePath, r.content+"\n", "affect no service", "routine")
 	case "disk_health":
 		devices, _ := json.Marshal(map[string][]string{"arrays": append([]string{}, r.arrays...), "drives": append([]string{}, r.drives...)})
-		if dir := filepath.Dir(diskProbePath); !safeDir(dir) {
+		if dir := filepath.Dir(diskProbePath); p.drift[diskProbePath] != "ignore" && !safeDir(dir) {
 			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 				p.unknown(dir, "expected a directory writable only by root")
 				p.observe(r, "directory "+dir, "", "")

@@ -18,6 +18,9 @@ type basisEntry struct {
 	Target  string `yaml:"target"`
 	Applied string `yaml:"applied,omitempty"`
 	Adopt   string `yaml:"adopt,omitempty"`
+	// Set once the target matched Applied while the policy said reconcile. An
+	// edit made before that stays a conflict that somebody has to settle.
+	Reconcile bool `yaml:"reconcile,omitempty"`
 }
 
 type planBasis []basisEntry
@@ -44,7 +47,7 @@ func readBasis(path, host string) (planBasis, error) {
 	for i, e := range entries {
 		oneValue := (e.Applied != "") != (e.Adopt != "")
 		if e.Machine != host || e.Role == "" || e.Target == "" || !oneValue ||
-			e.Applied == "absent" || e.Adopt == "absent" {
+			e.Applied == "absent" || e.Adopt == "absent" || e.Reconcile && e.Applied == "" {
 			return nil, fmt.Errorf("invalid basis for %q on %q", e.Target, host)
 		}
 		if entries[:i].index(e.Target) >= 0 {
@@ -61,10 +64,33 @@ type observedTarget struct {
 	Live     string `json:"live,omitempty"`
 	Desired  string `json:"desired,omitempty"`
 	Decision string `json:"decision"`
+	Drift    string `json:"drift,omitempty"` // reconcile or ignore, empty for observe
+}
+
+// An ignored target is not even read, so its changes affect no plan or approval.
+func (p *machinePlan) ignores(r declaredRole, target string) bool {
+	if p.drift[target] != "ignore" {
+		return false
+	}
+	p.Observe = append(p.Observe, observedTarget{Role: r.name, Target: target, Decision: "ignored", Drift: "ignore"})
+	return true
+}
+
+// Whether changing one target of a role can change or load the other.
+func coupled(role, a, b string) bool {
+	if _, ok := services[role]; ok || role == "caddy" {
+		// The package, its files, its unit and the process form one service.
+		if strings.HasPrefix(a, "hold ") || strings.HasPrefix(b, "hold ") {
+			return strings.HasPrefix(a, "package ") || strings.HasPrefix(b, "package ")
+		}
+		return true
+	}
+	a, b = strings.Replace(a, "unit ", unitDir, 1), strings.Replace(b, "unit ", unitDir, 1)
+	return a == b
 }
 
 func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
-	x := observedTarget{Role: r.name, Target: target, Live: live, Desired: desired}
+	x := observedTarget{Role: r.name, Target: target, Live: live, Desired: desired, Drift: p.drift[target]}
 	i := p.basis.index(target)
 	known := i >= 0
 	var e basisEntry
@@ -83,10 +109,14 @@ func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
 		x.Decision = "adoption_required"
 	case e.Adopt != "" && live != e.Adopt:
 		x.Decision = "adoption_mismatch"
+	case live == desired:
+		// The declaration may have accepted a local edit. Nothing is left to protect.
+		x.Base, x.Decision = live, "unchanged"
 	case e.Applied != "" && live != e.Applied && !p.accountedFor(r, target, e.Applied, live):
 		x.Decision = "drift"
-	case live == desired:
-		x.Decision = "unchanged"
+		if x.Drift == "reconcile" && e.Reconcile {
+			x.Decision = "restore"
+		}
 	default:
 		x.Decision = "update"
 	}
@@ -133,7 +163,7 @@ func (p *machinePlan) observation(target string) observedTarget {
 
 // Only these decisions pass observe. Execution still needs its own safety checks.
 func (x observedTarget) allowsWrite() bool {
-	return x.Decision == "create" || x.Decision == "update"
+	return x.Decision == "create" || x.Decision == "update" || x.Decision == "restore"
 }
 
 // Advance only the named successful operation after an independent readback.
@@ -148,7 +178,7 @@ func (p *machinePlan) recordVerified(target string, after *machinePlan) bool {
 		v.Live != x.Desired || v.Desired != x.Desired {
 		return false
 	}
-	e := basisEntry{Machine: p.Machine, Role: x.Role, Target: target, Applied: x.Desired}
+	e := basisEntry{Machine: p.Machine, Role: x.Role, Target: target, Applied: x.Desired, Reconcile: x.Drift == "reconcile"}
 	if i := p.basis.index(target); i >= 0 {
 		p.basis[i] = e
 	} else {
