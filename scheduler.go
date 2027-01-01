@@ -109,6 +109,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 			pollOperations(ctx, s.cfg.Operations, s.store, s.logger)
 		}()
 	}
+	if s.cfg.Declaration != nil && (len(s.cfg.Agents) > 0 || s.cfg.Events != nil) {
+		wg.Go(func() {
+			w := eventWatcher{spec: s.cfg.Declaration, hook: s.cfg.Events, store: s.store, dir: stateDir, logger: s.logger, now: time.Now}
+			w.Run(ctx)
+		})
+	}
 	wg.Wait()
 }
 

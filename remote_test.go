@@ -223,6 +223,25 @@ func TestRemotePanel(t *testing.T) {
 			t.Fatal("secret in history")
 		}
 	}
+	// An agent needs no Origin, but a browser cannot pass for one.
+	agentToken := filepath.Join(t.TempDir(), "agent")
+	if err := os.WriteFile(agentToken, []byte("fixture-agent"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agents = []AgentSpec{{ID: "keeper", TokenFile: agentToken, Recheck: true}}
+	for from, want := range map[string]int{"": 202, "https://other.example.org": 403} {
+		r := httptest.NewRequest("POST", origin+checks, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer fixture-agent")
+		if from != "" {
+			r.Header.Set("Origin", from)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("agent from %q: got %d, want %d", from, w.Code, want)
+		}
+		s.rechecks.Wait()
+	}
 	request("/session/logout", "{}", cookie, origin, 200)
 	request(overview, "", cookie, "", 401)
 	cookie = login()

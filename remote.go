@@ -79,7 +79,8 @@ func configureRemote(ctx context.Context, origin string, client *http.Client, ed
 	return a, nil
 }
 
-func (a *remoteAuth) allowed(r *http.Request) bool {
+// Browsers name the origin of every POST. A program with an agent token has none.
+func (a *remoteAuth) allowed(r *http.Request, agent bool) bool {
 	if "https://"+r.Host != a.origin {
 		return false
 	}
@@ -88,7 +89,7 @@ func (a *remoteAuth) allowed(r *http.Request) bool {
 	}
 	origin := r.Header.Get("Origin")
 	site := r.Header.Get("Sec-Fetch-Site")
-	if r.Method == http.MethodPost && origin != a.origin {
+	if r.Method == http.MethodPost && origin != a.origin && !(agent && origin == "") {
 		return false
 	}
 	return (origin == "" || origin == a.origin) && (site == "" || site == "none" || site == "same-origin" || r.Method == http.MethodGet && r.URL.Path == "/")

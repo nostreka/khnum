@@ -19,7 +19,7 @@ import (
 func runRecheck(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("recheck", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	serverURL := fs.String("server", "http://127.0.0.1:8090", "loopback URL of a running khnum serve instance")
+	serverURL := fs.String("server", "http://127.0.0.1:8090", "loopback http or remote https URL of a running khnum serve instance")
 	tokenFile := fs.String("token-file", "", "path to session token file (defaults to KHNUM_TOKEN env var)")
 	asJSON := fs.Bool("json", false, "print output as JSON")
 	wait := fs.Bool("wait", true, "wait for the triggered recheck operation to complete")
@@ -37,7 +37,7 @@ func runRecheck(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	baseURL, err := validateLocalServerURL(*serverURL)
+	baseURL, err := validateServerURL(*serverURL)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
@@ -192,13 +192,13 @@ func formatRecheckOperation(op RecheckOperation) string {
 	return strings.Join(parts, " ")
 }
 
-func validateLocalServerURL(raw string) (string, error) {
+func validateServerURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("server must be a local http:// loopback URL without credentials, query or fragment")
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("server must be an https:// or loopback http:// URL without credentials, query or fragment")
 	}
-	if !isLoopbackHost(u.Hostname()) {
-		return "", fmt.Errorf("refusing non-loopback server %q", raw)
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return "", fmt.Errorf("refusing unencrypted http to non-loopback server %q", raw)
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	return u.String(), nil
