@@ -95,13 +95,18 @@ func runPlan(args []string, out, stderr io.Writer) int {
 
 // Planning and execution share this reading so they cannot disagree on a scope.
 func localPlan(path, basisPath, policyPath, proposedPath string) (machinePlan, hostPolicy, error) {
-	fail := func(err error) (machinePlan, hostPolicy, error) { return machinePlan{}, hostPolicy{}, err }
 	f, err := os.Open(path)
 	if err != nil {
-		return fail(err)
+		return machinePlan{}, hostPolicy{}, err
 	}
 	defer f.Close()
-	roles, err := readDeclaration(f, builtInResources)
+	return readPlan(f, path, basisPath, policyPath, proposedPath, false)
+}
+
+// The path only names the declaration in messages.
+func readPlan(declaration io.Reader, path, basisPath, policyPath, proposedPath string, skipHTTP bool) (machinePlan, hostPolicy, error) {
+	fail := func(err error) (machinePlan, hostPolicy, error) { return machinePlan{}, hostPolicy{}, err }
+	roles, err := readDeclaration(declaration, builtInResources)
 	if err != nil {
 		return fail(fmt.Errorf("%s:%w", path, err))
 	}
@@ -116,7 +121,7 @@ func localPlan(path, basisPath, policyPath, proposedPath string) (machinePlan, h
 			return fail(err)
 		}
 	}
-	p := machinePlan{Machine: host, Policy: []scopePolicy{}, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
+	p := machinePlan{Machine: host, skipHTTP: skipHTTP, Policy: []scopePolicy{}, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
 	p.Installation, err = installationID("/etc/machine-id")
 	if err != nil {
 		p.unknown("/etc/machine-id", "cannot identify this installation")

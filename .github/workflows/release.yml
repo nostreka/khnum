@@ -58,7 +58,7 @@ jobs:
             -ldflags "-s -w" \
             -o "$stage/examples/khnum-probe" ./examples/probe
           cp LICENSE README.md "$stage/"
-          cp examples/*.json "$stage/examples/"
+          cp examples/*.json examples/khnum-follow.* "$stage/examples/"
           if [ "${{ matrix.native }}" = "true" ]; then
             ver=$("$stage/khnum" version)
             echo "$ver"

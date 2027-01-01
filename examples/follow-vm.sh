@@ -1,0 +1,237 @@
+#!/bin/bash
+# Run from the repository root with an Ubuntu Noble amd64 cloud image, the
+# smartmontools .deb from Noble, the official Caddy .deb and the etcd-server .deb
+# from Noble. Only the disposable guest installs packages.
+set -eu
+umask 022
+image=$(realpath "$1")
+lab=$(mktemp -d)
+trap 'rm -rf "$lab"' EXIT
+mkdir "$lab/seed" "$lab/data"
+CGO_ENABLED=0 go build -o "$lab/data/khnum" .
+cp "$2" "$lab/data/smartmontools.deb"
+cp "$3" "$lab/data/caddy.deb"
+cp "$4" "$lab/data/etcd-server.deb"
+cp examples/khnum-follow.* "$lab/data/"
+cd "$lab"
+truncate -s 64M drive
+printf 'instance-id: follow-test\nlocal-hostname: lab-01\n' >seed/meta-data
+cat >seed/user-data <<'CLOUD'
+#cloud-config
+users: []
+bootcmd:
+  - systemctl mask --now --no-block snapd.service snapd.socket snapd.seeded.service serial-getty@ttyS0.service
+runcmd:
+  - mkdir /lab
+  - mount -o ro LABEL=LAB /lab
+  - bash /lab/check >/dev/ttyS0 2>&1 || echo LAB-FAILED >/dev/ttyS0
+  - poweroff
+CLOUD
+cat >data/check <<'GUEST'
+set -eu -o pipefail
+umask 077
+cd /root
+test "$(hostname)" = lab-01
+install -m 755 /lab/khnum /usr/local/bin/khnum
+
+# A local package source, since the guest has no network.
+mkdir -m 755 /srv/repo
+install -m 644 /lab/caddy.deb /lab/smartmontools.deb /lab/etcd-server.deb /srv/repo/
+(
+    cd /srv/repo
+    for deb in *.deb; do
+        dpkg-deb -f "$deb"
+        printf 'Filename: ./%s\nSize: %s\nSHA256: %s\n\n' "$deb" "$(stat -c %s "$deb")" "$(sha256sum "$deb" | cut -d ' ' -f 1)"
+    done
+) >/srv/repo/Packages
+chmod 644 /srv/repo/*
+rm -rf /etc/apt/sources.list.d/* /etc/apt/sources.list
+echo 'deb [trusted=yes] file:/srv/repo ./' >/etc/apt/sources.list
+chmod 644 /etc/apt/sources.list
+
+for i in 0 1; do
+    truncate -s 64M "member$i"
+    losetup "/dev/loop10$i" "member$i" 2>/dev/null || { mknod "/dev/loop10$i" b 7 "10$i"; losetup "/dev/loop10$i" "member$i"; }
+done
+mdadm --create /dev/md0 --run --level=1 --raid-devices=2 --metadata=1.2 /dev/loop100 /dev/loop101
+mdadm --wait /dev/md0 || true
+
+apt-get -qq update
+
+
+# The panel's user owns the repository. Root only reads it.
+useradd --create-home panel
+install -d -o panel -g panel /srv/git
+as_panel() { (cd /home/panel && umask 022 && runuser -u panel -- "$@"); }
+repo=/srv/git/machines.git
+as_panel git init -q --bare -b main $repo
+as_panel git clone -q $repo /home/panel/work 2>/dev/null
+as_panel git -C /home/panel/work config user.name Ann
+as_panel git -C /home/panel/work config user.email ann@example.org
+work=/home/panel/work/machines.yaml
+
+# declare_all CONTENT ARRAYS [CADDY-PORT ETCD-PORT]
+declare_all() {
+    cat >desired.yaml <<YAML
+version: 1
+machines:
+  lab-01:
+    roles:
+      test_file:
+        content: $1
+      disk_health:
+        arrays: [$2]
+        drives: [/dev/nvme0n1]
+YAML
+    test -z "${3-}" || cat >>desired.yaml <<YAML
+      caddy:
+        routes:
+          - listen: 127.0.0.1:$3
+            upstream: 127.0.0.1:9000
+      etcd: {port: $4}
+YAML
+}
+push() {
+    as_panel git -C /home/panel/work pull -q --ff-only origin main 2>/dev/null || true
+    install -o panel -g panel -m 644 desired.yaml $work
+    as_panel git -C /home/panel/work add .
+    as_panel git -C /home/panel/work commit -q -m "$1"
+    as_panel git -C /home/panel/work push -q origin HEAD:main
+}
+tip() { as_panel git --git-dir=$repo rev-parse main; }
+cat >look.py <<'PY'
+import json, sys
+status = json.load(open("/var/lib/khnum/follow.json"))
+revision, want = sys.argv[1], dict(x.split("=") for x in sys.argv[2:])
+have = {r["role"]: r["state"] + "/" + r.get("health", "") for r in status["roles"] or []}
+sys.exit(status.get("revision") != revision or "problem" in status or have != want)
+PY
+# settled ROLE=STATE/HEALTH... waits until the units have taken up the branch.
+settled() {
+    for i in {1..100}; do
+        if python3 look.py "$(tip)" "$@" 2>/dev/null; then cat /var/lib/khnum/follow.json; echo; return; fi
+        sleep 0.2
+    done
+    cat /var/lib/khnum/follow.json; systemctl status --no-pager khnum-follow.service; exit 1
+}
+idle() { for i in {1..100}; do test "$(systemctl is-active khnum-follow.service)" != activating && return; sleep 0.1; done; exit 1; }
+attempts() { find /var/lib/khnum/attempts -name '*.jsonl' | wc -l; }
+since() { python3 -c 'import json, sys; print([(r["since"], r["scope"]) for r in json.load(open("/var/lib/khnum/follow.json"))["roles"] if r["role"] == sys.argv[1]])' "$1"; }
+has() { grep -q -- "$1" "$2" || { echo "missing $1 in $2"; exit 1; }; }
+lacks() { ! grep -q -- "$1" "$2" || { echo "unexpected $1 in $2"; exit 1; }; }
+proxied() { curl -fsS "http://127.0.0.1:$1/" | grep -q '"smart": "ok"'; }
+closed() { result=0; curl -sS "http://127.0.0.1:$1/" 2>/dev/null || result=$?; test "$result" = 7; }
+file=/var/lib/khnum/test-file
+
+echo '== a push from an editor reaches a clean machine'
+declare_all first md0
+push 'First declaration'
+install -m 644 /lab/khnum-follow.service /lab/khnum-follow.path /lab/khnum-follow.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now khnum-follow.path khnum-follow.timer
+settled test_file=in_place/ disk_health=in_place/ok
+grep -qx first $file
+declare_all second md0
+push 'Second content'
+settled test_file=in_place/ disk_health=in_place/ok
+grep -qx second $file
+
+echo '== a save in the panel reaches the machine'
+cat >/home/panel/panel.json <<JSON
+{"scopes":[{"id":"s","name":"S","checks":[]}],"checks":[],"declaration":{"repository":"$repo","branch":"main","path":"machines.yaml"}}
+JSON
+chown panel /home/panel/panel.json
+systemd-run --quiet --unit=panel --uid=panel --working-directory=/home/panel khnum serve -config panel.json -db panel.db -token-file token
+for i in {1..50}; do test ! -s /home/panel/token || break; sleep 0.1; done
+cat >panel.py <<'PY'
+import json, sys, urllib.request
+token = open("/home/panel/token").read().strip()
+def call(body=None):
+    request = urllib.request.Request("http://127.0.0.1:8090/api/declaration", json.dumps(body).encode() if body else None, {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(request))
+view = call()
+if sys.argv[1] == "save":
+    edit = dict(view["machines"][0], base=view["revision"])
+    edit["disk_health"]["arrays"] = []
+    preview = call(edit)
+    print(call(dict(edit, save_on=preview["revision"])))
+else:
+    print(json.dumps(view["followed"]))
+    assert view["followed"]["revision"] == view["revision"] or sys.argv[1] == "old", view
+    assert "repository" not in view["followed"]
+PY
+python3 panel.py save
+settled test_file=in_place/ disk_health=in_place/ok
+has '"arrays":\[\]' /etc/khnum/disk-health.json
+python3 panel.py show
+
+echo '== repeated events'
+count=$(attempts)
+stat -c '%i %Y' $file /etc/khnum/disk-health.json >before
+for i in {1..8}; do systemctl start khnum-follow.service; done
+stat -c '%i %Y' $file /etc/khnum/disk-health.json | cmp - before
+test "$(attempts)" = "$count"
+
+echo '== missed events'
+systemctl stop khnum-follow.path khnum-follow.timer
+idle
+declare_all third ''; push 'Missed'; older=$(tip)
+declare_all fourth ''; push 'Missed too'
+grep -qx second $file
+systemctl start khnum-follow.timer khnum-follow.path
+settled test_file=in_place/ disk_health=in_place/ok
+grep -qx fourth $file
+test "$(attempts)" = $((count + 1))
+
+echo '== a disruptive change waits, the service keeps working'
+declare_all fourth '' 8080 2379; push 'Add a proxy and etcd'
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+proxied 8080
+declare_all fifth '' 8081 2381; push 'Move both'
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=waiting/ok
+grep -qx fifth $file
+proxied 8080
+closed 8081
+since caddy >asked
+echo '# a comment' >>desired.yaml; push 'Comment'
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=waiting/ok
+since caddy | cmp - asked
+has 'GET http://127.0.0.1:2379/health' /var/lib/khnum/follow.json
+idle
+for role in caddy etcd; do
+    scope=$(python3 -c 'import json, sys; print([r["scope"] for r in json.load(open("/var/lib/khnum/follow.json"))["roles"] if r["role"] == sys.argv[1]][0])' $role)
+    khnum apply --id by-hand-$role --role $role --accept "$scope" --now desired.yaml | tee result
+    lacks '"problems"' result
+done
+has 'GET http://127.0.0.1:2381/health' result
+systemctl start khnum-follow.service
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+proxied 8081
+
+echo '== a local edit stays, an independent role goes on'
+echo '{"arrays":["md0"],"drives":[]}' >/etc/khnum/disk-health.json
+declare_all sixth md0 8081 2381; push 'Change both'
+settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
+has '/etc/khnum/disk-health.json: drift' /var/lib/khnum/follow.json
+has '"drives":\[\]' /etc/khnum/disk-health.json
+grep -qx sixth $file
+
+echo '== an older branch does not take the machine back'
+as_panel git --git-dir=$repo update-ref refs/heads/main "$older"
+for i in {1..50}; do ! grep -q 'does not continue' /var/lib/khnum/follow.json || break; sleep 0.2; done
+has 'does not continue' /var/lib/khnum/follow.json
+grep -qx sixth $file
+python3 panel.py old
+echo LAB-PASSED
+GUEST
+chmod 755 data
+chmod 644 data/check
+genisoimage -quiet -rock -joliet -volid cidata -output seed.img seed
+genisoimage -quiet -rock -joliet -volid LAB -output data.img data
+timeout 120 qemu-system-x86_64 -accel kvm -m 1536 -smp 2 -nic user,restrict=on -nographic -no-reboot \
+    -drive "file=$image,format=qcow2,if=virtio,snapshot=on" \
+    -drive file=seed.img,format=raw,if=virtio,readonly=on \
+    -drive file=data.img,format=raw,if=virtio,readonly=on \
+    -drive file=drive,format=raw,if=none,id=nvme -device nvme,drive=nvme,serial=lab >console 2>&1 || { grep -B 30 LAB-FAILED console || tail -30 console; exit 1; }
+grep -E 'LAB-|^\{|^==|^not applied' console || true
+grep -q '^LAB-PASSED' console || { grep -B 30 LAB-FAILED console || tail -30 console; exit 1; }

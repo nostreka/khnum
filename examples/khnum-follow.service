@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply routine changes from the accepted branch
+# A quick series of pushes must not stop the path unit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/khnum follow --repository /srv/git/machines.git --path machines.yaml
+# 1 means that a change waits, is blocked or failed. The status file tells which.
+SuccessExitStatus=1
+StandardOutput=null
+StateDirectory=khnum
+# Never stop a package installation halfway.
+KillMode=process

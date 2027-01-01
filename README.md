@@ -324,6 +324,9 @@ bash examples/disk-health-vm.sh noble-server-cloudimg-amd64.img smartmontools.de
 bash examples/caddy-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb caddy.deb
 ```
 
+[examples/follow-vm.sh](examples/follow-vm.sh) takes the files of
+`caddy-vm.sh` followed by `etcd-server.deb` and checks the next section with real pushes and the panel.
+
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
 and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official
 Caddy 2.11.4 amd64 package. From the source tree run
@@ -336,6 +339,61 @@ QEMU uses a disposable overlay and restricted networking. Inside the guest
 `nobody` runs the planner. The test compares package, file, process and
 live configuration snapshots across reads, including a stale upstream that
 still answers HTTP 200.
+
+#### Apply routine changes from the accepted branch
+
+`khnum follow` reads the declaration from a branch of a bare Git repository on
+the same machine, plans it and applies every role whose change is routine. It
+does not matter who moved the branch, an editor with `git push` or the panel.
+
+```sh
+sudo khnum follow --repository /srv/git/machines.git --path machines.yaml
+```
+
+To run it by itself, put `khnum` in `/usr/local/bin`, set the repository, branch
+and file in the units from `examples` and install them:
+
+```sh
+sudo cp examples/khnum-follow.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now khnum-follow.path khnum-follow.timer
+```
+
+The path unit starts it after a push and the timer makes up for missed events
+every five minutes. Any other trigger can start the same service. An event
+carries no change: each run reads the newest commit, so late and repeated
+events do nothing. If the branch moves while a change is planned, the run
+starts over with the new commit.
+
+Whoever can move this branch changes the machine within the built-in roles,
+so protect it in the receive hooks. Root reads the repository with the rights of its
+owner. Add `--policy POLICY.json` to the service to restrict the machine further.
+
+The result is printed and kept in `/var/lib/khnum/follow.json`. **Machines →
+Configuration** and `followed` in `GET /api/declaration` show it on the panel of
+the same machine, as three separate facts. `revision` is the newest commit that
+was read, `state` is what happened to the change of a role and `health` is what
+its service answers now (`ok`, `failing` or `unknown`).
+
+| `state` | Meaning |
+| --- | --- |
+| `in_place` | The machine matches the branch |
+| `pending` | The change is being applied |
+| `waiting` | It needs a maintenance window or approval. `khnum follow` never uses `--now`. Until Khnum has windows, apply it by hand with `khnum apply` |
+| `blocked` | A local edit, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
+| `failed` | The attempt changed nothing or only a part. One commit gets three attempts at the same change, one in each run. After that fix the cause and push a commit or apply by hand |
+| `unknown` | The effect of the last attempt is not established. Nothing is tried again until you look at the machine and apply the role by hand |
+
+- Roles are independent. One that waits or is blocked does not hold up others.
+- `since` and `scope` of a waiting change stay the same when a new commit does
+  not change its effect, so nobody has to decide about it twice.
+- The branch has to continue from the last commit that was read. A rewritten or restored
+  older branch stops everything with a `problem` and never takes the machine
+  back. To revert, push a new commit. To accept a rewritten branch, remove
+  `/var/lib/khnum/follow.json`.
+- Removing a role from the declaration leaves its files and services in place.
+- It exits 0 when every role is in place, 1 when one is not and 2 when it could
+  not finish.
 
 ### Edit a machine declaration in the panel
 
@@ -357,7 +415,8 @@ addresses of Caddy routes and the lists of arrays and drives.
   `--basis` file to use its last verified values.
 - **Send for review** publishes a Git pull request. **Save to main** commits
   directly to the configured branch. Both go through receive hooks, record
-  the caller as author and the preview revision as parent, and change no machine.
+  the caller as author and the preview revision as parent. Neither changes a
+  machine, unless it [follows the branch](#apply-routine-changes-from-the-accepted-branch).
 - Only the edited values change in the file. Comments, formatting and entries
   this version does not know keep their bytes. If a value is written in a way
   that rules this out, such as with an anchor, Khnum asks you to edit it in Git.

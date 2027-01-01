@@ -1,0 +1,10 @@
+[Unit]
+Description=Make up for missed changes of the accepted branch
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=5min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
