@@ -48,9 +48,10 @@ type attempt struct {
 	Target           string    `json:"target,omitempty"`
 	Before           string    `json:"before,omitempty"`
 	Desired          string    `json:"desired,omitempty"`
+	Drift            string    `json:"drift,omitempty"`
 	Inode            uint64    `json:"inode,omitempty"` // of the prepared file, set when writing
 	At               time.Time `json:"at,omitzero"`
-	// Target, Before, Desired and Inode describe the current step.
+	// Target, Before, Desired, Drift and Inode describe the current step.
 	Done []string `json:"done,omitempty"`
 	Left []string `json:"left,omitempty"`
 	// Waives the maintenance window for this attempt only.
@@ -289,7 +290,7 @@ func (s *targetState) run(p *machinePlan, a *attempt) error {
 
 func (s *targetState) step(p *machinePlan, a *attempt) error {
 	x := p.observation(a.Left[0])
-	a.Target, a.Before, a.Desired, a.Inode = a.Left[0], x.Live, x.Desired, 0
+	a.Target, a.Before, a.Desired, a.Drift, a.Inode = a.Left[0], x.Live, x.Desired, x.Drift, 0
 	if strings.HasPrefix(a.Target, "listener ") {
 		return s.activate(p, a, services[a.Role])
 	}
@@ -333,6 +334,11 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 	if a.Role == "caddy" && (isPackage || isUnit) {
 		if err := p.loadsExpected(a, caddyfilePath); err != nil {
 			return err
+		}
+	}
+	if reloadsSystemd(a.Target) {
+		if units := waitingUnits(p.drift); len(units) > 0 {
+			return fmt.Errorf("reloading systemd would load ignored changes of %s", strings.Join(units, ", "))
 		}
 	}
 	if err := s.record(a, "writing", 0); err != nil {
@@ -499,16 +505,44 @@ func (s *targetState) advanceBasis(a *attempt, live string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	target := observedTarget{Role: a.Role, Target: a.Target, Live: live, Desired: a.Desired, Decision: "update"}
+	target := observedTarget{Role: a.Role, Target: a.Target, Live: live, Desired: a.Desired, Decision: "update", Drift: a.Drift}
 	p := machinePlan{Machine: a.Machine, basis: basis, Observe: []observedTarget{target}}
 	if !p.recordVerified(a.Target, &p) {
 		return fmt.Errorf("cannot verify %s", a.Target)
 	}
-	data, err := yaml.Marshal(p.basis)
+	return s.saveBasis(p.basis)
+}
+
+func (s *targetState) saveBasis(basis planBasis) error {
+	data, err := yaml.Marshal(basis)
 	if err != nil {
 		return err
 	}
 	return installFile(s.basisPath(), data, 0o600, false, nil)
+}
+
+// Remember what a fresh plan shows without any write: a value that the
+// declaration accepted, and which targets had no open conflict under reconcile.
+// Name the only role that the caller may settle, or none for the whole branch.
+func (s *targetState) settleDrift(p *machinePlan, role string) error {
+	before := slices.Clone(p.basis)
+	for i := range p.basis {
+		e := &p.basis[i]
+		if role != "" && e.Role != role {
+			continue
+		}
+		x := p.observation(e.Target)
+		e.Reconcile = x.Drift == "reconcile" && x.Role == e.Role && (e.Reconcile || e.Applied != "" && e.Applied == x.Live)
+	}
+	for _, x := range p.Observe {
+		if x.Decision == "unchanged" && (role == "" || x.Role == role) {
+			p.recordVerified(x.Target, p)
+		}
+	}
+	if slices.Equal(before, p.basis) {
+		return nil
+	}
+	return s.saveBasis(p.basis)
 }
 
 // Report an attempt. If its process is gone, establish the effect first.
@@ -627,6 +661,15 @@ func (r roleResource) target() string {
 	return r.kind + " " + r.name
 }
 
+// A refused change leaves the basis alone. The file may be a draft, and a value
+// in it that matches a local edit must not pass for a decision to keep the edit.
+func (s *targetState) accept(p *machinePlan, policy hostPolicy, role, accepted string, a *attempt) error {
+	if err := p.authorize(policy, role, accepted, a); err != nil {
+		return err
+	}
+	return s.settleDrift(p, role)
+}
+
 func runApply(args []string, out, stderr io.Writer) int {
 	var role, accepted, policyPath string
 	a := attempt{}
@@ -678,7 +721,7 @@ func runApply(args []string, out, stderr io.Writer) int {
 	if err != nil {
 		return refuse(err)
 	}
-	if err := p.authorize(policy, role, accepted, &a); err != nil {
+	if err := s.accept(&p, policy, role, accepted, &a); err != nil {
 		return refuse(err)
 	}
 	if err := s.begin(&a); err != nil {

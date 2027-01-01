@@ -93,6 +93,9 @@ func (p *machinePlan) caddy(r declaredRole, allowProbes bool) {
 	f := p.files[caddyfilePath]
 	f.check = checkCaddyfile
 	p.files[caddyfilePath] = f
+	if p.ignores(r, runningConfig) {
+		return // it may not serve the declared routes
+	}
 	if !stopped {
 		p.running(r, config)
 	} else if err := checkCaddyfile(config); err != nil {

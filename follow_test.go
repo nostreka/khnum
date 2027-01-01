@@ -40,15 +40,17 @@ func newFollowLab(t *testing.T) *followLab {
 		}
 		r := roles[0]
 		r.resources = []roleResource{{"file", l.file}}
-		p := machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}}
+		p := machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}, drift: l.policy.Drift}
 		if path := s.currentBasis(); path != "" {
 			p.basis, err = readBasis(path, "lab")
 			must(t, err)
 		}
 		a := next("x", r.content)
 		p.files = map[string]plannedFile{l.file: {content: r.content, mode: 0o644, check: l.check}}
-		p.compare(r, l.file, a.Before, a.Desired, "affect no service", "routine")
-		p.observe(r, l.file, a.Before, a.Desired)
+		if !p.ignores(r, l.file) {
+			p.compare(r, l.file, a.Before, a.Desired, "affect no service", "routine")
+			p.observe(r, l.file, a.Before, a.Desired)
+		}
 		if l.planned != nil {
 			l.planned()
 		}
@@ -147,6 +149,103 @@ func TestFollowKeepsLocalEdits(t *testing.T) {
 	l.follow("blocked", "hotfix", 2)
 	edit("one")
 	l.follow("in_place", "three", 3)
+}
+
+// A draft that happens to contain a local edit must not decide to keep it.
+func TestApplySettlesOnlyTheAcceptedRole(t *testing.T) {
+	l := newFollowLab(t)
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+	must(t, os.WriteFile(l.file, []byte("hotfix"), 0o644))
+	draft := func() machinePlan {
+		p, _, err := l.plan("version: 1\nmachines: {lab: {roles: {test_file: {content: hotfix}}}}\n")
+		must(t, err)
+		other := declaredRole{name: "other", resources: []roleResource{{"file", "/other"}}}
+		p.roles = append(p.roles, other)
+		p.compare(other, "/other", "absent", "new", "affect no service", "routine")
+		p.observe(other, "/other", "absent", "new")
+		return p
+	}
+	before, err := os.ReadFile(l.state.basisPath())
+	must(t, err)
+	p := draft()
+	scope := p.scope(l.policy, "other").fingerprint()
+	for role, accepted := range map[string]string{"test_file": p.scope(l.policy, "test_file").fingerprint(), "other": "sha256:0"} {
+		p := draft()
+		if l.state.accept(&p, l.policy, role, accepted, &attempt{ID: "refused", Actor: "ann"}) == nil {
+			t.Fatal("accepted", role)
+		}
+	}
+	must(t, l.state.accept(&p, l.policy, "other", scope, &attempt{ID: "accepted", Actor: "ann"}))
+	if after, err := os.ReadFile(l.state.basisPath()); err != nil || string(after) != string(before) {
+		t.Fatalf("%v\n%s", err, after)
+	}
+	l.follow("blocked", "hotfix", 1)
+}
+
+func TestFollowDriftPolicy(t *testing.T) {
+	l := newFollowLab(t)
+	edit := func(content string) { must(t, os.WriteFile(l.file, []byte(content), 0o644)) }
+	mode := func(m string) { l.policy.Drift = map[string]string{l.file: m} }
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+
+	// The declaration accepts an edit, so the next change builds on it.
+	edit("hotfix")
+	l.follow("blocked", "hotfix", 1)
+	l.push("hotfix", "accept")
+	l.follow("in_place", "hotfix", 1)
+	l.push("two", "second")
+	l.follow("in_place", "two", 2)
+
+	// An edit from before reconcile stays until somebody decides.
+	edit("conflict")
+	mode("reconcile")
+	l.follow("blocked", "conflict", 2)
+	l.push("three", "third")
+	l.follow("blocked", "conflict", 2)
+	basis, err := readBasis(l.state.basisPath(), "lab")
+	must(t, err)
+	basis[0] = basisEntry{Machine: "lab", Role: "test_file", Target: l.file, Adopt: liveFile(l.file)}
+	must(t, l.state.saveBasis(basis))
+	l.follow("in_place", "three", 3)
+
+	// The same for a deletion. Without its entry the missing file is created.
+	l.policy.Drift = nil
+	l.follow("in_place", "three", 3)
+	must(t, os.Remove(l.file))
+	mode("reconcile")
+	l.follow("blocked", "", 3)
+	must(t, l.state.saveBasis(planBasis{}))
+	l.follow("in_place", "three", 4)
+
+	// Later edits are undone, also when the same one keeps coming back.
+	for n := range followTries + 2 {
+		edit("again")
+		l.follow("in_place", "three", 5+n)
+	}
+	attempts := 4 + followTries + 2
+	must(t, os.Remove(l.file))
+	attempts++
+	l.follow("in_place", "three", attempts)
+	l.policy.RequireWindow = true
+	edit("waits")
+	l.follow("waiting", "waits", attempts)
+	l.policy.RequireWindow = false
+	attempts++
+	l.follow("in_place", "three", attempts)
+
+	mode("ignore")
+	edit("mine")
+	l.push("four", "fourth")
+	if role := l.follow("in_place", "mine", attempts); len(role.Ignored) != 1 {
+		t.Fatalf("%+v", role)
+	}
+	// Neither policy takes back what was edited in the meantime.
+	mode("reconcile")
+	l.follow("blocked", "mine", attempts)
+	l.policy.Drift = nil
+	l.follow("blocked", "mine", attempts)
 }
 
 func TestFollowWaitsWithOneQuestion(t *testing.T) {

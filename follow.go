@@ -37,6 +37,7 @@ type followedRole struct {
 	Scope   string    `json:"scope"`
 	Since   time.Time `json:"since"` // unchanged while a new commit has the same effect
 	Reasons []string  `json:"reasons,omitempty"`
+	Ignored []string  `json:"ignored,omitempty"` // targets that the policy leaves alone
 	// The newest attempt for the role, also one made by hand.
 	Attempt     string        `json:"attempt,omitempty"`
 	Effect      string        `json:"effect,omitempty"`
@@ -147,6 +148,9 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	if err := f.state.settleDrift(&p, ""); err != nil {
+		return false, err
+	}
 	attempts, err := f.state.attempts()
 	if err != nil {
 		return false, err
@@ -185,7 +189,7 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	}
 	if f.policyPath != "" {
 		active, err := readPolicy(f.policyPath, p.Machine)
-		if err != nil || active != policy {
+		if err != nil || active.settings() != policy.settings() {
 			return false, err
 		}
 	}
@@ -225,19 +229,32 @@ func (f *follower) assess(p *machinePlan, policy hostPolicy, r declaredRole, att
 		}
 	}
 	role.Attempt, role.Effect, role.AttemptedAt = last.ID, last.Effect, last.At
+	for _, t := range scope.Targets {
+		if t.Decision == "ignored" {
+			role.Ignored = append(role.Ignored, t.Target)
+		}
+	}
 
 	a := &attempt{Actor: "khnum follow", Revision: f.status.Revision}
-	for n := 1; n <= followTries && !f.tried[a.Revision+r.name]; n++ {
+	// The same local edit can return under one commit, so success starts a new count.
+	for n, failed := 1, 0; failed < followTries && !f.tried[a.Revision+r.name]; n++ {
 		id := fmt.Sprintf("main-%.12s-%.12s-%d", a.Revision, strings.TrimPrefix(d.Scope, "sha256:"), n)
-		if !slices.ContainsFunc(attempts, func(a attempt) bool { return a.ID == id }) {
+		i := slices.IndexFunc(attempts, func(a attempt) bool { return a.ID == id })
+		if i < 0 {
 			a.ID = id
 			break
+		}
+		failed++
+		if attempts[i].Effect == "written" {
+			failed = 0
 		}
 	}
 	auth, reasons := schedule.permission(p, d, a, attempts, time.Now())
 	var ready *attempt
 	switch {
-	case len(scope.Actions) == 0 && !slices.ContainsFunc(scope.Targets, func(t observedTarget) bool { return t.Live == "" || t.Live != t.Desired }):
+	case len(scope.Actions) == 0 && !slices.ContainsFunc(scope.Targets, func(t observedTarget) bool {
+		return t.Decision != "ignored" && (t.Live == "" || t.Live != t.Desired)
+	}):
 		role.State = "in_place"
 	case last.Effect == "unknown":
 		// Only a later attempt by hand shows that somebody looked into it.
@@ -291,15 +308,23 @@ func (f *follower) note(a *attempt, err error) {
 
 // A change that waits leaves the service as it was, so ask where it listens now.
 func (p *machinePlan) serving(r declaredRole, inPlace bool) []netip.AddrPort {
-	if _, ok := services[r.name]; ok {
-		if inPlace {
+	if svc, ok := services[r.name]; ok {
+		x := p.observation("listener " + r.name)
+		if x.Decision == "ignored" {
+			x.Live = svc.listener()
+		} else if inPlace {
 			return []netip.AddrPort{r.client}
 		}
 		// Somebody else may hold the declared port.
-		if addr, ok := parseEndpoint(p.observation("listener " + r.name).Live); ok {
+		if addr, ok := parseEndpoint(x.Live); ok {
 			return []netip.AddrPort{addr}
 		}
 		return nil
+	}
+	if r.name == "caddy" && p.observation(runningConfig).Decision == "ignored" {
+		if data, err := caddyConfig(); err == nil {
+			return configListeners(data)
+		}
 	}
 	if r.name == "caddy" && !inPlace && len(p.listening) > 0 {
 		return p.listening
