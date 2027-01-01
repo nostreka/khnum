@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -223,7 +224,7 @@ func TestDeclarationAPI(t *testing.T) {
 		git("-C", work, "commit", "-q", "-m", "Edit by hand")
 		git("-C", work, "push", "-q", repo, "main")
 	}
-	push(editedYAML)
+	push("version: 1\nmachines:\n  lab-01:\n    roles:\n      etcd: {port: 2379}\n")
 	file := func() string { return git("--git-dir="+repo, "show", "main:machines.yaml") }
 
 	cfg, err := ParsePanelConfig(fmt.Appendf(nil, `{"scopes":[{"id":"s","name":"S","checks":[]}],"checks":[],"declaration":{"repository":%q,"branch":"main","path":"machines.yaml"}}`, repo))
@@ -253,6 +254,13 @@ func TestDeclarationAPI(t *testing.T) {
 			t.Fatal(w.Body)
 		}
 	}
+	var serviceOnly declarationView
+	call("editor", http.MethodGet, "", 200, &serviceOnly)
+	if serviceOnly.Machines == nil || len(serviceOnly.Machines) != 0 {
+		t.Fatalf("expected an empty machines array, got %#v", serviceOnly.Machines)
+	}
+
+	push(editedYAML)
 	var view declarationView
 	call("editor", http.MethodGet, "", 200, &view)
 	if view.Text != editedYAML || !view.CanEdit || strings.Join(view.Unknown, " ") != "owner machines.lab-01.policy machines.lab-02.roles.future_role" {
@@ -360,9 +368,13 @@ func TestDeclarationAPI(t *testing.T) {
 }
 
 func TestMergeEditRespectsServicePorts(t *testing.T) {
-	base, err := readEditable(editedYAML)
+	text := strings.Replace(editedYAML, "port: 2379", "port: 2379, future: x", 1)
+	base, err := readEditable(text)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(base.unknown, "machines.lab-02.roles.etcd.future") {
+		t.Fatalf("missing unknown service field: %v", base.unknown)
 	}
 	for _, port := range []string{"2379", "2380", "8082"} {
 		mine := copyParams(t, base.machine("lab-02"))
@@ -377,7 +389,7 @@ func TestMergeEditRespectsServicePorts(t *testing.T) {
 		if err != nil || len(conflicts) != 0 {
 			t.Fatal(conflicts, err)
 		}
-		want := strings.Replace(editedYAML, "8080', upstream:", "8082', upstream:", 1)
+		want := strings.Replace(text, "8080', upstream:", "8082', upstream:", 1)
 		if after.text != want {
 			t.Fatalf("unexpected edit:\n%s", after.text)
 		}
