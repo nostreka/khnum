@@ -193,6 +193,7 @@ func (a *remoteAuth) authorize(ctx context.Context, rec sessionRecord, now func(
 	}
 	return Principal{
 		Actor:      "oidc:" + grant.Sub,
+		CanApply:   grant.Roles["apply"][a.org] != "",
 		CanRecheck: grant.Roles["recheck"][a.org] != "",
 		CanEdit:    grant.Roles["edit"][a.org] != "",
 		CanCommit:  grant.Roles["commit"][a.org] != "",

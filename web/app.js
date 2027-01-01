@@ -76,6 +76,7 @@
   const state = {
     authenticated: false,
     canRecheck: true,
+    canApply: false,
     selectedScope: readScopeFromURL(),
     selectedResource: readResourceFromURL(),
     resources: new Map(),
@@ -1273,6 +1274,18 @@
     if (state.data && operationsShown()) keepFocus(renderOperations);
   }
 
+  // Keep the identity of an unanswered change across reloads and sign-in.
+  // The key binds the rest of the POST. Never replay a different target or revision.
+  function changeKey(actor, operation, machine, revision) {
+    return "khnum.apply." + JSON.stringify([actor, operation, machine, revision]);
+  }
+
+  function acknowledgeChange(key, id) {
+    try {
+      if (JSON.parse(localStorage.getItem(key))?.id === id) localStorage.removeItem(key);
+    } catch { /* The history stays readable even when storage is disabled. */ }
+  }
+
   async function fetchRuns() {
     clearTimeout(runs.timer);
     if (!state.authenticated || !operationsShown()) return;
@@ -1281,6 +1294,11 @@
       if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
       if (!res.ok) return;
       runs.list = (await res.json()).runs;
+      for (const run of runs.list) {
+        if (run.mode === "apply" && run.initiator === state.data?.capabilities?.actor) {
+          acknowledgeChange(changeKey(run.initiator, run.operation, run.machine, run.revision), run.id);
+        }
+      }
       const signature = JSON.stringify(runs.list);
       if (signature !== runs.signature) redrawRuns();
       runs.signature = signature;
@@ -1292,9 +1310,37 @@
     }
   }
 
-  async function requestRun(o, step, machine, revision) {
+  async function requestRun(o, step, machine, revision, shownChange) {
     const key = runKey(o.name, step.mode);
     if (runs.sending) return;
+    const body = { revision, operation: o.name, mode: step.mode, machine };
+    let pending;
+    if (step.mode === "apply") {
+      try {
+        pending = changeKey(state.data.capabilities.actor, o.name, machine, revision);
+        // A different tab may have acknowledged or replaced the displayed request.
+        // A stale Retry must never become a new Apply.
+        if (localStorage.getItem(pending) !== shownChange) {
+          runs.notice = null;
+          await fetchRuns();
+          redrawRuns();
+          return;
+        }
+        if (shownChange === null) {
+          body.id = crypto.randomUUID();
+          body.expires = new Date(Math.floor(serverNowMs() / 1000) * 1000 + 240000).toISOString();
+          localStorage.setItem(pending, JSON.stringify({ id: body.id, expires: body.expires }));
+        } else {
+          const saved = JSON.parse(shownChange);
+          body.id = saved.id;
+          body.expires = saved.expires;
+        }
+      } catch {
+        runs.notice = { key, text: t("Could not save the request in this browser. Nothing was sent.", "Nie udało się zapisać zlecenia w przeglądarce. Nic nie wysłano.") };
+        redrawRuns();
+        return;
+      }
+    }
     runs.sending = key;
     runs.notice = null;
     redrawRuns();
@@ -1303,20 +1349,29 @@
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ revision, operation: o.name, mode: step.mode, machine }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+      if (pending && res.status === 202) {
+        const { run } = await res.json();
+        if (run.id !== body.id) throw new Error("Unexpected run ID");
+        runs.list = [run, ...runs.list.filter((item) => item.id !== run.id)];
+        acknowledgeChange(pending, run.id);
+      } else if (pending && [400, 409, 410, 429].includes(res.status)) {
+        acknowledgeChange(pending, body.id);
+      }
       if (res.status === 409) operations.at = 0; // show the new catalog at once
       if (!res.ok) {
         runs.notice = { key, text: {
-          403: t("You may not start this check.", "Nie masz prawa zlecić tej kontroli."),
-          409: t("The catalog has changed or is out of date. Nothing was started. Look at the scope and try again.", "Katalog się zmienił albo jest nieaktualny. Nic nie ruszyło. Sprawdź zakres i spróbuj ponownie."),
-          429: t("Too many checks are running. Nothing was started.", "Trwa już za dużo kontroli. Nic nie ruszyło."),
-        }[res.status] || t("Khnum could not start the check.", "Khnum nie mógł zlecić kontroli.") };
+          403: t("You may not start this operation.", "Nie masz prawa zlecić tej operacji."),
+          409: t("Request conflict. Check the catalog and run history.", "Konflikt zlecenia. Sprawdź katalog i historię uruchomień."),
+          410: t("The request expired before it was accepted.", "Zlecenie wygasło przed przyjęciem."),
+          429: t("Too many operations are running. Nothing was started.", "Trwa już za dużo operacji. Nic nie ruszyło."),
+        }[res.status] || t("Check the run history before trying again.", "Sprawdź historię uruchomień przed kolejną próbą.") };
       }
     } catch {
-      runs.notice = { key, text: t("The connection broke. If the check was started, it appears here once Khnum answers.", "Połączenie się zerwało. Jeśli kontrola ruszyła, pojawi się tutaj, gdy Khnum odpowie.") };
+      runs.notice = { key, text: t("The connection broke. If the operation was started, it appears here once Khnum answers.", "Połączenie się zerwało. Jeśli operacja ruszyła, pojawi się tutaj, gdy Khnum odpowie.") };
     } finally {
       runs.sending = "";
     }
@@ -1338,8 +1393,10 @@
         return ["stale", lost ? t(`No contact with the executor. Last known: ${last}. Khnum keeps asking.`, `Brak kontaktu z wykonawcą. Ostatnio: ${last}. Khnum pyta dalej.`) : `${last}…`];
       }
       case "succeeded":
+        if (run.mode === "apply") return ["ok", t("The executor reported success", "Wykonawca zgłosił powodzenie")];
         return ["ok", t("The check passed", "Kontrola przeszła") + (run.mode === "check" && run.changed ? t(` · differences: ${run.changed}`, ` · różnice: ${run.changed}`) : "")];
       case "failed":
+        if (run.mode === "apply") return ["problem", t("The executor reported a failure. The change may still be running. Check the machine before trying again.", "Wykonawca zgłosił błąd. Zmiana może jeszcze trwać. Przed kolejną próbą sprawdź stan maszyny.")];
         return ["problem", t("The check failed or was interrupted. The reason is not known here.", "Kontrola nie przeszła albo została przerwana. Przyczyny stąd nie widać.")];
       case "rejected":
       case "refused":
@@ -1353,7 +1410,7 @@
           not_accepted: t("the request did not arrive in time", "zlecenie nie dotarło na czas"),
         }[run.reason] || t("the executor refused it", "wykonawca odmówił")) + "."];
       default:
-        return ["stale", t("The result is unknown. The check may have run.", "Wynik nieznany. Kontrola mogła się wykonać.")];
+        return ["stale", t("The result is unknown. The operation may have run.", "Wynik nieznany. Operacja mogła się wykonać.")];
     }
   }
 
@@ -1377,7 +1434,7 @@
         line.append(el("span", "attention-meta", t("Measured by Khnum: ", "Pomiar Khnuma: "), `${fact.machine} · ${fact.check}: ${now}`,
           ...(fact.measured_at ? [" · ", makeTimeEl(fact.measured_at, "ago")] : []),
           fact.outcome && !fact.current ? t(" · no current data", " · brak świeżych danych") : "",
-          fact.outcome && !fact.after_run ? t(" · from before the check ended", " · sprzed końca kontroli") : ""));
+          fact.outcome && !fact.after_run ? t(" · from before the operation ended", " · sprzed końca operacji") : ""));
       }
       if (!run.state.length) line.append(el("span", "attention-meta", t("Khnum has no measurement of its own to compare.", "Khnum nie ma własnego pomiaru do porównania.")));
     }
@@ -1388,7 +1445,23 @@
     const key = runKey(o.name, step.mode);
     const own = runs.list.filter((r) => r.operation === o.name && r.mode === step.mode);
     const box = el("div", "run-box");
-    if (step.request && operationsCurrent()) {
+    if (step.change_machine && operationsCurrent()) {
+      const { revision } = operations.view;
+      const machine = step.change_machine;
+      const busy = runs.sending === key || own.some((r) => r.active && r.machine === machine);
+      let shownChange = null;
+      try {
+        shownChange = localStorage.getItem(changeKey(state.data.capabilities.actor, o.name, machine, revision));
+      } catch { /* Requests require storage before sending. */ }
+      const label = shownChange !== null ? t(`Retry on ${machine}`, `Ponów na ${machine}`) : t(`Apply on ${machine}`, `Wykonaj na ${machine}`);
+      const button = el("button", "btn btn-secondary", busy ? t("Applying…", "Wykonuję…") : label);
+      button.type = "button";
+      button.disabled = busy || !state.canApply;
+      button.title = state.canApply ? "" : t("This session cannot make changes.", "Ta sesja nie pozwala wprowadzać zmian.");
+      button.dataset.key = `run ${key}`;
+      button.addEventListener("click", () => requestRun(o, step, machine, revision, shownChange));
+      box.append(el("div", "run-start", button));
+    } else if (step.request && operationsCurrent()) {
       const { revision } = operations.view; // the one this row shows
       let select;
       if (step.choices.length) {
@@ -1478,7 +1551,7 @@
     else {
       if (view.unknown || serverNowMs() >= Date.parse(view.valid_until)) summary.push(t("The catalog is out of date. Below is the one from ", "Katalog jest nieaktualny. Poniżej stan z "), makeTimeEl(view.catalog_at, "ago-with-abs"), ". ", view.error ? backupErrorText(view.error) + " " : "");
       summary.push(view.requests
-        ? t("From here you can start only checks that change nothing. ", "Stąd zlecisz tylko kontrole, które niczego nie zmieniają. ")
+        ? t("Only explicitly allowed operations can be started here. ", "Stąd zlecisz tylko jawnie dozwolone operacje. ")
         : t("Khnum starts nothing here. ", "Khnum niczego tu nie uruchamia. "));
       summary.push(t("A successful run does not prove that a service works now.", "Udane uruchomienie nie dowodzi, że usługa działa teraz."));
     }
@@ -2263,6 +2336,7 @@
 
   function renderOverview(data) {
     state.data = data;
+    state.canApply = Boolean(data.capabilities?.can_apply);
     state.canRecheck = data.capabilities ? Boolean(data.capabilities.can_recheck) : true;
     state.selectedScope = data.scope.id;
     renderScopes(data.scopes, data.scope.id);
@@ -2281,6 +2355,7 @@
     announceIfChanged(`${heading}: ${summary}`);
 
     const sig = JSON.stringify({
+      capabilities: data.capabilities,
       scope: data.scope,
       verdict: data.verdict,
       counts: data.counts,

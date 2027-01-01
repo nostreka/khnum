@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -32,17 +33,38 @@ const (
 	maxOperationRunAnswer = 64 << 10        // bytes
 )
 
-// RequestsSpec lets people start some checks of the catalog from the panel. The
+// RequestsSpec lets people start selected operations from the panel. The
 // executor behind URL keeps its own permissions and runs them.
 type RequestsSpec struct {
-	// URL is where one check is requested with PUT and read with GET, under an
+	// URL is where one operation is requested with PUT and read with GET, under an
 	// ID that Khnum chooses and adds to the path.
 	URL       string `json:"url"`
 	TokenFile string `json:"token_file"`
 	// HistoryURL is the executor's own history. Khnum adds the operation as the
 	// parameter name and the run as the fragment run-ID.
-	HistoryURL string             `json:"history_url,omitempty"`
-	Checks     []RequestableCheck `json:"checks"`
+	HistoryURL string              `json:"history_url,omitempty"`
+	Checks     []RequestableCheck  `json:"checks"`
+	Changes    []RequestableChange `json:"changes,omitempty"`
+}
+
+// A change is pinned to one machine in one revision of the executor's catalog.
+type RequestableChange struct {
+	Operation string   `json:"operation"`
+	Machine   string   `json:"machine"`
+	Revision  string   `json:"revision"`
+	State     []string `json:"state,omitempty"`
+}
+
+func (s *RequestsSpec) change(operation, revision string) *RequestableChange {
+	if s != nil {
+		for i := range s.Changes {
+			c := &s.Changes[i]
+			if c.Operation == operation && c.Revision == revision {
+				return c
+			}
+		}
+	}
+	return nil
 }
 
 // RequestableCheck is one step that changes nothing.
@@ -76,8 +98,18 @@ func (s *RequestsSpec) validate() error {
 		}
 		seen[key] = true
 	}
+	for _, c := range s.Changes {
+		if c.Operation == "" || c.Machine == "" || c.Revision == "" {
+			return errors.New("each change needs an operation, machine and revision")
+		}
+		key := [2]string{c.Operation, "apply"}
+		if seen[key] {
+			return fmt.Errorf("apply of %q is listed more than once", c.Operation)
+		}
+		seen[key] = true
+	}
 	if len(seen) == 0 {
-		return fmt.Errorf("checks must not be empty")
+		return fmt.Errorf("list at least one check or change")
 	}
 	return nil
 }
@@ -130,7 +162,7 @@ const (
 	runUnknown   = "unknown"  // the result can no longer be read
 )
 
-// OperationRun is one check requested from the panel. It has the same ID in the
+// OperationRun is one operation requested from the panel. It has the same ID in the
 // executor's history. Output of commands is never read or kept.
 type OperationRun struct {
 	ID          string            `json:"id"`
@@ -270,31 +302,58 @@ func (m *OperationRuns) Resume(spec *OperationsSpec) error {
 
 func (m *OperationRuns) Wait() { m.wg.Wait() }
 
+var changeID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var errRunConflict = errors.New("this ID belongs to another request or a change is already running")
 var errTooManyRuns = errors.New("too many checks are running")
+
+// A replay reads a recorded result. Only new work needs a current catalog and grant.
+func (s *Store) previousChange(ctx context.Context, run OperationRun) (OperationRun, error) {
+	previous, err := s.OperationRun(ctx, run.ID)
+	if err != nil {
+		return OperationRun{}, err
+	}
+	if previous.Mode != run.Mode || previous.Operation != run.Operation || previous.Revision != run.Revision ||
+		previous.Machine != run.Machine || previous.Initiator != run.Initiator || !previous.ExpiresAt.Equal(run.ExpiresAt) {
+		return OperationRun{}, errRunConflict
+	}
+	return previous, nil
+}
 
 // Start records a run before anything is sent, so its ID is never lost. The
 // same check of the same machine joins a run that has not finished.
 func (m *OperationRuns) Start(spec *OperationsSpec, run OperationRun, authorize func(context.Context) bool) (OperationRun, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if run.Mode == "apply" {
+		// Another delivery may have recorded the ID while we checked the catalog.
+		previous, err := m.store.previousChange(m.ctx, run)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return previous, err == nil, err
+		}
+	}
 	active, err := m.store.activeOperationRuns(m.ctx)
 	if err != nil {
 		return OperationRun{}, false, err
 	}
 	for _, other := range active {
 		if other.Operation == run.Operation && other.Mode == run.Mode && other.Machine == run.Machine {
+			if run.Mode == "apply" {
+				return OperationRun{}, false, errRunConflict
+			}
 			return other, true, nil
 		}
 	}
 	if len(active) >= maxActiveRuns {
 		return OperationRun{}, false, errTooManyRuns
 	}
-	if run.ID, err = newUUID(); err != nil {
-		return OperationRun{}, false, err
+	run.RequestedAt = m.now().UTC().Truncate(time.Second)
+	if run.Mode != "apply" {
+		if run.ID, err = newUUID(); err != nil {
+			return OperationRun{}, false, err
+		}
+		run.ExpiresAt = run.RequestedAt.Add(operationRunValidity)
 	}
 	run.Status = runRequested
-	run.RequestedAt = m.now().UTC().Truncate(time.Second)
-	run.ExpiresAt = run.RequestedAt.Add(operationRunValidity)
 	if err := m.store.SaveOperationRun(m.ctx, run); err != nil {
 		return OperationRun{}, false, err
 	}
@@ -365,7 +424,15 @@ type sender struct {
 // never starts a second run, so a lost answer needs no guess.
 func (m *OperationRuns) contact(spec *OperationsSpec, run *OperationRun, from *sender) {
 	send := run.Status == runRequested && from.authorize != nil && from.authorize(m.ctx)
+	if run.Mode == "apply" && (!send || !m.now().Before(run.ExpiresAt)) {
+		send, from.authorize = false, nil
+	}
 	code, failure := spec.exchange(m.ctx, run, send)
+	if run.Mode == "apply" && failure != "busy" {
+		// Only an explicit busy response guarantees nothing was queued. After
+		// a lost or malformed answer, read the durable result by ID.
+		from.authorize = nil
+	}
 	if send && refusals[code] == "not_granted" && from.maybeSent {
 		// An earlier request whose answer was lost may have run. The executor
 		// checks the permission to start before the ID, and reading needs less.
@@ -520,7 +587,9 @@ func (c *PanelConfig) viewOperationRuns(runs []OperationRun, states map[string]C
 		view := OperationRunView{OperationRun: run, Active: !run.done(), State: []MeasuredFact{}}
 		if spec := c.Operations.Requests; spec != nil {
 			view.URL = spec.historyURL(run)
-			if step := spec.find(run.Operation, run.Mode); step != nil {
+			if change := spec.change(run.Operation, run.Revision); run.Mode == "apply" && change != nil && change.Machine == run.Machine {
+				view.State = c.measuredFacts(change.State, run, checks)
+			} else if step := spec.find(run.Operation, run.Mode); step != nil {
 				view.State = c.measuredFacts(step.State, run, checks)
 			}
 		}
@@ -606,15 +675,17 @@ func (s *Server) writeOperationRuns(w http.ResponseWriter, r *http.Request, cfg 
 
 func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg *PanelConfig, principal Principal) {
 	// The access of an agent covers the checks that Khnum makes itself.
-	if !principal.CanRecheck || principal.agent != nil {
-		writeJSONError(w, http.StatusForbidden, "permission to start checks required")
+	if principal.agent != nil || (!principal.CanRecheck && !principal.CanApply) {
+		writeJSONError(w, http.StatusForbidden, "permission to start operations required")
 		return
 	}
 	var body struct {
-		Revision  string `json:"revision"`
-		Operation string `json:"operation"`
-		Mode      string `json:"mode"`
-		Machine   string `json:"machine"`
+		ID        string    `json:"id"`
+		Expires   time.Time `json:"expires"`
+		Revision  string    `json:"revision"`
+		Operation string    `json:"operation"`
+		Mode      string    `json:"mode"`
+		Machine   string    `json:"machine"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -622,8 +693,43 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with revision, operation, mode and machine")
 		return
 	}
-	if cfg.Operations.Requests.find(body.Operation, body.Mode) == nil {
-		writeJSONError(w, http.StatusForbidden, "this check cannot be started from Khnum")
+	run := OperationRun{Operation: body.Operation, Mode: body.Mode, Machine: body.Machine, Revision: body.Revision,
+		Parameters: map[string]string{}, Initiator: principal.Actor}
+	if body.Mode == "apply" || body.ID != "" {
+		run.ID, run.ExpiresAt = body.ID, body.Expires.UTC()
+		if !principal.CanApply {
+			writeJSONError(w, http.StatusForbidden, "this change is not allowed")
+			return
+		}
+		if !changeID.MatchString(run.ID) {
+			writeJSONError(w, http.StatusBadRequest, "expected a UUIDv4")
+			return
+		}
+		previous, err := s.store.previousChange(r.Context(), run)
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.writeRunRequest(w, r, cfg, previous, true, err)
+			return
+		}
+		if body.Mode != "apply" {
+			writeJSONError(w, http.StatusBadRequest, "only apply accepts a request ID")
+			return
+		}
+		now := s.now()
+		if body.Expires.After(now.Add(operationRunValidity)) || body.Expires.Nanosecond() != 0 || body.Expires.IsZero() {
+			writeJSONError(w, http.StatusBadRequest, "expected expiry within five minutes, in whole seconds")
+			return
+		}
+		if !now.Before(body.Expires) {
+			writeJSONError(w, http.StatusGone, "change request expired")
+			return
+		}
+		change := cfg.Operations.Requests.change(body.Operation, body.Revision)
+		if change == nil || body.Machine != change.Machine {
+			writeJSONError(w, http.StatusForbidden, "this change is not allowed")
+			return
+		}
+	} else if !principal.CanRecheck || cfg.Operations.Requests.find(body.Operation, body.Mode) == nil {
+		writeJSONError(w, http.StatusForbidden, "this operation cannot be started from Khnum")
 		return
 	}
 	feed, err := s.store.Operations(r.Context())
@@ -640,15 +746,13 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 		writeJSONError(w, http.StatusConflict, "the operation catalog has changed since it was shown")
 		return
 	}
-	run := OperationRun{Operation: body.Operation, Mode: body.Mode, Machine: body.Machine, Revision: body.Revision,
-		Parameters: map[string]string{}, Initiator: principal.Actor}
 	input, hosts, allowed := feed.Catalog.requestable(body.Operation, body.Mode)
 	if !allowed {
-		writeJSONError(w, http.StatusConflict, "the catalog does not allow this check now")
+		writeJSONError(w, http.StatusConflict, "the catalog does not allow this operation now")
 		return
 	}
 	if input == "" && body.Machine != "" || input != "" && !slices.Contains(hosts, body.Machine) {
-		writeJSONError(w, http.StatusBadRequest, "this check does not take that machine")
+		writeJSONError(w, http.StatusBadRequest, "this operation does not take that machine")
 		return
 	}
 	if input != "" {
@@ -658,9 +762,23 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 	asked := r.Clone(context.Background())
 	authorize := func(ctx context.Context) bool {
 		p, ok := s.authenticate(asked.WithContext(ctx))
-		return ok && p.CanRecheck && p.Actor == principal.Actor
+		if !ok || p.agent != nil || p.Actor != principal.Actor {
+			return false
+		}
+		if body.Mode == "apply" {
+			return p.CanApply
+		}
+		return p.CanRecheck
 	}
 	run, joined, err := s.runs.Start(cfg.Operations, run, authorize)
+	s.writeRunRequest(w, r, cfg, run, joined, err)
+}
+
+func (s *Server) writeRunRequest(w http.ResponseWriter, r *http.Request, cfg *PanelConfig, run OperationRun, joined bool, err error) {
+	if errors.Is(err, errRunConflict) {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, errTooManyRuns) {
 		writeJSONError(w, http.StatusTooManyRequests, err.Error())
 		return

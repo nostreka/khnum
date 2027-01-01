@@ -33,6 +33,7 @@ type sessionRecord struct {
 // Principal identifies an authenticated caller and its allowed actions.
 type Principal struct {
 	Actor      string
+	CanApply   bool
 	CanRecheck bool
 	CanEdit    bool
 	CanCommit  bool
@@ -275,13 +276,13 @@ func (s *Server) authenticate(r *http.Request) (Principal, bool) {
 		rec, ok := s.sessions[c.Value]
 		s.mu.RUnlock()
 		if ok {
-			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck, CanEdit: rec.canRecheck, CanCommit: rec.canRecheck}, true
+			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck, CanApply: rec.canRecheck, CanEdit: rec.canRecheck, CanCommit: rec.canRecheck}, true
 		}
 	}
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
 		if actor, canRecheck, ok := s.matchToken(strings.TrimPrefix(auth, "Bearer ")); ok {
-			return Principal{Actor: actor, CanRecheck: canRecheck, CanEdit: canRecheck, CanCommit: canRecheck}, true
+			return Principal{Actor: actor, CanRecheck: canRecheck, CanApply: canRecheck, CanEdit: canRecheck, CanCommit: canRecheck}, true
 		}
 	}
 	return Principal{}, false
@@ -468,6 +469,7 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 	overview.Capabilities = &SessionCapabilities{
 		Actor:       principal.Actor,
 		CanRecheck:  principal.CanRecheck,
+		CanApply:    principal.CanApply,
 		Declaration: cfg.Declaration != nil,
 	}
 	writeJSON(w, http.StatusOK, overview)

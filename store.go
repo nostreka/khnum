@@ -588,6 +588,7 @@ func latestFilesystemsTx(ctx context.Context, tx *sql.Tx) (map[string]*Filesyste
 type SessionCapabilities struct {
 	Actor      string `json:"actor"`
 	CanRecheck bool   `json:"can_recheck"`
+	CanApply   bool   `json:"can_apply,omitempty"`
 	// Declaration says that the panel has a machine declaration to show.
 	Declaration bool `json:"declaration,omitempty"`
 }

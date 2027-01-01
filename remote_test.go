@@ -73,6 +73,8 @@ func TestRemotePanel(t *testing.T) {
 			sub = "43"
 		case "no-read":
 			delete(roles, "read")
+		case "apply":
+			roles["apply"] = roles["read"]
 		case "editor":
 			roles["edit"] = roles["read"]
 		case "operator", "revoke":
@@ -169,8 +171,15 @@ func TestRemotePanel(t *testing.T) {
 	request(overview, "", nil, "", 401)
 	request("/session", `{"token":"fixture-local"}`, nil, origin, 403)
 	cookie := login()
-	cfg.Declaration = &DeclarationSpec{}
+	mode.Store("apply")
+	if !strings.Contains(request(overview, "", cookie, "", 200).Body.String(), `"can_apply":true`) {
+		t.Fatal("missing apply permission")
+	}
 	mode.Store("operator")
+	if strings.Contains(request(overview, "", cookie, "", 200).Body.String(), `"can_apply":true`) {
+		t.Fatal("recheck allowed a change")
+	}
+	cfg.Declaration = &DeclarationSpec{}
 	request("/api/declaration", "{}", cookie, origin, 403)
 	mode.Store("editor")
 	request("/api/declaration", "{}", cookie, origin, 400) // allowed, but incomplete
