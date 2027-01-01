@@ -349,7 +349,32 @@ test "$(stat -c %a $units/khnum-disk-health@.service)" = 644
 systemctl is-enabled caddy.service
 cp -p socket-before $units/$socket
 systemctl daemon-reload
-# The policy above ended reconcile for the other files. Start it again.
+echo '== ignoring any single resource of a matching machine blocks nothing'
+khnum plan --basis /var/lib/khnum/basis.yaml desired.yaml >plan.json || test "$?" = 1
+python3 -c 'import json; print("\n".join(x["target"] for x in json.load(open("plan.json"))["observe"]))' >targets
+test "$(wc -l <targets)" -ge 15
+while read -r target; do
+    echo "== ignoring $target"
+    echo "{\"machine\":\"lab-01\",\"drift\":{\"$target\":\"ignore\"}}" >policy.json
+    with_policy </dev/null
+    settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok >/dev/null
+    has 'GET http://127.0.0.1:2382/health' /var/lib/khnum/follow.json
+done <targets
+
+echo '== an ignored etcd unit still has a managed listener'
+echo '{"machine":"lab-01","drift":{"unit etcd.service":"ignore"}}' >policy.json
+sed 's/etcd: {port: 2382}/etcd: {port: 2383}/' desired.yaml >draft.yaml
+ask() { khnum plan --basis /var/lib/khnum/basis.yaml --policy policy.json "$1" >plan.json || test "$?" = 1; }
+ask draft.yaml
+has '"target":"listener etcd","base":"127.0.0.1:2382","live":"127.0.0.1:2382","desired":"127.0.0.1:2383"' plan.json
+has 'listener etcd: affects_ignored' plan.json
+systemctl stop etcd
+ask desired.yaml
+has '"target":"listener etcd","base":"127.0.0.1:2382","live":"absent"' plan.json
+lacks 'port unavailable' plan.json
+systemctl start etcd
+
+# The policies above ended reconcile for the other files. Start it again.
 cp reconcile.json policy.json
 with_policy
 settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok

@@ -128,14 +128,17 @@ func portFree(port uint16) bool {
 }
 
 func (p *machinePlan) service(r declaredRole, s serviceRole) {
-	unit := p.observation("unit " + s.Unit).Live
+	unit := p.observation("unit " + s.Unit)
+	active := strings.HasSuffix(unit.Live, " active")
 	live := "absent"
 	risk := "routine"
-	if strings.HasSuffix(unit, " active") {
-		risk = "disruptive"
+	// Nothing is known about an ignored unit, so ask for its process.
+	if active || unit.Decision == "ignored" {
 		live = s.listener()
-		if live == "absent" {
-			live = ""
+		if live != "absent" {
+			risk = "disruptive"
+		} else if active {
+			live, risk = "", "disruptive"
 		}
 	}
 	p.file(r, s.File, s.config(r.client), "configure "+s.Unit, risk)
