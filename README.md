@@ -82,6 +82,10 @@ machines:
 
 - `version` must be `1`.
 - `listen` and `upstream` take a literal IP address and a port from 1 to 65535.
+  Caddy's admin API keeps `127.0.0.1:2019`.
+- `caddy` also takes an optional `version`, the exact version of its Debian
+  package, such as `version: '2.11.4'`. Khnum then installs that version and
+  holds it, so system upgrades leave it alone. Without it any version will do.
 - Machine IDs start with a lowercase ASCII letter or digit and may also contain
   dots, underscores and hyphens.
 - Supply both device lists with at least one device between them. Use array names
@@ -109,7 +113,8 @@ admin responses stay out of the report. An unreadable file goes into
 - Caddy uses an HTTP site per route with an explicit bind and reverse proxy.
   The planner compares `/etc/caddy/Caddyfile` and independently compares
   `caddy adapt` of the declaration with the live JSON at `127.0.0.1:2019/config/`.
-  A disabled admin API leaves that check unresolved.
+  A disabled admin API leaves that check unresolved. The installed Caddy also
+  validates the declared configuration. A rejected one blocks the role.
 - Disk health expects `smartmontools`, the probe supplied by Khnum at
   `/usr/local/libexec/khnum-disk-health`, a JSON device list and a systemd
   socket on `127.0.0.1:9000` with a per-connection service. The probe needs
@@ -123,9 +128,11 @@ admin responses stay out of the report. An unreadable file goes into
   every affected device, such as `md0 degraded`. Anything else than `ok`
   appears under `problems` and never under `changes`, because installing the
   probe again cannot repair a drive.
-- The plan asks APT to simulate the `smartmontools` install. It is routine only
-  if APT would install that one package and change no other. The package starts
-  its `smartd` service. If APT cannot resolve it, run `apt-get update` first.
+- The plan asks APT to simulate the `smartmontools` or `caddy` install. It is
+  routine only if APT would install that one package and change no other. The
+  package starts its service. Another version of an installed Caddy restarts it
+  and is disruptive. A downgrade is refused. If APT cannot resolve a package, run
+  `apt-get update` first. Khnum does not add package sources.
 - Other HTTP checks send `HEAD /` to loopback listeners only, without redirects
   or proxies. Use endpoints safe to probe. A non-2xx response appears under
   `problems` independently of configuration changes. Other addresses and
@@ -140,7 +147,8 @@ one of those lists is nonempty. Exit 2 indicates a usage or input error.
 Only `create` and `update` pass this check. The exit code describes the
 comparison and never grants permission to apply. File contents, owner, group
 and mode form one target. The running Caddy configuration is tracked separately
-so a successful file write cannot certify a failed reload.
+so a successful file write cannot certify a failed reload. If Caddy later loads
+the file that Khnum wrote, after a restart or a reload by hand, that is no drift.
 
 Use `./khnum plan --basis STATE.json FILE` to supply a trusted local list of
 last verified values. For example, after verifying the installed package:
@@ -189,13 +197,16 @@ conditions, active policy, observed targets and ordered actions with their
 effects. Recompute these after merging. Source locations and revision IDs
 may change without changing the outcome. An explicit apply-now approval
 can waive the window for that attempt during its validity interval. The CLI
-does not issue approvals or schedule work.
+does not issue approvals or schedule work. `khnum apply --now` only waives the
+window.
 
 #### Apply one accepted change
 
 `khnum apply` runs as root on the machine it changes. It accepts a role whose
-changes need no approval or window. `disk_health` qualifies unless the definition
-of its existing socket changes. `test_file` owns `/var/lib/khnum/test-file` and
+changes need no approval. Add `--now` to apply a disruptive change outside a
+maintenance window. It covers that attempt only and never replaces a required
+approval. `disk_health` needs no window unless the definition of its existing
+socket changes, which apply does not support yet. `test_file` owns `/var/lib/khnum/test-file` and
 affects no service, so you can try the whole path with a declaration such as
 
 ```yaml
@@ -221,14 +232,29 @@ After the first successful change, plan with
 only after reading the written file back. To adopt an existing file, add its
 `adopt` entry there. Pass the same `--policy` to both commands.
 
-A role with several resources is applied in order: package, files with their
-missing directories, then systemd units. Each step is read back and recorded
+A role with several resources is applied in order: package, its hold, files with
+their missing directories, systemd units, then the running Caddy configuration. Each step is read back and recorded
 before the next one begins. Repairing permissions replaces only that file and
 reloads systemd if it is a unit file. It does not restart the socket. Changed
 permissions count as `drift`, so put the reported `live` value under `adopt`
 first. After `disk_health` is in place, apply asks the probe and reports the
 answer in `checks` and `problems`. A failing drive or a missing answer there
 does not change `effect` or the exit code.
+
+For `caddy`, a changed route replaces the Caddyfile and reloads the running
+process, which keeps its PID.
+
+- The installed Caddy validates the file before it is replaced. A rejected file
+  never reaches the disk. On a clean machine there is no Caddy to ask yet, so
+  the file goes first and the package starts with it instead of its default site.
+- A reload can fail after the file was written, for example when another program
+  holds the new port. Caddy then keeps serving the old routes, and the attempt
+  ends as `partial` with `running config` in `left`. Fix the cause, plan again
+  and apply. It reads the running configuration first and reloads only if it
+  still differs. If the file was edited in the meantime, it refuses to load it.
+- After success `checks` shows a request to every loopback listener, with the
+  `via` header of a proxied answer, and that each removed listener refuses connections.
+  `problems` names a listener that still answers or an upstream that fails.
 
 - The digest covers the installation from `/etc/machine-id`, the policy, the
   planned actions and the observed state. A local edit after the review, or
@@ -263,11 +289,15 @@ exit 0 only for `written`. A refused apply exits 1 and explains why on stderr.
 before and after the write in a disposable guest.
 [examples/disk-health-vm.sh](examples/disk-health-vm.sh) installs `disk_health`
 on a clean guest, repairs permissions, degrades an array and kills apply during
-the package install. Both need the same tools and image as the planner check
-below. The second one also takes the `smartmontools` package from Ubuntu 24.04:
+the package install. [examples/caddy-vm.sh](examples/caddy-vm.sh) puts Caddy in
+front of the probe on one guest, moves its port, rejects a configuration, fails
+a reload and replaces the package. All need the same tools and image as the
+planner check below, and the last two also the `smartmontools` package from
+Ubuntu 24.04:
 
 ```sh
 bash examples/disk-health-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb
+bash examples/caddy-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb caddy.deb
 ```
 
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -50,6 +51,11 @@ type attempt struct {
 	// Target, Before, Desired and Inode describe the current step.
 	Done []string `json:"done,omitempty"`
 	Left []string `json:"left,omitempty"`
+	// Waives the maintenance window for this attempt only.
+	Now bool `json:"now,omitempty"`
+	// Caddy listeners to check once every step is in place.
+	Listen []netip.AddrPort `json:"listen,omitempty"`
+	Closed []netip.AddrPort `json:"closed,omitempty"`
 	// What the installed service reports. It never changes the effect.
 	Checks   []observation `json:"checks,omitempty"`
 	Problems []string      `json:"problems,omitempty"`
@@ -216,10 +222,16 @@ func inode(path string) uint64 {
 	return info.Sys().(*syscall.Stat_t).Ino
 }
 
-func liveTarget(target string) string {
+// The desired value tells whether the version of a package matters.
+func liveTarget(target, desired string) string {
 	var p machinePlan
-	if name, ok := strings.CutPrefix(target, "package "); ok {
-		p.installed(declaredRole{}, name)
+	if target == runningConfig {
+		return liveConfig()
+	} else if name, ok := strings.CutPrefix(target, "package "); ok {
+		_, version, _ := strings.Cut(desired, " ")
+		p.installed(declaredRole{version: version}, name)
+	} else if name, ok := strings.CutPrefix(target, "hold "); ok {
+		p.held(declaredRole{}, name)
 	} else if name, ok := strings.CutPrefix(target, "unit "); ok {
 		p.unit(declaredRole{}, name)
 	} else {
@@ -258,15 +270,23 @@ func (s *targetState) run(p *machinePlan, a *attempt) error {
 
 func (s *targetState) step(p *machinePlan, a *attempt) error {
 	x := p.observation(a.Left[0])
-	a.Target, a.Before, a.Desired, a.Inode = x.Target, x.Live, x.Desired, 0
+	a.Target, a.Before, a.Desired, a.Inode = a.Left[0], x.Live, x.Desired, 0
+	if a.Target == runningConfig {
+		return s.reloadCaddy(p, a)
+	}
 	unit, isUnit := strings.CutPrefix(a.Target, "unit ")
 	if isUnit {
-		a.Before = liveTarget(a.Target) // earlier steps provide its definition
+		a.Before = liveTarget(a.Target, a.Desired) // earlier steps provide its definition
 	}
 	if err := s.record(a, "started", 0); err != nil {
 		return err
 	}
 	if f, ok := p.files[a.Target]; ok {
+		if f.check != nil {
+			if err := f.check(f.content); err != nil {
+				return err
+			}
+		}
 		dir := filepath.Dir(a.Target)
 		if err := os.Mkdir(dir, 0o755); err == nil {
 			// Independent of the umask and of an inherited group.
@@ -278,16 +298,25 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 		}
 		return s.write(a, f.content, f.mode)
 	}
-	if !isUnit && liveTarget(a.Target) != a.Before {
+	pkg, isPackage := strings.CutPrefix(a.Target, "package ")
+	// Installing the package can change its own hold.
+	if isPackage && liveTarget(a.Target, a.Desired) != a.Before {
 		return errors.New("target changed after it was checked")
+	}
+	if a.Role == "caddy" && (isPackage || isUnit) {
+		if err := p.loadsExpected(a, caddyfilePath); err != nil {
+			return err
+		}
 	}
 	if err := s.record(a, "writing", 0); err != nil {
 		return err
 	}
-	if !isUnit {
-		name := strings.TrimPrefix(a.Target, "package ")
+	if name, ok := strings.CutPrefix(a.Target, "hold "); ok {
+		return s.command(a, "/usr/bin/apt-mark", "hold", name)
+	}
+	if isPackage {
 		return s.command(a, "/usr/bin/apt-get", "-y", "-o", "DPkg::Lock::Timeout=60", "-o", "Dpkg::Options::=--force-confold",
-			"install", "--no-install-recommends", "--no-remove", name+"="+p.packages[name])
+			"install", "--no-install-recommends", "--no-remove", "--allow-change-held-packages", pkg+"="+p.packages[pkg])
 	}
 	// Enabling first lets one reload cover it. Starting an active unit does
 	// nothing. Replacing a socket in use also needs a restart, but that change
@@ -303,6 +332,48 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 		err = s.command(a, "/usr/bin/systemctl", "start", unit)
 	}
 	return err
+}
+
+// Ask the running Caddy first. After a failed reload somebody may have repeated
+// it, and a package step or a start has already loaded the file.
+func (s *targetState) reloadCaddy(p *machinePlan, a *attempt) error {
+	planned := a.Before
+	a.Before = liveConfig()
+	// A package step may have replaced the Caddy that adapted the plan.
+	adapted, err := adaptCaddyfile(p.files[caddyfilePath].content)
+	a.Desired = configDigest([]byte(adapted))
+	if err := errors.Join(s.record(a, "started", 0), err); err != nil {
+		return err
+	}
+	switch {
+	case a.Before == "" || a.Desired == "":
+		return errors.New("cannot read the running config")
+	case a.Before == a.Desired:
+		return s.record(a, "writing", 0)
+	case planned != "" && a.Before != planned && !slices.Contains(a.Done, "package caddy"):
+		return errors.New("running config changed after it was checked")
+	}
+	if err := p.loadsExpected(a, caddyfilePath); err != nil {
+		return err
+	}
+	if err := s.record(a, "writing", 0); err != nil {
+		return err
+	}
+	return s.command(a, "/usr/bin/systemctl", "reload", "caddy.service")
+}
+
+// A reload, a start and a package step make Caddy load the file from disk. Check
+// right before them that it is still the planned one.
+func (p *machinePlan) loadsExpected(a *attempt, path string) error {
+	x := p.observation(path)
+	want := x.Live
+	if slices.Contains(a.Done, path) {
+		want = x.Desired
+	}
+	if want == "" || liveFile(path) != want {
+		return fmt.Errorf("%s changed after it was checked", path)
+	}
+	return nil
 }
 
 // The command inherits the lock and writes to a file, so if this process dies
@@ -344,7 +415,7 @@ func (s *targetState) settle(a *attempt, cause error) (string, error) {
 		// Only the final link of a new file can report an existing target.
 		return "not_written", nil
 	}
-	live := liveTarget(a.Target)
+	live := liveTarget(a.Target, a.Desired)
 	// Equal content alone could be somebody else's file. A package or unit has
 	// no identity beyond its state.
 	ours := !filepath.IsAbs(a.Target) || a.Inode != 0 && inode(a.Target) == a.Inode
@@ -369,9 +440,17 @@ func (s *targetState) conclude(a *attempt, effect string) error {
 		effect = "partial"
 	}
 	a.Effect = effect
-	if effect == "written" && a.Role == "disk_health" {
+	if effect == "written" {
 		var p machinePlan
-		p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
+		switch a.Role {
+		case "disk_health":
+			p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
+		case "caddy":
+			// A route can lead to the disk probe, which runs as root.
+			_, err := os.Lstat(diskProbePath)
+			p.routes(a.Listen, errors.Is(err, os.ErrNotExist) || safeProbe(diskProbePath))
+			p.closed(a.Closed, 5*time.Second)
+		}
 		a.Checks, a.Problems = p.Evidence, append(p.Problems, p.Missing...)
 	}
 	return s.record(a, "finished", 0)
@@ -423,8 +502,8 @@ func inspectAttempt(dir, id string) (attempt, error) {
 	return a, err
 }
 
-// Recompute the accepted scope under the lock. Without a window or a stored
-// approval, only changes that need neither can pass.
+// Recompute the accepted scope under the lock. The operator can waive the
+// window for one attempt. A change that needs approval cannot pass.
 func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *attempt) error {
 	scope := p.scope(policy, role)
 	if len(scope.Actions) == 0 {
@@ -440,29 +519,55 @@ func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *att
 	resources := p.roles[i].resources
 	for _, action := range scope.Actions {
 		name, _, _ := strings.Cut(action.Resource, " ")
-		if !slices.ContainsFunc(resources, func(r roleResource) bool { return r.name == name }) {
+		if !slices.ContainsFunc(resources, func(r roleResource) bool { return r.name == name || r.target() == action.Resource }) {
 			return fmt.Errorf("role %q needs steps that apply does not support yet", role)
+		}
+		if a.Now && action.Risk == "disruptive" && strings.HasPrefix(action.Resource, unitDir) {
+			return fmt.Errorf("replacing %s needs a restart, which apply does not support yet", action.Resource)
 		}
 	}
 	ctx := operationContext{Operation: a.ID, Installation: p.Installation, TargetID: role, Actor: a.Actor, Permissions: "root"}
-	if !scope.permits(ctx, true, false, time.Now(), nil) {
-		return fmt.Errorf("policy does not allow this change now, see policy and observe in the plan for role %q", role)
+	if !scope.permits(ctx, true, a.Now, time.Now(), nil) {
+		hint := ""
+		if !a.Now && scope.permits(ctx, true, true, time.Now(), nil) {
+			hint = ". It waits for a maintenance window unless you pass --now"
+		}
+		return fmt.Errorf("policy does not allow this change now, see policy and observe in the plan for role %q%s", role, hint)
 	}
 	a.Machine, a.Installation, a.Role, a.Scope = p.Machine, p.Installation, role, accepted
 	// Resources are listed in the order they depend on each other.
 	for _, r := range resources {
-		target := r.name
-		if r.kind != "file" {
-			target = r.kind + " " + r.name
+		x := p.observation(r.target())
+		var after []string
+		switch r.kind {
+		case "unit":
+			after = []string{unitDir + r.name} // needs a reload even when only its mode changed
+		case "hold":
+			after = []string{"package " + r.name} // an install can drop it
+		case "running":
+			after = []string{"package caddy", "unit caddy.service"} // both load the file
 		}
-		x := p.observation(target)
-		// A replaced unit file needs a reload even when only its mode changed.
-		replaced := r.kind == "unit" && slices.Contains(a.Left, unitDir+r.name)
-		if x.Live != x.Desired || replaced {
-			a.Left = append(a.Left, target)
+		if x.Live != x.Desired || slices.ContainsFunc(after, func(t string) bool { return slices.Contains(a.Left, t) }) {
+			a.Left = append(a.Left, r.target())
 		}
 	}
+	// The package starts Caddy. On a clean machine write the file first, so that
+	// it never serves the default site. The package keeps an existing file.
+	if i := slices.Index(a.Left, caddyfilePath); i > 0 && p.observation("package caddy").Live == "absent" {
+		a.Left = slices.Insert(slices.Delete(a.Left, i, i+1), 0, caddyfilePath)
+	}
+	if role == "caddy" {
+		a.Listen = p.roles[i].listeners()
+		a.Closed = closedListeners(p.listening, a.Listen)
+	}
 	return nil
+}
+
+func (r roleResource) target() string {
+	if r.kind == "file" {
+		return r.name
+	}
+	return r.kind + " " + r.name
 }
 
 func runApply(args []string, out, stderr io.Writer) int {
@@ -475,11 +580,12 @@ func runApply(args []string, out, stderr io.Writer) int {
 	flags.StringVar(&accepted, "accept", "", "scope digest from the reviewed plan")
 	flags.StringVar(&policyPath, "policy", "", "active host policy")
 	flags.StringVar(&a.Actor, "actor", "", "who asked for the change")
+	flags.BoolVar(&a.Now, "now", false, "apply a disruptive change outside a maintenance window")
 	if flags.Parse(args) != nil {
 		return 2
 	}
 	if !attemptID.MatchString(a.ID) || role == "" || accepted == "" || flags.NArg() != 1 || runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "Usage: khnum apply --id ID --role ROLE --accept SCOPE [--policy POLICY.json] [--actor WHO] FILE (local Linux host)")
+		fmt.Fprintln(stderr, "Usage: khnum apply --id ID --role ROLE --accept SCOPE [--policy POLICY.json] [--actor WHO] [--now] FILE (local Linux host)")
 		return 2
 	}
 	if os.Geteuid() != 0 {

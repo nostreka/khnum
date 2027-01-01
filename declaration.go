@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -25,7 +26,7 @@ var builtInResources = map[string][]roleResource{
 		{"unit", "khnum-disk-health.socket"},
 		{"unit", "khnum-disk-health@.service"},
 	},
-	"caddy": {{"package", "caddy"}, {"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
+	"caddy": {{"package", "caddy"}, {"file", caddyfilePath}, {"unit", "caddy.service"}, {"running", "config"}},
 	// Affects no service, for trying out changes on a machine.
 	"test_file": {{"file", testFilePath}},
 }
@@ -35,6 +36,7 @@ type declaredRole struct {
 	resources               []roleResource
 	arrays, drives          []string
 	routes                  []proxyRoute
+	version                 string // of the package, empty for any
 	content                 string
 }
 
@@ -71,6 +73,7 @@ func runValidate(args []string, out, stderr io.Writer) int {
 func location(n *yaml.Node) string { return fmt.Sprintf("%d:%d", n.Line, n.Column) }
 
 // Retain the source nodes for diagnostics. Never expand aliases or merge keys.
+// A trailing question mark makes an allowed field optional.
 func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
 	if n.Kind != yaml.MappingNode || n.ShortTag() != "!!map" || len(n.Content) == 0 {
 		return nil, fmt.Errorf("%s: expected a nonempty mapping", location(n))
@@ -81,7 +84,7 @@ func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
 		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || key.Value == "" {
 			return nil, fmt.Errorf("%s: expected a string key", location(key))
 		}
-		if len(allowed) > 0 && !slices.Contains(allowed, key.Value) {
+		if len(allowed) > 0 && !slices.ContainsFunc(allowed, func(a string) bool { return strings.TrimSuffix(a, "?") == key.Value }) {
 			return nil, fmt.Errorf("%s: unknown field %q", location(key), key.Value)
 		}
 		if prev := result[key.Value]; prev != nil {
@@ -90,7 +93,7 @@ func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
 		result[key.Value] = value
 	}
 	for _, key := range allowed {
-		if result[key] == nil {
+		if result[key] == nil && !strings.HasSuffix(key, "?") {
 			return nil, fmt.Errorf("%s: missing %s", location(n), key)
 		}
 	}
@@ -178,6 +181,7 @@ func checkDeclaration(doc *yaml.Node, resources map[string][]roleResource) ([]de
 	return result, nil
 }
 
+var packageVersion = regexp.MustCompile(`^[0-9][A-Za-z0-9.+~:-]*$`)
 var arrayName = regexp.MustCompile(`^md[0-9]+$`)
 var driveName = regexp.MustCompile(`^/dev/(sd[a-z]+|vd[a-z]+|nvme[0-9]+n[0-9]+)$`)
 
@@ -232,9 +236,16 @@ func (role *declaredRole) parse(n *yaml.Node) error {
 			return fmt.Errorf("%s: expected at least one device", location(n))
 		}
 	case "caddy":
-		params, err := fields(n, "routes")
+		params, err := fields(n, "routes", "version?")
 		if err != nil {
 			return err
+		}
+		if v := params["version"]; v != nil {
+			if v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str" || !packageVersion.MatchString(v.Value) {
+				return fmt.Errorf("%s: expected an exact package version in quotes", location(v))
+			}
+			role.version = v.Value
+			role.resources = slices.Insert(slices.Clone(role.resources), 1, roleResource{"hold", "caddy"})
 		}
 		routes := params["routes"]
 		if routes.Kind != yaml.SequenceNode || routes.ShortTag() != "!!seq" || len(routes.Content) == 0 {
@@ -249,6 +260,9 @@ func (role *declaredRole) parse(n *yaml.Node) error {
 			listen, err := endpoint(pair["listen"])
 			if err != nil {
 				return err
+			}
+			if admin := netip.MustParseAddrPort(caddyAdmin); listen == admin || listen.Port() == admin.Port() && listen.Addr().IsUnspecified() {
+				return fmt.Errorf("%s: %s is the Caddy admin API", location(pair["listen"]), caddyAdmin)
 			}
 			if prev, ok := listeners[listen]; ok {
 				return fmt.Errorf("%s: duplicate listener %s (first at %s)", location(pair["listen"]), listen, prev)

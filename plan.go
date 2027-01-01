@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -16,6 +17,8 @@ type machinePlan struct {
 	roles        []declaredRole
 	files        map[string]plannedFile // by path
 	packages     map[string]string      // exact version to install, by name
+	listening    []netip.AddrPort       // of the running Caddy
+	fromFile     bool                   // the running Caddy config comes from the applied file
 	Installation string                 `json:"installation"`
 	skipHTTP     bool                   // leave out requests to declared listeners
 	Policy       []scopePolicy          `json:"policy"`
@@ -30,6 +33,7 @@ type machinePlan struct {
 type plannedFile struct {
 	content string
 	mode    os.FileMode
+	check   func(content string) error // runs before the file is replaced
 }
 
 type observation struct {

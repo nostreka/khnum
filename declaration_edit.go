@@ -129,7 +129,7 @@ func (d *editableDeclaration) dropUnknown(root *yaml.Node) {
 		_, disks := child(roles, "disk_health")
 		keep(disks, at+"roles.disk_health.", "arrays", "drives")
 		_, caddy := child(roles, "caddy")
-		keep(caddy, at+"roles.caddy.", "routes")
+		keep(caddy, at+"roles.caddy.", "routes", "version")
 		if _, routes := child(caddy, "routes"); routes != nil && routes.Kind == yaml.SequenceNode {
 			for j, route := range routes.Content {
 				keep(route, fmt.Sprintf("%sroles.caddy.routes[%d].", at, j), "listen", "upstream")
@@ -627,8 +627,8 @@ func editEffects(before, after *machineParams) []editEffect {
 	}
 	if before.Disks != nil && after.Disks != nil && !reflect.DeepEqual(before.Disks, after.Disks) {
 		join := func(d *diskParam) string { return strings.Join(slices.Concat(d.Arrays, d.Drives), " ") }
-		effects = append(effects, editEffect{"devices", "khnum-disk-health", join(before.Disks), join(after.Disks), "disruptive"},
-			editEffect{"file", "/etc/khnum/disk-health.json", "", "", "disruptive"})
+		effects = append(effects, editEffect{"devices", "khnum-disk-health", join(before.Disks), join(after.Disks), "routine"},
+			editEffect{"file", "/etc/khnum/disk-health.json", "", "", "routine"})
 	}
 	return effects
 }
