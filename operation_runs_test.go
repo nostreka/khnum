@@ -407,7 +407,7 @@ func TestRequestedCheckRefusals(t *testing.T) {
 		"reader":            {"reader", requestOther, http.StatusForbidden},
 		"stranger":          {"wrong", requestOther, http.StatusUnauthorized},
 		"not listed":        {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"check"}`, http.StatusForbidden},
-		"a change":          {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"apply"}`, http.StatusForbidden},
+		"a change":          {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"apply","id":"3f0c1f2e-7c55-4f0e-9a51-0f1f6f3c2b11","expires":"2030-01-10T12:05:00Z"}`, http.StatusForbidden},
 		"wrong machine":     {"session-token", `{"revision":"abc","operation":"other","mode":"check","machine":"app-02"}`, http.StatusBadRequest},
 		"no machine":        {"session-token", `{"revision":"abc","operation":"other","mode":"check"}`, http.StatusBadRequest},
 		"machine for group": {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"verify","machine":"app-01"}`, http.StatusBadRequest},
@@ -476,6 +476,28 @@ func TestRequestedChangeIsBoundToOneMachineAndOneAttempt(t *testing.T) {
 	if got := f.view(again); got.ID != run.ID || got.Status != runSucceeded || string(again["deduplicated"]) != "true" || got.Parameters["HOST"] != "app-01" || len(got.State) != 1 {
 		t.Fatalf("replay: %+v", got)
 	}
+	// A replay reads an existing result even if the operation can no longer start.
+	replay := func() {
+		t.Helper()
+		out := post(body, 202)
+		if got := f.view(out); got.ID != run.ID || got.Status != runSucceeded || string(out["deduplicated"]) != "true" {
+			t.Fatalf("lost completed change: %+v", got)
+		}
+	}
+	changed := strings.Replace(catalog, `"revision": "abc"`, `"revision": "def"`, 1)
+	if err := recordOperationReading(context.Background(), f.store, []byte(changed), "", f.clock()); err != nil {
+		t.Fatal(err)
+	}
+	replay()
+	spec.Changes[0].Revision = "def"
+	f.pass(time.Hour)
+	replay()
+	post(strings.Replace(body, "apply", "check", 1), 409)
+	post(strings.Replace(body, "app-01", "app-02", 1), 409)
+	post(strings.Replace(body, "abc", "def", 1), 409)
+	post(strings.Replace(body, "12:05", "12:04", 1), 409)
+	f.call("reader", http.MethodPost, operationRunsPath, body, 403)
+	post(strings.Replace(body, "3f0c", "3f0d", 1), 410)
 	f.executor.set(func() {
 		if f.executor.puts != 1 || f.executor.started != 1 {
 			t.Fatalf("puts=%d started=%d", f.executor.puts, f.executor.started)

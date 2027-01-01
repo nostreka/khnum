@@ -1274,6 +1274,18 @@
     if (state.data && operationsShown()) keepFocus(renderOperations);
   }
 
+  // Keep the identity of an unanswered change across reloads and sign-in.
+  // The key binds the rest of the POST. Never replay a different target or revision.
+  function changeKey(actor, operation, machine, revision) {
+    return "khnum.apply." + JSON.stringify([actor, operation, machine, revision]);
+  }
+
+  function acknowledgeChange(key, id) {
+    try {
+      if (JSON.parse(localStorage.getItem(key))?.id === id) localStorage.removeItem(key);
+    } catch { /* The history stays readable even when storage is disabled. */ }
+  }
+
   async function fetchRuns() {
     clearTimeout(runs.timer);
     if (!state.authenticated || !operationsShown()) return;
@@ -1282,6 +1294,11 @@
       if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
       if (!res.ok) return;
       runs.list = (await res.json()).runs;
+      for (const run of runs.list) {
+        if (run.mode === "apply" && run.initiator === state.data?.capabilities?.actor) {
+          acknowledgeChange(changeKey(run.initiator, run.operation, run.machine, run.revision), run.id);
+        }
+      }
       const signature = JSON.stringify(runs.list);
       if (signature !== runs.signature) redrawRuns();
       runs.signature = signature;
@@ -1296,15 +1313,25 @@
   async function requestRun(o, step, machine, revision) {
     const key = runKey(o.name, step.mode);
     if (runs.sending) return;
+    const body = { revision, operation: o.name, mode: step.mode, machine };
+    let pending;
+    if (step.mode === "apply") {
+      try {
+        pending = changeKey(state.data.capabilities.actor, o.name, machine, revision);
+        const saved = JSON.parse(localStorage.getItem(pending));
+        body.id = saved?.id ?? crypto.randomUUID();
+        body.expires = saved?.expires ?? new Date(Math.floor(serverNowMs() / 1000) * 1000 + 240000).toISOString();
+        localStorage.setItem(pending, JSON.stringify({ id: body.id, expires: body.expires }));
+      } catch {
+        runs.notice = { key, text: t("Could not save the request in this browser. Nothing was sent.", "Nie udało się zapisać zlecenia w przeglądarce. Nic nie wysłano.") };
+        redrawRuns();
+        return;
+      }
+    }
     runs.sending = key;
     runs.notice = null;
     redrawRuns();
     try {
-      const body = { revision, operation: o.name, mode: step.mode, machine };
-      if (step.mode === "apply") {
-        body.id = crypto.randomUUID();
-        body.expires = new Date(Math.floor(serverNowMs() / 1000) * 1000 + 240000).toISOString();
-      }
       const res = await fetch("/api/operations/runs", {
         method: "POST",
         credentials: "same-origin",
@@ -1313,11 +1340,20 @@
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+      if (pending && res.status === 202) {
+        const { run } = await res.json();
+        if (run.id !== body.id) throw new Error("Unexpected run ID");
+        runs.list = [run, ...runs.list.filter((item) => item.id !== run.id)];
+        acknowledgeChange(pending, run.id);
+      } else if (pending && [400, 409, 410, 429].includes(res.status)) {
+        acknowledgeChange(pending, body.id);
+      }
       if (res.status === 409) operations.at = 0; // show the new catalog at once
       if (!res.ok) {
         runs.notice = { key, text: {
           403: t("You may not start this operation.", "Nie masz prawa zlecić tej operacji."),
           409: t("Request conflict. Check the catalog and run history.", "Konflikt zlecenia. Sprawdź katalog i historię uruchomień."),
+          410: t("The request expired before it was accepted.", "Zlecenie wygasło przed przyjęciem."),
           429: t("Too many operations are running. Nothing was started.", "Trwa już za dużo operacji. Nic nie ruszyło."),
         }[res.status] || t("Check the run history before trying again.", "Sprawdź historię uruchomień przed kolejną próbą.") };
       }
@@ -1400,7 +1436,12 @@
       const { revision } = operations.view;
       const machine = step.change_machine;
       const busy = runs.sending === key || own.some((r) => r.active && r.machine === machine);
-      const button = el("button", "btn btn-secondary", busy ? t("Applying…", "Wykonuję…") : t(`Apply on ${machine}`, `Wykonaj na ${machine}`));
+      let retry = false;
+      try {
+        retry = !!localStorage.getItem(changeKey(state.data.capabilities.actor, o.name, machine, revision));
+      } catch { /* Requests require storage before sending. */ }
+      const label = retry ? t(`Retry on ${machine}`, `Ponów na ${machine}`) : t(`Apply on ${machine}`, `Wykonaj na ${machine}`);
+      const button = el("button", "btn btn-secondary", busy ? t("Applying…", "Wykonuję…") : label);
       button.type = "button";
       button.disabled = busy || !state.canApply;
       button.title = state.canApply ? "" : t("This session cannot make changes.", "Ta sesja nie pozwala wprowadzać zmian.");

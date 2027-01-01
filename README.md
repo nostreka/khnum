@@ -1291,10 +1291,18 @@ must give that input a `name`. Repeating a request must never start a second run
 returns one and `POST /api/operations/runs` with the shown
 `revision`, `operation`, `mode` and `machine` starts one. For `apply` include
 `id` (a new lowercase UUIDv4 per action) and `expires` (RFC 3339, whole seconds,
-at most five minutes ahead). Redeliver the identical body to get the same run.
-After an uncertain write Khnum only reads the result. It can send again after
-an explicit busy response that guarantees nothing was queued. After a change of the
-catalog it answers 409, because the same name can then cover other machines. Khnum never reads or keeps the output of commands.
+at most five minutes ahead). Redelivering an identical body
+returns the recorded run even after expiry or a catalog change. A different
+request with the same ID conflicts. For a new ID, an expired request returns
+410 and a stale or changed catalog returns 409.
+
+The panel saves the ID and deadline in browser storage before sending. If it
+cannot save them, it sends nothing. After a lost response **Retry** reuses them
+for the same person, operation, machine and revision, even across sign-in.
+Once the result appears, **Apply** starts a new request. Between Khnum and
+the executor, an uncertain write leads only to reads. Khnum can send again
+after an explicit busy response that guarantees nothing was queued. Khnum
+never reads or keeps the output of commands.
 
 ## Measure disk space
 
