@@ -17,13 +17,15 @@ type roleResource struct{ kind, name string }
 // the typed parameters below, never paths, templates or lifecycle commands.
 var builtInResources = map[string][]roleResource{
 	"disk_health": {
+		{"package", "smartmontools"},
+		{"file", "/usr/local/libexec/khnum-disk-health"},
 		{"file", "/etc/khnum/disk-health.json"},
 		{"file", "/etc/systemd/system/khnum-disk-health.socket"},
 		{"file", "/etc/systemd/system/khnum-disk-health@.service"},
 		{"unit", "khnum-disk-health.socket"},
 		{"unit", "khnum-disk-health@.service"},
 	},
-	"caddy": {{"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
+	"caddy": {{"package", "caddy"}, {"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
 }
 
 type declaredRole struct {

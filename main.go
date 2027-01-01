@@ -38,6 +38,8 @@ type Config struct {
 func main() {
 	if len(os.Args) >= 2 {
 		switch os.Args[1] {
+		case "plan":
+			os.Exit(runPlan(os.Args[2:], os.Stdout, os.Stderr))
 		case "validate":
 			os.Exit(runValidate(os.Args[2:], os.Stdout, os.Stderr))
 		case "runner":
@@ -64,6 +66,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS [-panel ORIGIN -token-file PATH] [-alerts FILE] [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum validate FILE")
+		fmt.Fprintln(os.Stderr, "  khnum plan FILE")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()
