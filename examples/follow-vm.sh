@@ -208,9 +208,32 @@ systemctl start khnum-follow.service
 settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
 proxied 8081
 
+echo '== one approval outside the window, then a window for the other role'
+declare_all fifth '' 8082 2382; push 'Move again'
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=waiting/ok
+idle
+python3 - <<'SCHEDULE'
+import datetime, json
+now = datetime.datetime.now(datetime.timezone.utc)
+status = json.load(open("/var/lib/khnum/follow.json"))
+scope = next(r["scope"] for r in status["roles"] if r["role"] == "caddy")
+period = {"from": (now - datetime.timedelta(minutes=1)).isoformat(), "until": (now + datetime.timedelta(minutes=5)).isoformat()}
+decision = dict(period, action="apply_now", actor="operator", grant="v1", id="move-caddy", revision=status["revision"])
+json.dump({"machine":"lab-01", "approvers":{"operator":"v1"}, "decisions":{scope:decision}}, open("now.json","w"))
+json.dump({"machine":"lab-01", "windows":[period]}, open("window.json","w"))
+SCHEDULE
+khnum follow --repository "$repo" --path machines.yaml --schedule now.json || test "$?" = 1
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=waiting/ok
+proxied 8082
+closed 8081
+has 'GET http://127.0.0.1:2381/health' /var/lib/khnum/follow.json
+khnum follow --repository "$repo" --path machines.yaml --schedule window.json
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+has 'GET http://127.0.0.1:2382/health' /var/lib/khnum/follow.json
+
 echo '== a local edit stays, an independent role goes on'
 echo '{"arrays":["md0"],"drives":[]}' >/etc/khnum/disk-health.json
-declare_all sixth md0 8081 2381; push 'Change both'
+declare_all sixth md0 8082 2382; push 'Change both'
 settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
 has '/etc/khnum/disk-health.json: drift' /var/lib/khnum/follow.json
 has '"drives":\[\]' /etc/khnum/disk-health.json

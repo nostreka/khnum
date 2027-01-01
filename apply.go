@@ -34,21 +34,22 @@ var (
 // An attempt is journaled before it can have an effect. States follow
 // started, writing, finished. Only finished has an effect.
 type attempt struct {
-	ID           string    `json:"id"`
-	State        string    `json:"state"`
-	Effect       string    `json:"effect,omitempty"` // written, not_written, partial or unknown
-	Reason       string    `json:"reason,omitempty"`
-	Actor        string    `json:"actor,omitempty"`
-	Revision     string    `json:"revision,omitempty"` // commit that asked for the change
-	Machine      string    `json:"machine,omitempty"`
-	Installation string    `json:"installation,omitempty"`
-	Role         string    `json:"role,omitempty"`
-	Scope        string    `json:"scope,omitempty"`
-	Target       string    `json:"target,omitempty"`
-	Before       string    `json:"before,omitempty"`
-	Desired      string    `json:"desired,omitempty"`
-	Inode        uint64    `json:"inode,omitempty"` // of the prepared file, set when writing
-	At           time.Time `json:"at,omitzero"`
+	ID               string    `json:"id"`
+	State            string    `json:"state"`
+	Effect           string    `json:"effect,omitempty"` // written, not_written, partial or unknown
+	Reason           string    `json:"reason,omitempty"`
+	Actor            string    `json:"actor,omitempty"`
+	Revision         string    `json:"revision,omitempty"`          // commit that asked for the change
+	ApprovedRevision string    `json:"approved_revision,omitempty"` // the plan reviewed before a possible no-op commit
+	Machine          string    `json:"machine,omitempty"`
+	Installation     string    `json:"installation,omitempty"`
+	Role             string    `json:"role,omitempty"`
+	Scope            string    `json:"scope,omitempty"`
+	Target           string    `json:"target,omitempty"`
+	Before           string    `json:"before,omitempty"`
+	Desired          string    `json:"desired,omitempty"`
+	Inode            uint64    `json:"inode,omitempty"` // of the prepared file, set when writing
+	At               time.Time `json:"at,omitzero"`
 	// Target, Before, Desired and Inode describe the current step.
 	Done []string `json:"done,omitempty"`
 	Left []string `json:"left,omitempty"`
@@ -546,6 +547,10 @@ func (s *targetState) recover(a *attempt) error {
 // Recompute the accepted scope under the lock. The operator can waive the
 // window for one attempt. A change that needs approval cannot pass.
 func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *attempt) error {
+	return p.authorizeStart(policy, role, accepted, a, startPermission{now: time.Now(), grant: "root", inWindow: a.Now})
+}
+
+func (p *machinePlan) authorizeStart(policy hostPolicy, role, accepted string, a *attempt, auth startPermission) error {
 	scope := p.scope(policy, role)
 	if len(scope.Actions) == 0 {
 		return fmt.Errorf("role %q has nothing to change", role)
@@ -563,12 +568,12 @@ func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *att
 		if !slices.ContainsFunc(resources, func(r roleResource) bool { return r.name == name || r.target() == action.Resource }) {
 			return fmt.Errorf("role %q needs steps that apply does not support yet", role)
 		}
-		if a.Now && action.Risk == "disruptive" && strings.HasPrefix(action.Resource, unitDir) {
+		if action.Risk == "disruptive" && strings.HasPrefix(action.Resource, unitDir) {
 			return fmt.Errorf("replacing %s needs a restart, which apply does not support yet", action.Resource)
 		}
 	}
-	ctx := operationContext{Operation: a.ID, Installation: p.Installation, TargetID: role, Actor: a.Actor, Permissions: "root"}
-	if !scope.permits(ctx, true, a.Now, time.Now(), nil) {
+	ctx := operationContext{Operation: a.ID, Installation: p.Installation, TargetID: role, Actor: a.Actor, Permissions: auth.grant}
+	if !scope.permits(ctx, true, auth.inWindow, auth.now, auth.approval) {
 		hint := ""
 		if !a.Now && scope.permits(ctx, true, true, time.Now(), nil) {
 			hint = ". It waits for a maintenance window unless you pass --now"
