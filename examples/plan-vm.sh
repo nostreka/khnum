@@ -109,14 +109,15 @@ for attrs in '0:0 0777' '65534:65534 0755'; do
     cat /tmp/result
     grep -Fq "\"actual\":\"$attrs\"" /tmp/result
     grep -q 'HEAD http://127.0.0.1:8080/: disk probe' /tmp/result
-    grep -q 'HEAD http://127.0.0.1:9000/: disk probe' /tmp/result
+    grep -q 'GET http://127.0.0.1:9000/: disk probe' /tmp/result
     chown 65534:65534 "$probe"
     chmod 755 "$probe"
 done
 chown root:root "$probe"
 runuser -u nobody -- ./khnum plan /tmp/desired.yaml >/tmp/result || test "$?" = 1
 cat /tmp/result
-grep -q '"source":"HEAD http://127.0.0.1:9000/","value":"200"' /tmp/result
+grep -q '"source":"HEAD http://127.0.0.1:8080/","value":"200"' /tmp/result
+grep -q 'GET http://127.0.0.1:9000/: invalid disk probe answer' /tmp/result
 echo LAB-PASSED
 GUEST
 chmod 755 data

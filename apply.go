@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +35,7 @@ var (
 type attempt struct {
 	ID           string    `json:"id"`
 	State        string    `json:"state"`
-	Effect       string    `json:"effect,omitempty"` // written, not_written or unknown
+	Effect       string    `json:"effect,omitempty"` // written, not_written, partial or unknown
 	Reason       string    `json:"reason,omitempty"`
 	Actor        string    `json:"actor,omitempty"`
 	Machine      string    `json:"machine,omitempty"`
@@ -44,6 +47,12 @@ type attempt struct {
 	Desired      string    `json:"desired,omitempty"`
 	Inode        uint64    `json:"inode,omitempty"` // of the prepared file, set when writing
 	At           time.Time `json:"at,omitzero"`
+	// Target, Before, Desired and Inode describe the current step.
+	Done []string `json:"done,omitempty"`
+	Left []string `json:"left,omitempty"`
+	// What the installed service reports. It never changes the effect.
+	Checks   []observation `json:"checks,omitempty"`
+	Problems []string      `json:"problems,omitempty"`
 }
 
 type targetState struct {
@@ -207,8 +216,20 @@ func inode(path string) uint64 {
 	return info.Sys().(*syscall.Stat_t).Ino
 }
 
-func (s *targetState) write(a *attempt, content string) error {
-	return installFile(a.Target, []byte(content), 0o644, a.Before == "absent", func(prepared uint64) error {
+func liveTarget(target string) string {
+	var p machinePlan
+	if name, ok := strings.CutPrefix(target, "package "); ok {
+		p.installed(declaredRole{}, name)
+	} else if name, ok := strings.CutPrefix(target, "unit "); ok {
+		p.unit(declaredRole{}, name)
+	} else {
+		return liveFile(target)
+	}
+	return p.Observe[0].Live
+}
+
+func (s *targetState) write(a *attempt, content string, mode os.FileMode) error {
+	return installFile(a.Target, []byte(content), mode, a.Before == "absent", func(prepared uint64) error {
 		if liveFile(a.Target) != a.Before {
 			return errors.New("target changed after it was checked")
 		}
@@ -220,29 +241,138 @@ func (s *targetState) write(a *attempt, content string) error {
 	})
 }
 
-// Decide the effect from the journal and a fresh reading, never by writing
-// again. An unreadable target stays unfinished and keeps blocking new attempts.
+// Run the remaining steps in order and stop at the first one that is not verified.
+func (s *targetState) run(p *machinePlan, a *attempt) error {
+	effect := "not_written"
+	for len(a.Left) > 0 {
+		var err error
+		if effect, err = s.settle(a, s.step(p, a)); err != nil {
+			return err
+		}
+		if effect != "written" {
+			break
+		}
+	}
+	return s.conclude(a, effect)
+}
+
+func (s *targetState) step(p *machinePlan, a *attempt) error {
+	x := p.observation(a.Left[0])
+	a.Target, a.Before, a.Desired, a.Inode = x.Target, x.Live, x.Desired, 0
+	unit, isUnit := strings.CutPrefix(a.Target, "unit ")
+	if isUnit {
+		a.Before = liveTarget(a.Target) // earlier steps provide its definition
+	}
+	if err := s.record(a, "started", 0); err != nil {
+		return err
+	}
+	if f, ok := p.files[a.Target]; ok {
+		dir := filepath.Dir(a.Target)
+		if err := os.Mkdir(dir, 0o755); err == nil {
+			// Independent of the umask and of an inherited group.
+			if err := errors.Join(os.Chown(dir, os.Geteuid(), os.Getegid()), os.Chmod(dir, 0o755), syncDir(filepath.Dir(dir))); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return s.write(a, f.content, f.mode)
+	}
+	if !isUnit && liveTarget(a.Target) != a.Before {
+		return errors.New("target changed after it was checked")
+	}
+	if err := s.record(a, "writing", 0); err != nil {
+		return err
+	}
+	if !isUnit {
+		name := strings.TrimPrefix(a.Target, "package ")
+		return s.command(a, "/usr/bin/apt-get", "-y", "-o", "DPkg::Lock::Timeout=60", "-o", "Dpkg::Options::=--force-confold",
+			"install", "--no-install-recommends", "--no-remove", name+"="+p.packages[name])
+	}
+	// Enabling first lets one reload cover it. Starting an active unit does
+	// nothing. Replacing a socket in use also needs a restart, but that change
+	// is disruptive and cannot pass authorize without a window.
+	template := strings.Contains(unit, "@.")
+	if !template {
+		if err := s.command(a, "/usr/bin/systemctl", "--no-reload", "enable", unit); err != nil {
+			return err
+		}
+	}
+	err := s.command(a, "/usr/bin/systemctl", "daemon-reload")
+	if err == nil && !template {
+		err = s.command(a, "/usr/bin/systemctl", "start", unit)
+	}
+	return err
+}
+
+// The command inherits the lock and writes to a file, so if this process dies
+// it can finish while the target stays locked. Never stop it halfway.
+func (s *targetState) command(a *attempt, path string, args ...string) error {
+	logPath := filepath.Join(s.dir, "attempts", a.ID+".log")
+	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd := exec.Command(path, args...)
+	// needrestart would otherwise restart unrelated services after the install.
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1"}
+	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = log, log, []*os.File{s.lock}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w, see %s", filepath.Base(path), err, logPath)
+	}
+	return nil
+}
+
 func (s *targetState) finish(a *attempt, cause error) error {
+	effect, err := s.settle(a, cause)
+	if err != nil {
+		return err
+	}
+	return s.conclude(a, effect)
+}
+
+// Decide the effect of the current step from the journal and a fresh reading,
+// never by writing again. An unreadable target stays unfinished and keeps
+// blocking new attempts.
+func (s *targetState) settle(a *attempt, cause error) (string, error) {
 	if cause != nil {
 		a.Reason = cause.Error()
 	}
-	live := liveFile(a.Target)
-	switch {
-	case a.State != "writing", errors.Is(cause, os.ErrExist):
+	if a.State != "writing" || errors.Is(cause, os.ErrExist) {
 		// Only the final link of a new file can report an existing target.
-		a.Effect = "not_written"
+		return "not_written", nil
+	}
+	live := liveTarget(a.Target)
+	// Equal content alone could be somebody else's file. A package or unit has
+	// no identity beyond its state.
+	ours := !filepath.IsAbs(a.Target) || a.Inode != 0 && inode(a.Target) == a.Inode
+	switch {
 	case live == "":
-		return fmt.Errorf("cannot read %s to establish the effect of attempt %s", a.Target, a.ID)
-	case live == a.Desired && a.Inode != 0 && inode(a.Target) == a.Inode:
-		// Equal content alone could be somebody else's file.
+		return "", fmt.Errorf("cannot read %s to establish the effect of attempt %s", a.Target, a.ID)
+	case live == a.Desired && ours:
 		if err := s.advanceBasis(a, live); err != nil {
-			return err
+			return "", err
 		}
-		a.Effect = "written"
+		a.Done = append(a.Done, a.Target)
+		a.Left = slices.DeleteFunc(a.Left, func(t string) bool { return t == a.Target })
+		return "written", nil
 	case live == a.Before:
-		a.Effect = "not_written"
-	default:
-		a.Effect = "unknown"
+		return "not_written", nil
+	}
+	return "unknown", nil
+}
+
+func (s *targetState) conclude(a *attempt, effect string) error {
+	if effect == "written" && len(a.Left) > 0 || effect == "not_written" && len(a.Done) > 0 {
+		effect = "partial"
+	}
+	a.Effect = effect
+	if effect == "written" && a.Role == "disk_health" {
+		var p machinePlan
+		p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
+		a.Checks, a.Problems = p.Evidence, append(p.Problems, p.Missing...)
 	}
 	return s.record(a, "finished", 0)
 }
@@ -303,17 +433,35 @@ func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *att
 	if scope.fingerprint() != accepted {
 		return errors.New("the machine, policy or planned change differs from the accepted scope, run plan again")
 	}
-	target := scope.Actions[0].Resource
-	if _, ok := p.files[target]; !ok || len(scope.Actions) != 1 {
-		return fmt.Errorf("role %q needs steps that apply does not support yet", role)
+	i := slices.IndexFunc(p.roles, func(r declaredRole) bool { return r.name == role })
+	if i < 0 {
+		return fmt.Errorf("role %q is not declared", role)
 	}
-	x := p.observation(target)
-	ctx := operationContext{Operation: a.ID, Installation: p.Installation, TargetID: target, Actor: a.Actor, Permissions: "root"}
-	if !x.allowsWrite() || !scope.permits(ctx, true, false, time.Now(), nil) {
+	resources := p.roles[i].resources
+	for _, action := range scope.Actions {
+		name, _, _ := strings.Cut(action.Resource, " ")
+		if !slices.ContainsFunc(resources, func(r roleResource) bool { return r.name == name }) {
+			return fmt.Errorf("role %q needs steps that apply does not support yet", role)
+		}
+	}
+	ctx := operationContext{Operation: a.ID, Installation: p.Installation, TargetID: role, Actor: a.Actor, Permissions: "root"}
+	if !scope.permits(ctx, true, false, time.Now(), nil) {
 		return fmt.Errorf("policy does not allow this change now, see policy and observe in the plan for role %q", role)
 	}
 	a.Machine, a.Installation, a.Role, a.Scope = p.Machine, p.Installation, role, accepted
-	a.Target, a.Before, a.Desired = target, x.Live, x.Desired
+	// Resources are listed in the order they depend on each other.
+	for _, r := range resources {
+		target := r.name
+		if r.kind != "file" {
+			target = r.kind + " " + r.name
+		}
+		x := p.observation(target)
+		// A replaced unit file needs a reload even when only its mode changed.
+		replaced := r.kind == "unit" && slices.Contains(a.Left, unitDir+r.name)
+		if x.Live != x.Desired || replaced {
+			a.Left = append(a.Left, target)
+		}
+	}
 	return nil
 }
 
@@ -377,7 +525,7 @@ func runApply(args []string, out, stderr io.Writer) int {
 	if err := s.begin(&a); err != nil {
 		return refuse(err)
 	}
-	if err := s.finish(&a, s.write(&a, p.files[a.Target])); err != nil {
+	if err := s.run(&p, &a); err != nil {
 		fmt.Fprintf(stderr, "result not established, run khnum attempt %s: %v\n", a.ID, err)
 		return 2
 	}
