@@ -15,7 +15,7 @@ import (
 )
 
 // OperationsSpec declares one read-only catalog of administrative operations.
-// Khnum shows it and starts only the checks listed in Requests.
+// Khnum shows it and starts only the steps listed in Requests.
 type OperationsSpec struct {
 	FeedSpec
 	// RunURL is the page of the system that runs the operations. Khnum adds the
@@ -59,11 +59,16 @@ func (c *PanelConfig) linkOperations() error {
 	if c.Operations.Requests == nil {
 		return nil
 	}
+	var ids []string
 	for _, step := range c.Operations.Requests.Checks {
-		for _, id := range step.State {
-			if _, ok := c.checkIndex[id]; !ok {
-				return fmt.Errorf("operations: requests: unknown check %q", id)
-			}
+		ids = append(ids, step.State...)
+	}
+	for _, step := range c.Operations.Requests.Changes {
+		ids = append(ids, step.State...)
+	}
+	for _, id := range ids {
+		if _, ok := c.checkIndex[id]; !ok {
+			return fmt.Errorf("operations: requests: unknown check %q", id)
 		}
 	}
 	return nil
@@ -161,7 +166,7 @@ type OperationsView struct {
 	Unknown    bool            `json:"unknown"`     // the latest read failed or the catalog is old
 	Error      string          `json:"error,omitempty"`
 	Revision   string          `json:"revision"` // a request names the one that was shown
-	Requests   bool            `json:"requests"` // some checks can be started from Khnum
+	Requests   bool            `json:"requests"` // some steps can be started from Khnum
 	Operations []OperationView `json:"operations"`
 }
 
@@ -183,13 +188,14 @@ type OperationHost struct {
 }
 
 type OperationStepView struct {
-	Mode    string           `json:"mode"`
-	Blocked string           `json:"blocked,omitempty"`
-	Reason  string           `json:"reason,omitempty"`
-	URL     string           `json:"url,omitempty"` // only for a step allowed now
-	Request bool             `json:"request"`       // can be started from Khnum now
-	Choices []OperationHost  `json:"choices"`       // the run takes one of these
-	Last    *OperationResult `json:"last"`          // nil when no run was recorded
+	Mode          string           `json:"mode"`
+	Blocked       string           `json:"blocked,omitempty"`
+	Reason        string           `json:"reason,omitempty"`
+	URL           string           `json:"url,omitempty"` // only for a step allowed now
+	ChangeMachine string           `json:"change_machine,omitempty"`
+	Request       bool             `json:"request"` // can be started from Khnum now
+	Choices       []OperationHost  `json:"choices"` // the run takes one of these
+	Last          *OperationResult `json:"last"`    // nil when no run was recorded
 }
 
 type OperationResult struct {
@@ -250,7 +256,10 @@ func (c *PanelConfig) EvaluateOperations(feed OperationFeedState, now time.Time)
 			}
 			if s.Blocked == "" && !view.Unknown {
 				step.URL = spec.stepURL(o.Name, s.Mode)
-				_, _, simple := s.hostInput()
+				_, hosts, simple := s.hostInput()
+				if change := spec.Requests.change(o.Name, catalog.Revision); s.Mode == "apply" && !item.Procedure && simple && change != nil && slices.Contains(hosts, change.Machine) {
+					step.ChangeMachine = change.Machine
+				}
 				step.Request = simple && !item.Procedure && spec.Requests.find(o.Name, s.Mode) != nil
 			}
 			item.Steps = append(item.Steps, step)

@@ -744,6 +744,7 @@ Register a confidential web client with authorization code flow, PKCE (S256),
 client secret basic and the exact callback `https://panel.example.org/oidc/callback`.
 Use a dedicated project with role keys `read` and `recheck`. To edit a
 [machine declaration](#edit-a-machine-declaration-in-the-panel), add `edit` and grant `commit` only for direct saves.
+Grant `apply` separately to request changes from an operation catalog.
 
 Set `KHNUM_ISSUER` (e.g. `https://id.example.org`), `KHNUM_CLIENT_ID`,
 `KHNUM_CLIENT_SECRET_FILE` (path to a protected file), `KHNUM_SUBJECT`
@@ -1170,7 +1171,7 @@ checks:
 `operations` polls one JSON catalog of administrative operations. **Machines →
 Operations** shows what each one reaches, which steps are allowed and the last
 recorded run of every step. Khnum starts none of them, unless you let it
-[request a check](#request-a-check-from-the-panel).
+[request a check or change](#request-a-check-or-change-from-the-panel).
 
 ```json
 "operations": {
@@ -1222,11 +1223,10 @@ recorded run of every step. Khnum starts none of them, unless you let it
   the view says when that happens, so an open page does it without contact too.
 - `GET /api/operations` returns the same view to a signed-in reader.
 
-### Request a check from the panel
+### Request a check or change from the panel
 
-`requests` adds **Check now** to the listed steps. The system behind the catalog
-still runs them with its own permissions. Only `check` and `verify` can be
-listed, never `apply`.
+`requests.checks` adds **Check now** to listed `check` and `verify` steps.
+The system behind the catalog runs them with its own permissions.
 
 ```json
 "requests": {
@@ -1239,7 +1239,23 @@ listed, never `apply`.
 }
 ```
 
-Khnum chooses a UUID, saves it and sends the check to `url/<UUID>` with `PUT`.
+To allow a change, add `changes` inside `requests`. Each operation may name
+one machine and one exact catalog revision. Its `apply` step must take just
+one host input with that machine among the choices. For example:
+
+```json
+"changes": [
+  { "operation": "set-marker", "machine": "app-01", "revision": "0123456789abcdef0123456789abcdef01234567", "state": ["app-01-marker"] }
+]
+```
+
+Only configure this with an executor that enforces a separate grant for that
+operation, revision and host, serializes execution with other writers, checks
+expiry and permissions before starting, and durably deduplicates by UUID.
+Khnum never writes to the machine itself. The remote panel requires `apply`
+in addition to `read`. Locally use the full token. Agents cannot request changes.
+
+Khnum saves a UUID and sends the operation to `url/<UUID>` with `PUT`.
 It reads the result there with `GET`, with the `timeout` and `allowed_cidrs` of
 the catalog. Both answer with the same document:
 
@@ -1251,29 +1267,33 @@ the catalog. Both answer with the same document:
 }
 ```
 
-The request holds `revision`, `name`, `mode`, `parameters` and `expires`, five
+The request holds `revision`, `name`, `mode`, `parameters` and `expires`, up to five
 minutes ahead. A step can take at most one input, the machine, and the catalog
 must give that input a `name`. Repeating a request must never start a second run.
 
-- Only `status` tells how the check went: `queued`, `running`, `succeeded`,
+- Only `status` tells how the operation went: `queued`, `running`, `succeeded`,
   `failed` or `rejected`. HTTP 200 alone means nothing. An answer about another
   run or with another status counts as no answer.
 - A run goes on without the page, and Khnum returns to it after a restart. While
   nothing answers, the panel shows the last known state and says so. After 24
   hours the result stays `unknown`.
-- A lost answer never leads to a second run. Khnum sends the same UUID again
+- A lost answer never leads to a second run. For checks Khnum sends the same UUID again
   while the person who asked is still signed in and allowed to. Otherwise it
   only reads, also when the permission to start the check was withdrawn. A
   request that did not arrive before it expired is `refused`.
 - `state` lists checks of Khnum that measure the same thing. Their newest result
   stands beside the run, with a note when it is older than the run.
 - `history_url` links a run to `history_url?name=<operation>#run-<UUID>`.
-- Starting one needs the same permission as **Check now** elsewhere. Agents can
+- Starting a check needs the same permission as **Check now** elsewhere. Agents can
   only read the runs.
 
 `GET /api/operations/runs` lists the last 50, `GET /api/operations/runs/<UUID>`
 returns one and `POST /api/operations/runs` with the shown
-`revision`, `operation`, `mode` and `machine` starts one. After a change of the
+`revision`, `operation`, `mode` and `machine` starts one. For `apply` include
+`id` (a new lowercase UUIDv4 per action) and `expires` (RFC 3339, whole seconds,
+at most five minutes ahead). Redeliver the identical body to get the same run.
+After an uncertain write Khnum only reads the result. It can send again after
+an explicit busy response that guarantees nothing was queued. After a change of the
 catalog it answers 409, because the same name can then cover other machines. Khnum never reads or keeps the output of commands.
 
 ## Measure disk space

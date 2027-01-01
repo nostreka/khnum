@@ -425,3 +425,60 @@ func TestRequestedCheckRefusals(t *testing.T) {
 		t.Error("a change was accepted as a requestable check")
 	}
 }
+
+func TestRequestedChangeIsBoundToOneMachineAndOneAttempt(t *testing.T) {
+	f := newRunsFixture(t)
+	spec := f.cfg.Operations.Requests
+	spec.Changes = []RequestableChange{{Operation: "other", Machine: "app-01", Revision: "abc", State: []string{"web"}}}
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	const body = `{"id":"3f0c1f2e-7c55-4f0e-9a51-0f1f6f3c2b11","expires":"2030-01-10T12:05:00Z","revision":"abc","operation":"other","mode":"apply","machine":"app-01"}`
+	post := func(b string, want int) map[string]json.RawMessage {
+		return f.call("session-token", http.MethodPost, operationRunsPath, b, want)
+	}
+	post(body, 409) // no such step yet
+	catalog := strings.Replace(operationsDocument, `"mode": "check", "inputs": [{"host": true, "hosts": ["app-01"]`, `"mode": "apply", "inputs": [{"name":"HOST", "host": true, "hosts": ["app-01","app-02"]`, 1)
+	if err := recordOperationReading(context.Background(), f.store, []byte(catalog), "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	view := f.call("session-token", http.MethodGet, "/api/operations", "", 200)
+	if !strings.Contains(string(view["operations"]), `"change_machine":"app-01"`) {
+		t.Fatalf("missing pinned target: %s", view["operations"])
+	}
+	f.call("reader", http.MethodPost, operationRunsPath, body, 403)
+	post(strings.Replace(body, "app-01", "app-02", 1), 403)
+	post(strings.Replace(body, "abc", "def", 1), 403)
+	post(strings.Replace(body, "12:05", "12:01", 1), 410)
+	post(strings.Replace(body, "12:05", "12:07", 1), 400)
+	post(strings.Replace(body, "3f0c", "../x", 1), 400)
+	f.executor.answer = http.StatusForbidden
+	denied := f.view(post(strings.Replace(body, "3f0c", "3f0e", 1), 202))
+	if got := f.until(denied.ID, "no grant", status(runRefused)); got.Reason != "not_granted" {
+		t.Fatalf("unexpected refusal: %+v", got)
+	}
+	f.executor.set(func() {
+		if f.executor.started != 0 || f.executor.puts != 1 {
+			t.Fatalf("unauthorized run: starts=%d puts=%d", f.executor.started, f.executor.puts)
+		}
+		f.executor.answer, f.executor.puts, f.executor.lose = 0, 0, true
+	})
+	run := f.view(post(body, 202))
+	f.until(run.ID, "lost PUT followed by GET", status(runRunning))
+	post(strings.Replace(body, "12:05", "12:04", 1), 409)
+	post(strings.Replace(body, "3f0c", "3f0d", 1), 409)
+	f.executor.set(func() {
+		f.executor.finish = map[string]any{"status": "succeeded", "finished_at": "2030-01-10T12:01:10Z"}
+	})
+	f.until(run.ID, "finished", status(runSucceeded))
+	f.process()
+	again := post(body, 202)
+	if got := f.view(again); got.ID != run.ID || got.Status != runSucceeded || string(again["deduplicated"]) != "true" || got.Parameters["HOST"] != "app-01" || len(got.State) != 1 {
+		t.Fatalf("replay: %+v", got)
+	}
+	f.executor.set(func() {
+		if f.executor.puts != 1 || f.executor.started != 1 {
+			t.Fatalf("puts=%d started=%d", f.executor.puts, f.executor.started)
+		}
+	})
+}
