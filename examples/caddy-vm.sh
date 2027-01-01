@@ -102,6 +102,8 @@ pid() { systemctl show caddy -p MainPID -p ActiveEnterTimestampMonotonic; }
 proxied() {
     curl -fsS -D headers "http://127.0.0.1:$1/" | grep -q '{"raid": "ok", "smart": "ok"}'
     grep -qi '^via: .*caddy' headers
+    # A client can use any name that leads to the listener.
+    curl -fsS -H 'Host: front.example' "http://127.0.0.1:$1/" | grep -q '"raid": "ok"'
 }
 closed() { result=0; curl -sS "http://127.0.0.1:$1/" 2>/dev/null || result=$?; test "$result" = 7; }
 occupy() {

@@ -21,10 +21,12 @@ const (
 	runningConfig = "running config"
 )
 
+// Each listener answers whatever name or address the client used to reach it.
+// An IP address in the site address would match only that Host header.
 func caddyfile(routes []proxyRoute) string {
 	var config strings.Builder
 	for _, route := range routes {
-		fmt.Fprintf(&config, "http://%s {\n\tbind %s\n\treverse_proxy %s\n}\n", route.listen, route.listen.Addr(), route.upstream)
+		fmt.Fprintf(&config, "http://:%d {\n\tbind %s\n\treverse_proxy %s\n}\n", route.listen.Port(), route.listen.Addr(), route.upstream)
 	}
 	return config.String()
 }
