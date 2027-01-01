@@ -105,3 +105,23 @@ func TestValidateCLI(t *testing.T) {
 		t.Fatal("unexpected output files", entries, err)
 	}
 }
+
+func TestDiskListenerConflict(t *testing.T) {
+	const disk = "      disk_health: {arrays: [md0], drives: []}\n"
+	for _, addr := range []string{"127.0.0.1:9000", "0.0.0.0:9000", "[::ffff:127.0.0.1]:9000", "127.0.0.1:8080"} {
+		proxy := "      caddy: {routes: [{listen: '" + addr + "', upstream: '127.0.0.1:9000'}]}\n"
+		for _, roles := range []string{disk + proxy, proxy + disk} {
+			input := "version: 1\nmachines:\n  lab-01:\n    roles:\n" + roles
+			got, err := readDeclaration(strings.NewReader(input), builtInResources)
+			if addr == "127.0.0.1:8080" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if got != nil || err == nil || !strings.Contains(err.Error(), "disk_health") || !strings.Contains(err.Error(), "caddy") {
+				t.Errorf("accepted conflict or missing diagnostic for %s: %v", roles, err)
+			}
+		}
+	}
+}

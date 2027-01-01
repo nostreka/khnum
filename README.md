@@ -112,7 +112,12 @@ admin responses stay out of the report. An unreadable file goes into
   A disabled admin API leaves that check unresolved.
 - Disk health expects `smartmontools`, an executable at
   `/usr/local/libexec/khnum-disk-health`, a JSON device list and a systemd
-  socket on `127.0.0.1:9000` with a per-connection service.
+  socket on `127.0.0.1:9000` with a per-connection service. A Caddy listener
+  cannot claim this address or a wildcard on that port on the same host.
+  The address is valid as an upstream. Since socket activation runs the probe
+  as root, the planner expects a regular file owned by root:root with mode
+  0755. If that check fails, it skips both direct and proxied HEAD requests,
+  including routes that may still use an older upstream.
 - HTTP checks send `HEAD /` to loopback listeners only, without redirects
   or proxies. Use endpoints safe to probe. A non-2xx response appears under
   `problems` independently of configuration changes. Other addresses and

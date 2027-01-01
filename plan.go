@@ -59,6 +59,14 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		return 2
 	}
 	p := machinePlan{host, []observation{}, []difference{}, []string{}, []string{}}
+	// Even a proxy listed before disk_health can activate the root service.
+	allowProbes := true
+	for _, r := range roles {
+		if host == r.machine && r.name == "disk_health" {
+			r.location = args[0] + ":" + r.location
+			allowProbes = p.checkDiskProbe(r, diskProbePath)
+		}
+	}
 	found := false
 	for _, r := range roles {
 		if host != r.machine {
@@ -66,7 +74,7 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		}
 		found = true
 		r.location = args[0] + ":" + r.location
-		p.inspect(r)
+		p.inspect(r, allowProbes)
 	}
 	if !found {
 		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)

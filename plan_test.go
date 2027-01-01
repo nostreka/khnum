@@ -75,7 +75,7 @@ func TestPlanHTTPFailureIsNotDrift(t *testing.T) {
 	}))
 	defer s.Close()
 	var p machinePlan
-	p.probe(s.URL)
+	p.probe(s.URL, true)
 	if len(p.Problems) != 1 || len(p.Changes) != 0 || len(p.Missing) != 0 {
 		t.Fatal(p)
 	}
@@ -89,5 +89,23 @@ func TestPlanValidatesBeforeReading(t *testing.T) {
 	var out, stderr bytes.Buffer
 	if runPlan([]string{path}, &out, &stderr) != 2 || out.Len() != 0 || stderr.Len() == 0 {
 		t.Fatal(out.String(), stderr.String())
+	}
+}
+
+func TestWritableDiskProbeSkipsHTTP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0777); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unsafe probe activated") }))
+	defer s.Close()
+	var p machinePlan
+	allowed := p.checkDiskProbe(declaredRole{name: "disk_health"}, path)
+	p.probe(s.URL, allowed)
+	if allowed || len(p.Changes) != 1 || !strings.HasSuffix(p.Changes[0].Actual, " 0777") || p.Changes[0].Desired != "0:0 0755" || len(p.Missing) != 1 {
+		t.Fatalf("%+v", p)
 	}
 }

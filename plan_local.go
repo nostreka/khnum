@@ -113,8 +113,7 @@ func (p *machinePlan) file(r declaredRole, path, want, effect string) {
 		p.unknown(path, "expected regular file")
 		return
 	}
-	stat := info.Sys().(*syscall.Stat_t)
-	attrs := fmt.Sprintf("%d:%d %04o", stat.Uid, stat.Gid, stat.Mode&07777)
+	attrs := fileAttributes(info)
 	p.record(path+" uid:gid mode", attrs)
 	p.compare(r, path+" permissions", attrs, "0:0 0644", "change owner and permissions, potentially exposing existing content", "unknown")
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
@@ -138,7 +137,11 @@ func localRequest(method, url string) (*http.Response, error) {
 	return client.Do(req)
 }
 
-func (p *machinePlan) probe(url string) {
+func (p *machinePlan) probe(url string, allowed bool) {
+	if !allowed {
+		p.unknown("HEAD "+url, "disk probe is missing or unsafe to activate")
+		return
+	}
 	resp, err := localRequest("HEAD", url)
 	if err != nil {
 		p.unknown(url, "no HTTP response")
@@ -187,7 +190,30 @@ func (p *machinePlan) compareRunning(r declaredRole, url string, data, expected 
 	p.compare(r, "running config", "different", "declared routes", "reload Caddy, potentially changing listeners and upstreams", "disruptive")
 }
 
-func (p *machinePlan) inspect(r declaredRole) {
+func (p *machinePlan) checkDiskProbe(r declaredRole, path string) bool {
+	const desired = "0:0 0755"
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		p.record(path, "absent")
+		p.compare(r, path, "absent", desired, "install a trusted probe for socket activation", "unknown")
+		return false
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		p.unknown(path, "cannot verify probe ownership and mode")
+		return false
+	}
+	attrs := fileAttributes(info)
+	p.record(path+" uid:gid mode", attrs)
+	p.compare(r, path+" permissions", attrs, desired, "verify or replace the probe before enabling root execution", "unknown")
+	return attrs == desired
+}
+
+func fileAttributes(info os.FileInfo) string {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d:%d %04o", stat.Uid, stat.Gid, stat.Mode&07777)
+}
+
+func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 	for _, res := range r.resources {
 		switch res.kind {
 		case "package":
@@ -209,27 +235,13 @@ func (p *machinePlan) inspect(r declaredRole) {
 				p.unknown(route.listen.String(), "only loopback probes supported")
 				continue
 			}
-			p.probe("http://" + route.listen.String() + "/")
+			p.probe("http://"+route.listen.String()+"/", allowProbes)
 		}
 	case "disk_health":
-		const probePath = "/usr/local/libexec/khnum-disk-health"
-		info, err := os.Lstat(probePath)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			p.record(probePath, "absent")
-			p.compare(r, probePath, "absent", "executable", "install probe for socket activation", "unknown")
-		case err != nil || !info.Mode().IsRegular():
-			p.unknown(probePath, "cannot verify executable")
-		case info.Mode().Perm()&0111 == 0:
-			p.record(probePath, "not executable")
-			p.compare(r, probePath, "not executable", "executable", "allow systemd to run probe", "unknown")
-		default:
-			p.record(probePath, "executable")
-		}
 		devices, _ := json.Marshal(map[string][]string{"arrays": append([]string{}, r.arrays...), "drives": append([]string{}, r.drives...)})
 		p.file(r, "/etc/khnum/disk-health.json", string(devices)+"\n", "use new device list on the next probe")
-		p.file(r, "/etc/systemd/system/khnum-disk-health.socket", "[Socket]\nListenStream=127.0.0.1:9000\nAccept=yes\n\n[Install]\nWantedBy=sockets.target\n", "reload systemd and restart socket")
-		p.file(r, "/etc/systemd/system/khnum-disk-health@.service", "[Service]\nExecStart=/usr/local/libexec/khnum-disk-health /etc/khnum/disk-health.json\nStandardInput=socket\n", "reload systemd for future connections")
-		p.probe("http://127.0.0.1:9000/")
+		p.file(r, "/etc/systemd/system/khnum-disk-health.socket", "[Socket]\nListenStream="+diskListener+"\nAccept=yes\n\n[Install]\nWantedBy=sockets.target\n", "reload systemd and restart socket")
+		p.file(r, "/etc/systemd/system/khnum-disk-health@.service", "[Service]\nExecStart="+diskProbePath+" /etc/khnum/disk-health.json\nStandardInput=socket\n", "reload systemd for future connections")
+		p.probe("http://"+diskListener+"/", allowProbes)
 	}
 }

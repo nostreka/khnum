@@ -100,6 +100,23 @@ runuser -u nobody -- ./khnum plan /tmp/desired.yaml >/tmp/result || test "$?" = 
 cat /tmp/result
 grep -q '"resource":"khnum-disk-health.socket","actual":"absent"' /tmp/result
 grep -q '"resource":"/etc/khnum/disk-health.json","actual":"absent"' /tmp/result
+# A proxy request could activate the same unsafe executable as a direct HEAD.
+probe=/usr/local/libexec/khnum-disk-health
+install -D -m 0777 /bin/true "$probe"
+caddy reload --adapter caddyfile --config /tmp/saved
+for attrs in '0:0 0777' '65534:65534 0755'; do
+    runuser -u nobody -- ./khnum plan /tmp/desired.yaml >/tmp/result || test "$?" = 1
+    cat /tmp/result
+    grep -Fq "\"actual\":\"$attrs\"" /tmp/result
+    grep -q 'HEAD http://127.0.0.1:8080/: disk probe' /tmp/result
+    grep -q 'HEAD http://127.0.0.1:9000/: disk probe' /tmp/result
+    chown 65534:65534 "$probe"
+    chmod 755 "$probe"
+done
+chown root:root "$probe"
+runuser -u nobody -- ./khnum plan /tmp/desired.yaml >/tmp/result || test "$?" = 1
+cat /tmp/result
+grep -q '"source":"HEAD http://127.0.0.1:9000/","value":"200"' /tmp/result
 echo LAB-PASSED
 GUEST
 chmod 755 data
