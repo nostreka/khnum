@@ -77,6 +77,9 @@ func TestOperationFactsStayApart(t *testing.T) {
 	if view.Unknown || len(probe.Hosts) != 2 || probe.Hosts[0] != (OperationHost{"Server one", "h1"}) || probe.Hosts[1].Name != "app-02" {
 		t.Fatalf("scope: %+v", view)
 	}
+	if want := time.Date(2030, 1, 10, 12, 15, 0, 0, time.UTC); view.ValidUntil == nil || !view.ValidUntil.Equal(want) {
+		t.Errorf("valid until %v, want %v", view.ValidUntil, want)
+	}
 	check, apply, verify := probe.Steps[0], probe.Steps[1], probe.Steps[2]
 	if check.URL != "https://runner.example.org/run?mode=check&select=disk-probe&tab=run" || check.Last.Status != "succeeded" || check.Last.SharedWith != nil {
 		t.Errorf("check: %+v %+v", check, check.Last)

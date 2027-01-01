@@ -656,7 +656,8 @@ recorded run of every step. Khnum starts none of them.
   only a `playbook` belongs to the operations with it in `sources`. Khnum says
   so when there are several. Without a run Khnum says that none was recorded.
 - As soon as the catalog cannot be read, is invalid or is older than three
-  intervals, Khnum keeps the last one and removes every link.
+  intervals, Khnum keeps the last one and removes every link. `valid_until` in
+  the view says when that happens, so an open page does it without contact too.
 - `GET /api/operations` returns the same view to a signed-in reader.
 
 ## Measure disk space

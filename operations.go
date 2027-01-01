@@ -140,7 +140,8 @@ func ReadOperationCatalog(data []byte) (*OperationCatalog, error) {
 type OperationsView struct {
 	ReadAt     *time.Time      `json:"read_at"`
 	CatalogAt  *time.Time      `json:"catalog_at"`
-	Unknown    bool            `json:"unknown"` // the latest read failed or the catalog is old
+	ValidUntil *time.Time      `json:"valid_until"` // no link may be used later
+	Unknown    bool            `json:"unknown"`     // the latest read failed or the catalog is old
 	Error      string          `json:"error,omitempty"`
 	Operations []OperationView `json:"operations"`
 }
@@ -200,7 +201,13 @@ func (c *PanelConfig) EvaluateOperations(feed OperationFeedState, now time.Time)
 		return view
 	}
 	view.CatalogAt = timePtr(catalog.CatalogAt)
-	view.Unknown = feed.Error != "" || now.Sub(catalog.CatalogAt) > spec.unknownAfter() || now.Sub(feed.ReadAt) > spec.unknownAfter()
+	oldest := catalog.CatalogAt
+	if feed.ReadAt.Before(oldest) {
+		oldest = feed.ReadAt
+	}
+	validUntil := oldest.Add(spec.unknownAfter())
+	view.ValidUntil = timePtr(validUntil)
+	view.Unknown = feed.Error != "" || !now.Before(validUntil)
 
 	all := slices.Concat(catalog.Operations, catalog.Procedures)
 	owners := map[string][]string{}

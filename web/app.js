@@ -520,6 +520,7 @@
     els.deploymentsList.replaceChildren();
     $("operations").hidden = true;
     $("operations-list").replaceChildren();
+    clearTimeout(operations.timer);
     Object.assign(operations, { view: null, missing: false, failed: false, at: 0, signature: "" });
     els.browse.hidden = true;
     els.browseList.replaceChildren();
@@ -1165,11 +1166,31 @@
   }
 
   const OPERATIONS_EVERY_MS = 30000;
-  const operations = { view: null, missing: false, failed: false, loading: false, at: 0, signature: "" };
+  const operations = { view: null, missing: false, failed: false, loading: false, at: 0, signature: "", timer: null };
   const operationsShown = () => state.page === "machines" && state.tab === "operations" && !state.selectedResource;
 
+  // Links work only on a successful read that has not expired.
+  const operationsCurrent = () => !!operations.view && !operations.failed && !operations.view.unknown && serverNowMs() < Date.parse(operations.view.valid_until);
+
+  // An unchanged list stays as it is, so the reader keeps their place.
+  function refreshOperations() {
+    const signature = JSON.stringify([operations.failed, operations.missing, operationsCurrent(), operations.view && { ...operations.view, read_at: "", catalog_at: "", valid_until: "" }]);
+    if (signature !== operations.signature && state.data && operationsShown()) keepFocus(renderOperations);
+    operations.signature = signature;
+  }
+
+  // Runs on its own, because the links must expire even when Khnum is away.
+  function watchOperations() {
+    clearTimeout(operations.timer);
+    if (!state.authenticated || !operationsShown()) return;
+    const expires = operationsCurrent() ? Date.parse(operations.view.valid_until) - serverNowMs() : Infinity;
+    const due = operations.at + OPERATIONS_EVERY_MS - Date.now();
+    operations.timer = setTimeout(() => { refreshOperations(); fetchOperations(); }, Math.max(250, Math.min(expires, due)));
+  }
+
   async function fetchOperations() {
-    if (operations.loading || Date.now() - operations.at < OPERATIONS_EVERY_MS) return;
+    if (operations.loading) return;
+    if (Date.now() - operations.at < OPERATIONS_EVERY_MS) { watchOperations(); return; }
     operations.loading = true;
     operations.at = Date.now();
     try {
@@ -1183,10 +1204,8 @@
     } finally {
       operations.loading = false;
     }
-    // An unchanged list stays as it is, so the reader keeps their place.
-    const signature = JSON.stringify([operations.failed, operations.view && { ...operations.view, read_at: "", catalog_at: "" }]);
-    if (signature !== operations.signature && state.data && operationsShown()) keepFocus(renderOperations);
-    operations.signature = signature;
+    refreshOperations();
+    watchOperations();
   }
 
   function machineCount(n) {
@@ -1246,7 +1265,7 @@
     const icon = el("span", `status-icon status-${kind}`);
     icon.appendChild(createIcon(kind, 16));
     let action;
-    if (step.url) {
+    if (step.url && operationsCurrent()) {
       action = el("a", "resource-link", t("Open to run ↗", "Przejdź do uruchomienia ↗"));
       action.href = step.url;
       action.target = "_blank";
@@ -1254,7 +1273,7 @@
       action.dataset.key = `${o.name} ${step.mode}`;
     } else {
       action = el("span", "attention-meta", step.blocked ? t("Blocked here. ", "Stąd zablokowane. ") + blockedText(step) + "."
-        : operations.view.unknown ? t("Not available until the catalog is current.", "Niedostępne, dopóki katalog nie będzie aktualny.") : t("Allowed.", "Dozwolone."));
+        : !operationsCurrent() ? t("Not available until the catalog is current.", "Niedostępne, dopóki katalog nie będzie aktualny.") : t("Allowed.", "Dozwolone."));
     }
     return el("li", "copy-row", icon, el("div", "row-text",
       el("span", "", only ? t("Check", "Kontrola") : title),
@@ -1289,7 +1308,7 @@
     if (!view) summary.push(failed ? "" : t("Loading…", "Wczytuję…"));
     else if (!view.catalog_at) summary.push(t("The catalog was never read. ", "Katalogu jeszcze nie odczytano. "), view.error ? backupErrorText(view.error) : "");
     else {
-      if (view.unknown) summary.push(t("The catalog is out of date. Below is the one from ", "Katalog jest nieaktualny. Poniżej stan z "), makeTimeEl(view.catalog_at, "ago-with-abs"), ". ", view.error ? backupErrorText(view.error) + " " : "");
+      if (view.unknown || serverNowMs() >= Date.parse(view.valid_until)) summary.push(t("The catalog is out of date. Below is the one from ", "Katalog jest nieaktualny. Poniżej stan z "), makeTimeEl(view.catalog_at, "ago-with-abs"), ". ", view.error ? backupErrorText(view.error) + " " : "");
       summary.push(t("Khnum starts nothing here. A successful run does not prove that a service works now.", "Khnum niczego tu nie uruchamia. Udane uruchomienie nie dowodzi, że usługa działa teraz."));
     }
     $("operations-summary").replaceChildren(...summary);
