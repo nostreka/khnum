@@ -183,7 +183,65 @@ conditions, active policy, observed targets and ordered actions with their
 effects. Recompute these after merging. Source locations and revision IDs
 may change without changing the outcome. An explicit apply-now approval
 can waive the window for that attempt during its validity interval. The CLI
-does not issue approvals, schedule work or write to the target.
+does not issue approvals or schedule work.
+
+#### Apply one accepted change
+
+`khnum apply` runs as root on the machine it changes. It currently replaces a
+single file when the change needs no approval or window. Of the built-in roles
+only `test_file` qualifies. It owns `/var/lib/khnum/test-file` and affects no
+service, so you can try the whole path with a declaration such as
+
+```yaml
+version: 1
+machines:
+  lab-01:
+    roles:
+      test_file:
+        content: first
+```
+
+Plan first and copy `scope` from the role's entry in `policy`. Then choose a
+new attempt ID and keep it, because it is the way back to the result.
+
+```sh
+sudo ./khnum plan FILE
+sudo ./khnum apply --id change-1 --role test_file --accept sha256:... FILE
+sudo ./khnum attempt change-1
+```
+
+After the first successful change, plan with
+`--basis /var/lib/khnum/basis.yaml`. Apply always reads this file and updates it
+only after reading the written file back. To adopt an existing file, add its
+`adopt` entry there. Pass the same `--policy` to both commands.
+
+- The digest covers the installation from `/etc/machine-id`, the policy, the
+  planned actions and the observed state. A local edit after the review, or
+  another installation under the same hostname, changes it and apply refuses.
+  Cloned machines need their own machine ID.
+- A kernel lock on the target covers the check, the write and the readback.
+  Local shells and callers connecting over SSH share it. It cannot stop an
+  administrator or tool that bypasses Khnum. Apply compares the file again
+  immediately before replacing it, which leaves only a very short gap.
+- Losing the SSH session does not stop a running attempt. Never send the change
+  again to find out what happened. Ask with `khnum attempt ID`.
+
+| `state` | `effect` | Meaning |
+| --- | --- | --- |
+| `running` | | The process is still working |
+| `finished` | `written` | The file was read back with the desired content, owner and mode |
+| `finished` | `not_written` | The write never began, or the file still has its earlier value |
+| `finished` | `unknown` | The file matches neither value. Inspect it before planning again |
+| `not_found` | | No write began under this ID. A delayed request may still arrive |
+
+If the process is gone, `khnum attempt` reads the file and records the effect.
+It never writes the file again. Until that is done, apply refuses every new
+attempt on the machine. An ID works once. `attempt` and a completed `apply`
+exit 0 only for `written`. A refused apply exits 1 and explains why on stderr.
+
+[examples/apply-vm.sh](examples/apply-vm.sh) cuts SSH and kills the process
+before and after the write in a disposable guest. It needs the same tools and
+image as the planner check below.
 
 To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
 and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official

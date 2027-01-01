@@ -55,6 +55,7 @@ func (p *machinePlan) comparePolicy(active, proposed hostPolicy, path string) {
 
 type scopePolicy struct {
 	Role     string   `json:"role"`
+	Scope    string   `json:"scope"`
 	Risk     string   `json:"risk"`
 	Approval bool     `json:"requires_approval"`
 	Window   bool     `json:"requires_window"`
@@ -64,15 +65,16 @@ type scopePolicy struct {
 // The current roles activate resources together. Keep the inputs used
 // to evaluate a role together for re-evaluation after a merge.
 type changeScope struct {
-	Machine string
-	Policy  hostPolicy
-	Role    string
-	Actions []difference
-	Targets []observedTarget
+	Machine      string
+	Installation string
+	Policy       hostPolicy
+	Role         string
+	Actions      []difference
+	Targets      []observedTarget
 }
 
 func (p machinePlan) scope(policy hostPolicy, role string) changeScope {
-	s := changeScope{Machine: p.Machine, Policy: policy, Role: role}
+	s := changeScope{Machine: p.Machine, Installation: p.Installation, Policy: policy, Role: role}
 	for _, a := range p.Changes {
 		if a.Role == role {
 			a.Location = "" // diagnostics, not the effect of an action
@@ -88,7 +90,7 @@ func (p machinePlan) scope(policy hostPolicy, role string) changeScope {
 }
 
 func (s changeScope) evaluate() scopePolicy {
-	d := scopePolicy{Role: s.Role, Risk: "routine", Approval: s.Policy.RequireApproval, Window: s.Policy.RequireWindow}
+	d := scopePolicy{Role: s.Role, Scope: s.fingerprint(), Risk: "routine", Approval: s.Policy.RequireApproval, Window: s.Policy.RequireWindow}
 	for _, a := range s.Actions {
 		switch a.Risk {
 		case "routine":

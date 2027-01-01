@@ -40,6 +40,10 @@ func main() {
 		switch os.Args[1] {
 		case "plan":
 			os.Exit(runPlan(os.Args[2:], os.Stdout, os.Stderr))
+		case "apply":
+			os.Exit(runApply(os.Args[2:], os.Stdout, os.Stderr))
+		case "attempt":
+			os.Exit(runAttempt(os.Args[2:], os.Stdout, os.Stderr))
 		case "validate":
 			os.Exit(runValidate(os.Args[2:], os.Stdout, os.Stderr))
 		case "runner":
@@ -67,6 +71,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum validate FILE")
 		fmt.Fprintln(os.Stderr, "  khnum plan [--basis STATE.json] [--policy POLICY.json [--proposed-policy NEW.json]] FILE")
+		fmt.Fprintln(os.Stderr, "  khnum apply --id ID --role ROLE --accept SCOPE [--policy POLICY.json] [--actor WHO] FILE")
+		fmt.Fprintln(os.Stderr, "  khnum attempt ID")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()
