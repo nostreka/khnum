@@ -1,0 +1,11 @@
+etcd:
+  package: etcd-server
+  unit: etcd.service
+  file: /etc/default/etcd
+  template: |
+    ETCD_LISTEN_CLIENT_URLS=http://127.0.0.1:{port}
+    ETCD_ADVERTISE_CLIENT_URLS=http://127.0.0.1:{port}
+  peer: 2380
+  health: /health
+  field: health
+  expected: "true"

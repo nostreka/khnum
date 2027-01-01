@@ -38,6 +38,7 @@ type declaredRole struct {
 	routes                  []proxyRoute
 	version                 string // of the package, empty for any
 	content                 string
+	client                  netip.AddrPort
 }
 
 const diskListener = "127.0.0.1:9000"
@@ -151,6 +152,8 @@ func checkDeclaration(doc *yaml.Node, resources map[string][]roleResource) ([]de
 			return nil, err
 		}
 		owners := make(map[roleResource]declaredRole)
+		ports := map[uint16]string{}
+		var routes []proxyRoute
 		for j := 0; j < len(machine["roles"].Content); j += 2 {
 			key := machine["roles"].Content[j]
 			role := declaredRole{machine: host.Value, name: key.Value, location: location(key), resources: resources[key.Value]}
@@ -169,6 +172,18 @@ func checkDeclaration(doc *yaml.Node, resources map[string][]roleResource) ([]de
 					}
 				}
 			}
+			routes = append(routes, role.routes...)
+			if svc, ok := services[role.name]; ok {
+				for _, port := range []uint16{role.client.Port(), svc.Peer} {
+					if port == 0 {
+						continue
+					}
+					if prev := ports[port]; prev != "" {
+						return nil, fmt.Errorf("%s: port %d already claimed at %s", role.location, port, prev)
+					}
+					ports[port] = role.location
+				}
+			}
 			for _, id := range role.resources {
 				if prev, ok := owners[id]; ok {
 					return nil, fmt.Errorf("%s: %s on %s claims %s %s already owned by %s at %s", role.location, role.name, role.machine, id.kind, id.name, prev.name, prev.location)
@@ -176,6 +191,20 @@ func checkDeclaration(doc *yaml.Node, resources map[string][]roleResource) ([]de
 				owners[id] = role
 			}
 			result = append(result, role)
+		}
+		if len(ports) > 0 {
+			if roles["disk_health"] != nil && ports[netip.MustParseAddrPort(diskListener).Port()] != "" {
+				return nil, fmt.Errorf("%s: service conflicts with disk_health", location(host))
+			}
+			if roles["caddy"] != nil && ports[netip.MustParseAddrPort(caddyAdmin).Port()] != "" {
+				return nil, fmt.Errorf("%s: service conflicts with Caddy admin API", location(host))
+			}
+			for _, route := range routes {
+				addr := route.listen.Addr()
+				if prev := ports[route.listen.Port()]; prev != "" && (addr.IsUnspecified() || addr.IsLoopback()) {
+					return nil, fmt.Errorf("%s: listener conflicts with service at %s", location(roles["caddy"]), prev)
+				}
+			}
 		}
 	}
 	return result, nil
@@ -218,6 +247,11 @@ func parseEndpoint(s string) (netip.AddrPort, bool) {
 }
 
 func (role *declaredRole) parse(n *yaml.Node) error {
+	if svc, ok := services[role.name]; ok {
+		var err error
+		role.client, err = svc.parse(n)
+		return err
+	}
 	switch role.name {
 	case "disk_health":
 		params, err := fields(n, "arrays", "drives")
