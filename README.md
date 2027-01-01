@@ -536,8 +536,9 @@ configuration:
 - Every agent can read what a signed-in person can. `recheck` lets it start
   declared checks and `propose` lets it send changes of the listed machines for
   review.
-- No agent can save to the accepted branch, sign in to the panel or change the
-  configuration of Khnum. History and proposals name it as `agent:<id>`.
+- No agent can save to the accepted branch, sign in to the panel, approve a
+  change, move a maintenance window or change the configuration of Khnum.
+  History and proposals name it as `agent:<id>`.
 - Khnum reads the token file for every request. Remove the file to revoke the
   access at once, or replace it to rotate the token. A recheck that waits to
   start is checked again. Two agents with the same token are both refused.
