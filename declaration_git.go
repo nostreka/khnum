@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -218,9 +219,10 @@ type declarationPull struct {
 	Review   string `json:"review"`
 }
 
-func (s *DeclarationSpec) pulls(ctx context.Context) ([]declarationPull, error) {
+// pulls returns the newest pull requests first, all of them for a limit of -1.
+func (s *DeclarationSpec) pulls(ctx context.Context, limit int) ([]declarationPull, error) {
 	// --no-walk must follow the limit, which otherwise re-enables ancestry.
-	out, err := s.git(ctx, nil, "", "log", "-20", "--no-walk", "--glob="+s.pullPrefix()+"*",
+	out, err := s.git(ctx, nil, "", "log", fmt.Sprintf("--max-count=%d", limit), "--no-walk", "--glob="+s.pullPrefix()+"*",
 		"--no-notes", "--notes=khnum-review", "-z", "--format=%H%x00%P%x00%an%x00%s%x00%N")
 	if err != nil {
 		return nil, err
@@ -246,6 +248,82 @@ func (s *DeclarationSpec) pulls(ctx context.Context) ([]declarationPull, error) 
 		pulls = append(pulls, p)
 	}
 	return pulls, nil
+}
+
+// contains tells whether a proposal reached a commit, also as a squashed or
+// rebased copy with the same difference.
+func (s *DeclarationSpec) contains(ctx context.Context, commit, proposal string) (bool, error) {
+	out, err := s.git(ctx, nil, "", "cherry", commit, proposal)
+	return err == nil && !strings.Contains(out, "+ "+proposal), err
+}
+
+type proposal struct {
+	declarationPull
+	InBranch bool `json:"in_branch"`
+}
+
+// changeView follows one proposal to the machine.
+type changeView struct {
+	proposal
+	// OnMachine is true once khnum follow has read a commit with the proposal.
+	// What it did with it is in the roles of Followed.
+	OnMachine bool          `json:"on_machine"`
+	Followed  *followStatus `json:"followed,omitempty"`
+}
+
+const changePath = "/api/declaration/changes/"
+
+func (s *Server) handleChange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.authenticate(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	spec := s.config().Declaration
+	if spec == nil {
+		writeJSONError(w, http.StatusNotFound, "no declaration configured")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	// Read before the branch, so a machine is never ahead of it.
+	view := changeView{Followed: spec.followed(stateDir)}
+	pulls, err := spec.pulls(ctx, -1)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, changePath)
+	i := slices.IndexFunc(pulls, func(p declarationPull) bool { return p.Revision == id })
+	if i < 0 {
+		writeJSONError(w, http.StatusNotFound, "no proposal with this revision")
+		return
+	}
+	view.declarationPull = pulls[i]
+	tip, err := spec.tip(ctx)
+	if err == nil {
+		view.InBranch, err = spec.contains(ctx, tip, id)
+	}
+	if err == nil && view.Followed != nil && view.Followed.Revision != "" {
+		view.OnMachine, err = spec.contains(ctx, view.Followed.Revision, id)
+	}
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// declarationEdit is the body of an edit, also for khnum change and MCP.
+type declarationEdit struct {
+	Base string `json:"base"` // revision the form was opened on
+	machineParams
+	// SaveOn is the revision of the preview. Without it nothing is saved.
+	SaveOn string `json:"save_on,omitempty"`
+	Review bool   `json:"review,omitempty"`
 }
 
 type declarationView struct {
@@ -312,7 +390,7 @@ func (s *Server) handleDeclaration(w http.ResponseWriter, r *http.Request) {
 		declarationError(w, err)
 		return
 	}
-	pulls, err := spec.pulls(ctx)
+	pulls, err := spec.pulls(ctx, 20)
 	if err != nil {
 		declarationError(w, err)
 		return
@@ -349,17 +427,15 @@ func declarationError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) editDeclaration(ctx context.Context, w http.ResponseWriter, r *http.Request, spec *DeclarationSpec, principal Principal) {
-	var body struct {
-		Base string `json:"base"` // revision the form was opened on
-		machineParams
-		// SaveOn is the revision of the preview. Without it nothing is saved.
-		SaveOn string `json:"save_on"`
-		Review bool   `json:"review"`
-	}
+	var body declarationEdit
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF || !commitID.MatchString(body.Base) {
 		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with base, machine and the parameters of its roles")
+		return
+	}
+	if !principal.canEdit(body.Machine) {
+		writeJSONError(w, http.StatusForbidden, "this agent may not propose changes of this machine")
 		return
 	}
 	if body.SaveOn != "" && !body.Review && !principal.CanCommit {
@@ -406,7 +482,11 @@ func (s *Server) editDeclaration(ctx context.Context, w http.ResponseWriter, r *
 			writeJSONError(w, http.StatusBadRequest, "nothing to save")
 			return
 		}
-		id, err := spec.commit(ctx, tip, after.text, principal.Actor, "Edit "+body.Machine+" in the panel", body.Review)
+		message := "Edit " + body.Machine + " in the panel"
+		if principal.agent != nil {
+			message = "Edit " + body.Machine
+		}
+		id, err := spec.commit(ctx, tip, after.text, principal.Actor, message, body.Review)
 		if errors.Is(err, errBranchMoved) {
 			moved()
 		} else if err != nil {

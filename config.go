@@ -45,6 +45,8 @@ type PanelConfig struct {
 	Deployments *DeploymentsSpec  `json:"deployments,omitempty"`
 	Operations  *OperationsSpec   `json:"operations,omitempty"`
 	Declaration *DeclarationSpec  `json:"declaration,omitempty"`
+	Agents      []AgentSpec       `json:"agents,omitempty"`
+	Events      *EventsSpec       `json:"events,omitempty"`
 	Filesystems []FilesystemsSpec `json:"filesystems,omitempty"`
 	Runners     []RunnerSpec      `json:"runners,omitempty"`
 	// MetricsTokenFile holds a token for programs that only read machine metrics.
@@ -229,6 +231,12 @@ func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 		if err := cfg.Declaration.validate(); err != nil {
 			return nil, fmt.Errorf("declaration: %w", err)
 		}
+	}
+	if err := cfg.validateAgents(); err != nil {
+		return nil, err
+	}
+	if cfg.Events != nil && (cfg.Events.URLFile == "" || cfg.Declaration == nil) {
+		return nil, fmt.Errorf("events: url_file and a declaration are required")
 	}
 
 	cfg.checkIndex = make(map[string]CheckSpec, len(cfg.Checks))

@@ -34,6 +34,7 @@ type Principal struct {
 	CanRecheck bool
 	CanEdit    bool
 	CanCommit  bool
+	agent      *AgentSpec // set when a program with its own token calls
 }
 
 // Server serves the health panel and authenticated JSON API.
@@ -146,6 +147,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/checks", s.handleChecks)
 	s.mux.HandleFunc("/api/operations", s.handleOperations)
 	s.mux.HandleFunc("/api/declaration", s.handleDeclaration)
+	s.mux.HandleFunc(changePath, s.handleChange)
+	s.mux.HandleFunc("/api/events", s.handleEvents)
+	s.mux.HandleFunc("/mcp", s.handleMCP())
 	s.mux.HandleFunc("/api/overview", s.handleAPIOverview)
 	s.mux.HandleFunc("/api/rechecks", s.handleAPIRechecks)
 	s.mux.HandleFunc("/api/rechecks/", s.handleAPIRecheckByID)
@@ -161,7 +165,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		if s.remote != nil {
-			if !s.remote.allowed(r) {
+			if !s.remote.allowed(r, s.agent(r) != nil) {
 				writeJSONError(w, 403, "foreign browser request rejected")
 				return
 			}
@@ -250,6 +254,9 @@ func (s *Server) matchToken(candidate string) (actor string, canRecheck bool, ok
 }
 
 func (s *Server) authenticate(r *http.Request) (Principal, bool) {
+	if a := s.agent(r); a != nil {
+		return a.principal(), true
+	}
 	if s.remote != nil {
 		c, err := r.Cookie(remoteCookie)
 		if err != nil {
@@ -543,7 +550,12 @@ func (s *Server) handleAPITriggerRecheck(w http.ResponseWriter, r *http.Request)
 	}
 
 	var authorize func(context.Context) bool
-	if s.remote != nil {
+	if principal.agent != nil {
+		authorize = func(context.Context) bool {
+			a := s.agent(r)
+			return a != nil && a.Recheck && a.ID == principal.agent.ID
+		}
+	} else if s.remote != nil {
 		cookie, _ := r.Cookie(remoteCookie) // authenticated above
 		authorize = func(ctx context.Context) bool {
 			p, ok := s.remotePrincipal(ctx, cookie.Value)

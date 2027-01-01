@@ -429,7 +429,8 @@ addresses of Caddy routes and the lists of arrays and drives.
   or any other entry. `khnum validate` and `khnum plan` still reject
   files with unknown entries.
 
-The local session token is an owner credential. Keep it out of automation.
+The local session token is an owner credential. Keep it out of automation and
+[give an agent its own access](#give-an-agent-its-own-access).
 Remote editors need `edit` to preview and propose changes, plus `commit`
 to save directly. Give a reviewer or agent no `commit` grant. Everyone who
 can sign in can read the declaration, so keep secrets out of it. In
@@ -465,6 +466,90 @@ parent. The trusted workflow writes a note in the bare repository, for example
 `pending` (no note), `approved`, `rejected`, `merged` or `unknown`. A note
 never moves the branch or authorizes execution. Merging and reporting the
 merge remain separate actions of the external workflow.
+
+### Give an agent its own access
+
+An agent, or any other program, gets a token of its own instead of the session
+of a person. Khnum works the same without any agent. Name each one in the panel
+configuration:
+
+```json
+"agents": [
+  {"id": "watcher", "token_file": "/etc/khnum/agents/watcher"},
+  {"id": "keeper", "token_file": "/etc/khnum/agents/keeper", "recheck": true, "propose": ["lab-01"]}
+]
+```
+
+```sh
+(umask 077 && openssl rand -hex 32 > /etc/khnum/agents/keeper)
+```
+
+- Every agent can read what a signed-in person can. `recheck` lets it start
+  declared checks and `propose` lets it send changes of the listed machines for
+  review.
+- No agent can save to the accepted branch, sign in to the panel or change the
+  configuration of Khnum. History and proposals name it as `agent:<id>`.
+- Khnum reads the token file for every request. Remove the file to revoke the
+  access at once, or replace it to rotate the token. A recheck that waits to
+  start is checked again. Two agents with the same token are both refused.
+- The tokens also work on a [remote panel](#remote-panel-with-zitadel), without
+  the sign-in provider. Keep the files readable only by the user that runs Khnum.
+
+The same permissions apply to all three ways in:
+
+| | CLI | API | MCP tool |
+| --- | --- | --- | --- |
+| Configuration and proposals | `khnum change show` | `GET /api/declaration` | `get_configuration` |
+| Plan an edit | `khnum change plan EDIT.json` | `POST /api/declaration` | `plan_change` |
+| Send it for review | `khnum change propose -preview REVISION EDIT.json` | the same with `save_on` and `"review": true` | `propose_change` |
+| Follow the result | `khnum change result REVISION` | `GET /api/declaration/changes/REVISION` | `get_change` |
+| Events | `khnum change events -after POSITION` | `GET /api/events?after=POSITION` | `list_events` |
+| Run a check | `khnum recheck CHECK_ID` | `POST /api/rechecks` | `run_check`, `get_check_run` |
+| Health | | `GET /api/overview` | `get_overview` |
+
+The CLI takes `-server` and `-token-file` (or `KHNUM_TOKEN`) before other
+arguments. MCP clients connect over Streamable HTTP to `/mcp` with the header
+`Authorization: Bearer <token>` and see only the tools the agent may use.
+
+An edit is the entry of one machine from `machines` with new values, and the
+`revision` it came from as `base`:
+
+```json
+{"base": "<revision>", "machine": "lab-01", "disk_health": {"arrays": ["md0"], "drives": ["/dev/nvme0n1"]}}
+```
+
+The plan returns the difference, the effects and the `revision` to propose it
+on. The result then tells each step apart: `review` is the external verdict,
+`in_branch` whether the accepted branch has the change (also squashed or
+rebased), `on_machine` whether `khnum follow` has read it, and `followed.roles`
+what the machine did and whether its service works.
+
+#### Send events to a webhook
+
+Events report each new state of a proposal (`review`, `in_branch`) and each new
+result on the machine that [follows the branch](#apply-routine-changes-from-the-accepted-branch).
+Khnum looks every five seconds and reports the newest state, so a proposal
+merged at once may have a single event. Agents can read events as above. To
+have them delivered, add:
+
+```json
+"events": {"url_file": "/etc/khnum/events-url", "secret_file": "/etc/khnum/events-secret"}
+```
+
+Khnum sends one JSON object in each `POST`:
+
+```json
+{"id": "5b0e…", "type": "proposal", "at": "2027-01-02T10:00:00Z",
+ "proposal": {"revision": "…", "base": "…", "actor": "agent:keeper", "subject": "Edit lab-01", "review": "approved", "in_branch": false}}
+```
+
+`type` is `proposal` or `machine`. The latter has the same content as
+`followed` under `machine`. Without a successful answer the delivery is
+repeated in order, at growing intervals up to ten minutes, also after a restart.
+A repeated event keeps its `id`, so the receiver can skip one it has handled.
+With `secret_file`, `X-Khnum-Signature-256` holds `sha256=` and the
+hexadecimal HMAC-SHA256 of the body. The address must use HTTPS or loopback. It
+stays in a file because it often contains a secret. Events are kept for 90 days.
 
 ### Run the local health panel
 
@@ -568,8 +653,8 @@ granting roles). Use HTTPS origins without a trailing slash.
 khnum serve -config examples/panel.json -remote-origin https://panel.example.org
 ```
 
-Remote mode disables local tokens and uses a secure, HTTP-only session cookie.
-Every API request requires an active token with the `read` grant in Zitadel's
+Remote mode disables local session tokens and uses a secure, HTTP-only session cookie.
+Every API request of a person requires an active token with the `read` grant in Zitadel's
 introspection response. Starting a recheck also requires `recheck`, verified
 again immediately before the probe. A failed verification blocks access.
 Only operators with filesystem access can change sources via the trusted

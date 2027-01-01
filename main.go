@@ -52,6 +52,8 @@ func main() {
 			os.Exit(runRunner(os.Args[2:]))
 		case "serve":
 			os.Exit(runServe(os.Args[2:]))
+		case "change":
+			os.Exit(runChange(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 		case "recheck":
 			os.Exit(runRecheck(os.Args[2:], os.Stdout, os.Stderr))
 		case "disk":
@@ -69,6 +71,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] [-wait=true] CHECK_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -id OPERATION_ID")
 		fmt.Fprintln(os.Stderr, "  khnum recheck [-server URL] [-token-file PATH] [-json] -list [-check CHECK_ID] [-limit 20]")
+		fmt.Fprintln(os.Stderr, "  khnum change show|plan|propose|result|events [-server URL] [-token-file PATH] ...")
 		fmt.Fprintln(os.Stderr, "  khnum runner -list FILE -allow CIDRS [-panel ORIGIN -token-file PATH] [-alerts FILE] [-db PATH]")
 		fmt.Fprintln(os.Stderr, "  khnum disk [-json] [-send] [-resources | -state sleeping|stopped] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum validate FILE")
