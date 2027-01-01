@@ -39,7 +39,7 @@ machines:
             upstream: 127.0.0.1:9000
 YAML
 file=/etc/caddy/Caddyfile
-printf 'http://127.0.0.1:8080 {\n\tbind 127.0.0.1\n\treverse_proxy 127.0.0.1:9000\n}\n' >"$file"
+printf 'http://:8080 {\n\tbind 127.0.0.1\n\treverse_proxy 127.0.0.1:9000\n}\n' >"$file"
 chmod 644 "$file"
 systemctl enable --now caddy
 systemctl restart caddy
