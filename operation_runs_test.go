@@ -24,7 +24,8 @@ type fakeExecutor struct {
 	finish  map[string]any // added to a run when it is read
 	lose    bool           // take the request but break the connection
 	down    bool           // break the connection at once
-	answer  int            // refuse with this status
+	answer  int            // refuse to start with this status
+	revoked bool           // refuse everything
 }
 
 func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +35,7 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not now", http.StatusInternalServerError)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer secret" {
+	if f.revoked || r.Header.Get("Authorization") != "Bearer secret" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -45,6 +46,9 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		f.puts++
 		if f.answer != 0 {
+			if f.answer == http.StatusServiceUnavailable {
+				w.Header().Set("Retry-After", "10")
+			}
 			http.Error(w, "refused", f.answer)
 			return
 		}
@@ -165,7 +169,7 @@ func (f *runsFixture) call(token, method, path, body string, want int) map[strin
 	return out
 }
 
-const requestOther = `{"operation":"other","mode":"check","machine":"app-01"}`
+const requestOther = `{"revision":"abc","operation":"other","mode":"check","machine":"app-01"}`
 
 func (f *runsFixture) start() OperationRunView {
 	f.t.Helper()
@@ -293,10 +297,77 @@ func TestRequestedCheckWithoutAnAnswer(t *testing.T) {
 	f.executor.set(func() { f.executor.lose = true })
 	run = f.start()
 	f.until(run.ID, "lost answer", func(r OperationRunView) bool { return r.Error == "read_error" })
-	f.executor.set(func() { f.executor.lose, f.executor.answer = false, http.StatusForbidden })
+	f.executor.set(func() { f.executor.lose, f.executor.revoked = false, true })
 	f.until(run.ID, "no access", func(r OperationRunView) bool { return r.Error == "no_access" && r.Status == "requested" })
 	f.pass(operationRunGiveUp + time.Minute)
 	f.until(run.ID, "given up", status("unknown"))
+}
+
+// Catches: a result that stays hidden because the permission to start the check
+// was withdrawn after the answer got lost.
+func TestRequestedCheckIsReadAfterItsGrantEnds(t *testing.T) {
+	f := newRunsFixture(t)
+	f.executor.lose = true
+	run := f.start()
+	f.until(run.ID, "lost answer", func(r OperationRunView) bool { return r.Error == "read_error" })
+	f.executor.set(func() {
+		f.executor.lose, f.executor.answer = false, http.StatusForbidden
+		f.executor.finish = map[string]any{"status": "succeeded", "finished_at": "2030-01-10T12:01:10Z"}
+	})
+	f.until(run.ID, "result", status("succeeded"))
+}
+
+// Catches: a group that grew between showing it and the click.
+func TestRequestedCheckCoversOnlyWhatWasShown(t *testing.T) {
+	f := newRunsFixture(t)
+	group := func(revision string) string {
+		return `{"revision":"` + revision + `","operation":"disk-probe","mode":"verify"}`
+	}
+	shown := string(f.call("session-token", http.MethodGet, "/api/operations", "", http.StatusOK)["revision"])
+	wider := strings.NewReplacer(`"revision": "abc"`, `"revision": "def"`, `["app-01", "app-02"]`, `["app-01", "app-02", "app-03"]`).Replace(operationsDocument)
+	if err := recordOperationReading(context.Background(), f.store, []byte(wider), "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.call("session-token", http.MethodPost, operationRunsPath, group(strings.Trim(shown, `"`)), http.StatusConflict)
+	f.call("session-token", http.MethodPost, operationRunsPath, `{"operation":"disk-probe","mode":"verify"}`, http.StatusConflict)
+	if runs, err := f.store.RecentOperationRuns(context.Background()); err != nil || len(runs) != 0 {
+		t.Fatalf("recorded %v, %v", runs, err)
+	}
+	f.call("session-token", http.MethodPost, operationRunsPath, group("def"), http.StatusAccepted)
+}
+
+// Catches: a check that starts after the person who asked for it signed out.
+func TestRequestedCheckIsNotSentAfterSignOut(t *testing.T) {
+	f := newRunsFixture(t)
+	f.executor.answer = http.StatusServiceUnavailable
+	do := func(path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		f.server.Handler().ServeHTTP(w, r)
+		return w
+	}
+	cookie := do("/session", `{"token":"session-token"}`, nil).Result().Cookies()[0]
+	w := do(operationRunsPath, requestOther, cookie)
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusAccepted {
+		t.Fatalf("got %d: %s", w.Code, w.Body)
+	}
+	run := f.view(out)
+	f.until(run.ID, "busy", func(r OperationRunView) bool { return r.Error == "busy" })
+	do("/session/logout", "", cookie)
+	f.until(run.ID, "only read", func(r OperationRunView) bool { return r.Error == "not_found" })
+	f.executor.set(func() { f.executor.answer, f.executor.puts = 0, 0 })
+	f.pass(operationRunValidity + 2*operationRunMargin)
+	f.until(run.ID, "never sent", status("refused"))
+	f.executor.set(func() {
+		if f.executor.puts != 0 || f.executor.started != 0 {
+			t.Errorf("sent %d times after sign-out", f.executor.puts)
+		}
+	})
 }
 
 func TestRequestedCheckRefusals(t *testing.T) {
@@ -311,12 +382,12 @@ func TestRequestedCheckRefusals(t *testing.T) {
 	}{
 		"reader":            {"reader", requestOther, http.StatusForbidden},
 		"stranger":          {"wrong", requestOther, http.StatusUnauthorized},
-		"not listed":        {"session-token", `{"operation":"disk-probe","mode":"check"}`, http.StatusForbidden},
-		"a change":          {"session-token", `{"operation":"disk-probe","mode":"apply"}`, http.StatusForbidden},
-		"wrong machine":     {"session-token", `{"operation":"other","mode":"check","machine":"app-02"}`, http.StatusBadRequest},
-		"no machine":        {"session-token", `{"operation":"other","mode":"check"}`, http.StatusBadRequest},
-		"machine for group": {"session-token", `{"operation":"disk-probe","mode":"verify","machine":"app-01"}`, http.StatusBadRequest},
-		"own parameters":    {"session-token", `{"operation":"other","mode":"check","machine":"app-01","parameters":{"X":"y"}}`, http.StatusBadRequest},
+		"not listed":        {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"check"}`, http.StatusForbidden},
+		"a change":          {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"apply"}`, http.StatusForbidden},
+		"wrong machine":     {"session-token", `{"revision":"abc","operation":"other","mode":"check","machine":"app-02"}`, http.StatusBadRequest},
+		"no machine":        {"session-token", `{"revision":"abc","operation":"other","mode":"check"}`, http.StatusBadRequest},
+		"machine for group": {"session-token", `{"revision":"abc","operation":"disk-probe","mode":"verify","machine":"app-01"}`, http.StatusBadRequest},
+		"own parameters":    {"session-token", `{"revision":"abc","operation":"other","mode":"check","machine":"app-01","parameters":{"X":"y"}}`, http.StatusBadRequest},
 	} {
 		t.Log(name)
 		f.call(c.token, http.MethodPost, operationRunsPath, c.body, c.want)

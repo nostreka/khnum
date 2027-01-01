@@ -1263,7 +1263,8 @@ must give that input a `name`. Repeating a request must never start a second run
   hours the result stays `unknown`.
 - A lost answer never leads to a second run. Khnum sends the same UUID again
   while the person who asked is still signed in and allowed to. Otherwise it
-  only reads. A request that did not arrive before it expired is `refused`.
+  only reads, also when the permission to start the check was withdrawn. A
+  request that did not arrive before it expired is `refused`.
 - `state` lists checks of Khnum that measure the same thing. Their newest result
   stands beside the run, with a note when it is older than the run.
 - `history_url` links a run to `history_url?name=<operation>#run-<UUID>`.
@@ -1271,8 +1272,9 @@ must give that input a `name`. Repeating a request must never start a second run
   only read the runs.
 
 `GET /api/operations/runs` lists the last 50, `GET /api/operations/runs/<UUID>`
-returns one and `POST /api/operations/runs` with `operation`, `mode` and
-`machine` starts one. Khnum never reads or keeps the output of commands.
+returns one and `POST /api/operations/runs` with the shown
+`revision`, `operation`, `mode` and `machine` starts one. After a change of the
+catalog it answers 409, because the same name can then cover other machines. Khnum never reads or keeps the output of commands.
 
 ## Measure disk space
 

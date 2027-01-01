@@ -1292,7 +1292,7 @@
     }
   }
 
-  async function requestRun(o, step, machine) {
+  async function requestRun(o, step, machine, revision) {
     const key = runKey(o.name, step.mode);
     if (runs.sending) return;
     runs.sending = key;
@@ -1303,14 +1303,15 @@
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ operation: o.name, mode: step.mode, machine }),
+        body: JSON.stringify({ revision, operation: o.name, mode: step.mode, machine }),
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (res.status === 401) return showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie."));
+      if (res.status === 409) operations.at = 0; // show the new catalog at once
       if (!res.ok) {
         runs.notice = { key, text: {
           403: t("You may not start this check.", "Nie masz prawa zlecić tej kontroli."),
-          409: t("The catalog has changed or is out of date. Nothing was started.", "Katalog się zmienił albo jest nieaktualny. Nic nie ruszyło."),
+          409: t("The catalog has changed or is out of date. Nothing was started. Look at the scope and try again.", "Katalog się zmienił albo jest nieaktualny. Nic nie ruszyło. Sprawdź zakres i spróbuj ponownie."),
           429: t("Too many checks are running. Nothing was started.", "Trwa już za dużo kontroli. Nic nie ruszyło."),
         }[res.status] || t("Khnum could not start the check.", "Khnum nie mógł zlecić kontroli.") };
       }
@@ -1321,6 +1322,7 @@
     }
     redrawRuns();
     fetchRuns();
+    fetchOperations();
   }
 
   function runText(run) {
@@ -1387,6 +1389,7 @@
     const own = runs.list.filter((r) => r.operation === o.name && r.mode === step.mode);
     const box = el("div", "run-box");
     if (step.request && operationsCurrent()) {
+      const { revision } = operations.view; // the one this row shows
       let select;
       if (step.choices.length) {
         select = el("select", "search-input run-machine", ...step.choices.map((h) => { const option = el("option", "", h.name); option.value = h.key; return option; }));
@@ -1404,7 +1407,7 @@
       button.type = "button";
       button.title = state.canRecheck ? "" : t("This session can only read.", "Ta sesja pozwala tylko czytać.");
       button.dataset.key = `run ${key}`;
-      button.addEventListener("click", () => requestRun(o, step, select?.value || ""));
+      button.addEventListener("click", () => requestRun(o, step, select?.value || "", revision));
       select?.addEventListener("change", () => { state.runMachines.set(key, select.value); sync(); });
       sync();
       box.append(el("div", "run-start", ...(select ? [select] : []), button));

@@ -360,14 +360,16 @@ var refusals = map[int]string{
 func (m *OperationRuns) contact(spec *OperationsSpec, run *OperationRun, authorize func(context.Context) bool, maybeSent *bool) {
 	send := run.Status == runRequested && authorize != nil && authorize(m.ctx)
 	code, failure := spec.exchange(m.ctx, run, send)
+	if send && refusals[code] == "not_granted" && *maybeSent {
+		// An earlier request whose answer was lost may have run. The executor
+		// checks the permission to start before the ID, and reading needs less.
+		send = false
+		code, failure = spec.exchange(m.ctx, run, false)
+	}
 	now := m.now().UTC()
 	refusal := ""
 	if send {
 		refusal = refusals[code]
-	}
-	// Without access nothing can be said about an earlier request whose answer was lost.
-	if refusal == "not_granted" && *maybeSent {
-		refusal = ""
 	}
 	switch {
 	case failure == "":
@@ -602,6 +604,7 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 		return
 	}
 	var body struct {
+		Revision  string `json:"revision"`
 		Operation string `json:"operation"`
 		Mode      string `json:"mode"`
 		Machine   string `json:"machine"`
@@ -609,7 +612,7 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF {
-		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with operation, mode and machine")
+		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with revision, operation, mode and machine")
 		return
 	}
 	if cfg.Operations.Requests.find(body.Operation, body.Mode) == nil {
@@ -625,7 +628,12 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 		writeJSONError(w, http.StatusConflict, "the operation catalog is out of date")
 		return
 	}
-	run := OperationRun{Operation: body.Operation, Mode: body.Mode, Machine: body.Machine, Revision: feed.Catalog.Revision,
+	// The same name can cover other machines in another revision.
+	if body.Revision != feed.Catalog.Revision {
+		writeJSONError(w, http.StatusConflict, "the operation catalog has changed since it was shown")
+		return
+	}
+	run := OperationRun{Operation: body.Operation, Mode: body.Mode, Machine: body.Machine, Revision: body.Revision,
 		Parameters: map[string]string{}, Initiator: principal.Actor}
 	input, hosts, allowed := feed.Catalog.requestable(body.Operation, body.Mode)
 	if !allowed {
@@ -639,13 +647,11 @@ func (s *Server) requestOperationRun(w http.ResponseWriter, r *http.Request, cfg
 	if input != "" {
 		run.Parameters[input] = body.Machine
 	}
-	authorize := func(context.Context) bool { return true }
-	if s.remote != nil {
-		cookie, _ := r.Cookie(remoteCookie) // authenticated above
-		authorize = func(ctx context.Context) bool {
-			p, ok := s.remotePrincipal(ctx, cookie.Value)
-			return ok && p.CanRecheck && p.Actor == principal.Actor
-		}
+	// Sending can take several attempts, so each one asks again who this is.
+	asked := r.Clone(context.Background())
+	authorize := func(ctx context.Context) bool {
+		p, ok := s.authenticate(asked.WithContext(ctx))
+		return ok && p.CanRecheck && p.Actor == principal.Actor
 	}
 	run, joined, err := s.runs.Start(cfg.Operations, run, authorize)
 	if errors.Is(err, errTooManyRuns) {

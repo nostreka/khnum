@@ -160,6 +160,7 @@ type OperationsView struct {
 	ValidUntil *time.Time      `json:"valid_until"` // no link may be used later
 	Unknown    bool            `json:"unknown"`     // the latest read failed or the catalog is old
 	Error      string          `json:"error,omitempty"`
+	Revision   string          `json:"revision"` // a request names the one that was shown
 	Requests   bool            `json:"requests"` // some checks can be started from Khnum
 	Operations []OperationView `json:"operations"`
 }
@@ -221,6 +222,7 @@ func (c *PanelConfig) EvaluateOperations(feed OperationFeedState, now time.Time)
 		return view
 	}
 	view.CatalogAt = timePtr(catalog.CatalogAt)
+	view.Revision = catalog.Revision
 	oldest := catalog.CatalogAt
 	if feed.ReadAt.Before(oldest) {
 		oldest = feed.ReadAt
