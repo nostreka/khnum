@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -87,6 +88,29 @@ func coupled(role, a, b string) bool {
 	}
 	a, b = strings.Replace(a, "unit ", unitDir, 1), strings.Replace(b, "unit ", unitDir, 1)
 	return a == b
+}
+
+// Reloading systemd loads the changed definition of every unit, whatever role it
+// belongs to. Package scripts reload it too, and so does a new unit file.
+func reloadsSystemd(target string) bool {
+	return strings.HasPrefix(target, "unit ") || strings.HasPrefix(target, "package ") || strings.HasPrefix(target, unitDir)
+}
+
+// This is all Khnum asks about an ignored unit. An unclear answer counts as waiting.
+func waitingUnits(drift map[string]string) []string {
+	var result []string
+	for _, target := range slices.Sorted(maps.Keys(drift)) {
+		name, ok := strings.CutPrefix(strings.Replace(target, unitDir, "unit ", 1), "unit ")
+		// systemd reads a template for each new instance, without a reload.
+		if drift[target] != "ignore" || !ok || strings.Contains(name, "@.") || slices.Contains(result, name) {
+			continue
+		}
+		value, _, err := localOutput("", "/usr/bin/systemctl", "show", "--value", "-p", "NeedDaemonReload", name)
+		if err != nil || value != "no" {
+			result = append(result, name)
+		}
+	}
+	return result
 }
 
 func (p *machinePlan) observe(r declaredRole, target, live, desired string) {

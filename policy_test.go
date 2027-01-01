@@ -99,6 +99,15 @@ func TestIgnoredTargets(t *testing.T) {
 			t.Errorf("%+v: %v", tc, d.Blocked)
 		}
 	}
+	// A reload for one role loads the waiting definitions of all units.
+	for changed, blocked := range map[string]bool{"unit khnum-disk-health@.service": true, unitDir + "khnum-disk-health@.service": true,
+		"package etcd-server": true, "listener etcd": false, diskProbePath: false} {
+		p := machinePlan{Machine: "lab", waiting: []string{"khnum-disk-health.socket"}}
+		p.observe(declaredRole{name: "other"}, changed, "absent", "new")
+		if d := p.scope(hostPolicy{}, "other").evaluate(); (len(d.Blocked) > 0) != blocked {
+			t.Errorf("%s: %v", changed, d.Blocked)
+		}
+	}
 	path := filepath.Join(t.TempDir(), "policy")
 	must(t, os.WriteFile(path, []byte("machine: lab\ndrift: {/etc/caddy/Caddyfile: ignore, running config: observe}"), 0o600))
 	proposed, err := readPolicy(path, "lab")

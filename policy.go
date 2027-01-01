@@ -104,6 +104,7 @@ type changeScope struct {
 	Role         string
 	Actions      []difference
 	Targets      []observedTarget
+	Waiting      []string `json:",omitempty"` // ignored units that these actions would load
 }
 
 func (p machinePlan) scope(policy hostPolicy, role string) changeScope {
@@ -117,6 +118,9 @@ func (p machinePlan) scope(policy hostPolicy, role string) changeScope {
 	for _, t := range p.Observe {
 		if t.Role == role {
 			s.Targets = append(s.Targets, t)
+			if t.allowsWrite() && reloadsSystemd(t.Target) {
+				s.Waiting = p.waiting
+			}
 		}
 	}
 	return s
@@ -153,6 +157,9 @@ func (s changeScope) evaluate() scopePolicy {
 		}) {
 			d.Blocked = append(d.Blocked, t.Target+": affects_ignored")
 		}
+	}
+	for _, unit := range s.Waiting {
+		d.Blocked = append(d.Blocked, unit+": loads_ignored")
 	}
 	return d
 }

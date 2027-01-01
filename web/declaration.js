@@ -207,6 +207,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
     restore: t("the local change will be undone", "ręczna zmiana zostanie cofnięta"),
     ignored: t("left alone, as the policy says", "pominięte zgodnie z polityką"),
     affects_ignored: t("blocked: would also affect something the policy leaves alone", "zablokowane: wpłynęłoby też na coś, co polityka każe pomijać"),
+    loads_ignored: t("blocked: would load a waiting edit of a unit that the policy leaves alone", "zablokowane: wczytałoby oczekującą zmianę jednostki, którą polityka każe pomijać"),
     drift: t("blocked: changed outside Khnum", "zablokowane: zmienione poza Khnumem"),
     adoption_required: t("blocked: already exists and was not taken over", "zablokowane: już istnieje i nie zostało przejęte"),
     adoption_mismatch: t("blocked: changed since the takeover was agreed", "zablokowane: zmieniło się od zgody na przejęcie"),

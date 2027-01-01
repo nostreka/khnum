@@ -199,20 +199,30 @@ declaration in Git cannot set this.
   through another one is blocked as `affects_ignored`. Caddy's or etcd's package,
   file, unit and process count as one service here. A package hold depends only
   on its package, and a systemd unit file only on its unit.
+  Installing a package or changing a unit reloads systemd, which loads the
+  definitions of all units. If an ignored unit has an edit that systemd has not
+  loaded yet, such a change of any role is blocked as `loads_ignored`. Run
+  `systemctl daemon-reload` yourself to take up the edit, or revert it. This is
+  the only thing Khnum asks about an ignored unit. After `systemctl enable` or
+  `disable` with `--no-reload`, systemd reports every unit as waiting.
 
 To settle a `drift`, pick one of these.
 
 - To keep the edit, commit the same value to the declaration. Once `live`
-  equals `desired`, `khnum follow` and `khnum apply` build on it.
+  equals `desired`, `khnum follow` builds on it. `khnum apply` records this only
+  for the role whose change you accept, and a refused one records nothing.
 - To undo it, replace the target's entry in `/var/lib/khnum/basis.yaml` with one
   that has the reported `live` value under `adopt` instead of `applied`. The next
   run replaces exactly that value.
+- To restore something that was removed, where `live` is `absent`, delete only
+  that target's entry from `basis.yaml`. The next run confirms that it is still
+  missing and creates it.
 
 Switching to `reconcile` never undoes an edit that is already there, nor one
-made while the resource was ignored. Khnum starts to undo edits once `follow` or
-`apply` has seen the resource without one, and marks it with `reconcile` in
-`basis.yaml`. Run `follow` right after changing the policy, and pass the same
-`--policy` to every command, because a run without it ends `reconcile`.
+made while the resource was ignored. Khnum starts to undo edits once `follow` has
+seen the resource without one, or `apply` has for the accepted role, and marks it
+with `reconcile` in `basis.yaml`. Run `follow` right after changing the policy, and
+pass the same `--policy` to every command, because a run without it ends `reconcile`.
 
 The plan's `policy` array summarizes each changed role on this machine.
 Steps in a role share activation, so drift in the Caddyfile blocks a reload
@@ -467,7 +477,7 @@ its service answers now (`ok`, `failing` or `unknown`).
 | `in_place` | The machine matches the branch |
 | `pending` | The change is being applied |
 | `waiting` | Check `reasons` for the missing window or approval, a hold, rejection or cancellation |
-| `blocked` | A local edit, a resource set to `ignore` that the change would affect, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
+| `blocked` | A local edit, a resource set to `ignore` that the change would affect or load, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
 | `failed` | The attempt changed nothing or only a part. One commit gets three attempts at the same change, one in each run. After that fix the cause and push a commit or apply by hand |
 | `unknown` | The effect of the last attempt is not established. Nothing is tried again until you look at the machine and apply the role by hand |
 

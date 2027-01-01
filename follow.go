@@ -148,7 +148,7 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if err := f.state.settleDrift(&p); err != nil {
+	if err := f.state.settleDrift(&p, ""); err != nil {
 		return false, err
 	}
 	attempts, err := f.state.attempts()

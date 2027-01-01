@@ -151,6 +151,38 @@ func TestFollowKeepsLocalEdits(t *testing.T) {
 	l.follow("in_place", "three", 3)
 }
 
+// A draft that happens to contain a local edit must not decide to keep it.
+func TestApplySettlesOnlyTheAcceptedRole(t *testing.T) {
+	l := newFollowLab(t)
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+	must(t, os.WriteFile(l.file, []byte("hotfix"), 0o644))
+	draft := func() machinePlan {
+		p, _, err := l.plan("version: 1\nmachines: {lab: {roles: {test_file: {content: hotfix}}}}\n")
+		must(t, err)
+		other := declaredRole{name: "other", resources: []roleResource{{"file", "/other"}}}
+		p.roles = append(p.roles, other)
+		p.compare(other, "/other", "absent", "new", "affect no service", "routine")
+		p.observe(other, "/other", "absent", "new")
+		return p
+	}
+	before, err := os.ReadFile(l.state.basisPath())
+	must(t, err)
+	p := draft()
+	scope := p.scope(l.policy, "other").fingerprint()
+	for role, accepted := range map[string]string{"test_file": p.scope(l.policy, "test_file").fingerprint(), "other": "sha256:0"} {
+		p := draft()
+		if l.state.accept(&p, l.policy, role, accepted, &attempt{ID: "refused", Actor: "ann"}) == nil {
+			t.Fatal("accepted", role)
+		}
+	}
+	must(t, l.state.accept(&p, l.policy, "other", scope, &attempt{ID: "accepted", Actor: "ann"}))
+	if after, err := os.ReadFile(l.state.basisPath()); err != nil || string(after) != string(before) {
+		t.Fatalf("%v\n%s", err, after)
+	}
+	l.follow("blocked", "hotfix", 1)
+}
+
 func TestFollowDriftPolicy(t *testing.T) {
 	l := newFollowLab(t)
 	edit := func(content string) { must(t, os.WriteFile(l.file, []byte(content), 0o644)) }
@@ -178,12 +210,21 @@ func TestFollowDriftPolicy(t *testing.T) {
 	must(t, l.state.saveBasis(basis))
 	l.follow("in_place", "three", 3)
 
+	// The same for a deletion. Without its entry the missing file is created.
+	l.policy.Drift = nil
+	l.follow("in_place", "three", 3)
+	must(t, os.Remove(l.file))
+	mode("reconcile")
+	l.follow("blocked", "", 3)
+	must(t, l.state.saveBasis(planBasis{}))
+	l.follow("in_place", "three", 4)
+
 	// Later edits are undone, also when the same one keeps coming back.
 	for n := range followTries + 2 {
 		edit("again")
-		l.follow("in_place", "three", 4+n)
+		l.follow("in_place", "three", 5+n)
 	}
-	attempts := 3 + followTries + 2
+	attempts := 4 + followTries + 2
 	must(t, os.Remove(l.file))
 	attempts++
 	l.follow("in_place", "three", attempts)

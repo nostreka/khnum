@@ -336,6 +336,11 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 			return err
 		}
 	}
+	if reloadsSystemd(a.Target) {
+		if units := waitingUnits(p.drift); len(units) > 0 {
+			return fmt.Errorf("reloading systemd would load ignored changes of %s", strings.Join(units, ", "))
+		}
+	}
 	if err := s.record(a, "writing", 0); err != nil {
 		return err
 	}
@@ -518,15 +523,19 @@ func (s *targetState) saveBasis(basis planBasis) error {
 
 // Remember what a fresh plan shows without any write: a value that the
 // declaration accepted, and which targets had no open conflict under reconcile.
-func (s *targetState) settleDrift(p *machinePlan) error {
+// Name the only role that the caller may settle, or none for the whole branch.
+func (s *targetState) settleDrift(p *machinePlan, role string) error {
 	before := slices.Clone(p.basis)
 	for i := range p.basis {
 		e := &p.basis[i]
+		if role != "" && e.Role != role {
+			continue
+		}
 		x := p.observation(e.Target)
 		e.Reconcile = x.Drift == "reconcile" && x.Role == e.Role && (e.Reconcile || e.Applied != "" && e.Applied == x.Live)
 	}
 	for _, x := range p.Observe {
-		if x.Decision == "unchanged" {
+		if x.Decision == "unchanged" && (role == "" || x.Role == role) {
 			p.recordVerified(x.Target, p)
 		}
 	}
@@ -652,6 +661,15 @@ func (r roleResource) target() string {
 	return r.kind + " " + r.name
 }
 
+// A refused change leaves the basis alone. The file may be a draft, and a value
+// in it that matches a local edit must not pass for a decision to keep the edit.
+func (s *targetState) accept(p *machinePlan, policy hostPolicy, role, accepted string, a *attempt) error {
+	if err := p.authorize(policy, role, accepted, a); err != nil {
+		return err
+	}
+	return s.settleDrift(p, role)
+}
+
 func runApply(args []string, out, stderr io.Writer) int {
 	var role, accepted, policyPath string
 	a := attempt{}
@@ -703,10 +721,7 @@ func runApply(args []string, out, stderr io.Writer) int {
 	if err != nil {
 		return refuse(err)
 	}
-	if err := s.settleDrift(&p); err != nil {
-		return refuse(err)
-	}
-	if err := p.authorize(policy, role, accepted, &a); err != nil {
+	if err := s.accept(&p, policy, role, accepted, &a); err != nil {
 		return refuse(err)
 	}
 	if err := s.begin(&a); err != nil {

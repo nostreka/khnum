@@ -239,6 +239,19 @@ has '/etc/khnum/disk-health.json: drift' /var/lib/khnum/follow.json
 has '"drives":\[\]' /etc/khnum/disk-health.json
 grep -qx sixth $file
 
+echo '== a draft with the same value does not decide to keep the edit'
+sed -e 's|drives: .*|drives: []|' -e 's|content: .*|content: draft|' desired.yaml >draft.yaml
+cp /var/lib/khnum/basis.yaml basis-before
+khnum apply --id refused --role disk_health --accept sha256:0 draft.yaml && exit 1
+cmp basis-before /var/lib/khnum/basis.yaml
+khnum plan --basis /var/lib/khnum/basis.yaml draft.yaml >draft.json || test "$?" = 1
+scope=$(python3 -c 'import json; print([p["scope"] for p in json.load(open("draft.json"))["policy"] if p["role"] == "test_file"][0])')
+khnum apply --id other-role --role test_file --accept "$scope" draft.yaml
+systemctl start khnum-follow.service
+settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
+has '"drives":\[\]' /etc/khnum/disk-health.json
+grep -qx sixth $file
+
 echo '== Git accepts the edit and later changes build on it'
 devices=/etc/khnum/disk-health.json
 sed -i 's|drives: .*|drives: []|' desired.yaml; push 'Accept the edit'
@@ -253,6 +266,21 @@ idle
 with_policy() { khnum follow --repository "$repo" --path machines.yaml --policy policy.json "$@" >/dev/null || test "$?" = 1; }
 edit() { echo '{"arrays":["md0"],"drives":[]}' >$devices; }
 caddyfile=/etc/caddy/Caddyfile
+# A deletion is settled by removing the entry, since there is no value to adopt.
+rm $file
+echo '{"machine":"lab-01","drift":{"'$file'":"reconcile"}}' >policy.json
+with_policy
+settled test_file=blocked/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+test ! -e $file
+python3 - $file <<'PY'
+import sys, yaml
+path = "/var/lib/khnum/basis.yaml"
+basis = [x for x in yaml.safe_load(open(path)) if x["target"] != sys.argv[1]]
+yaml.safe_dump(basis, open(path, "w"))
+PY
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+grep -qx sixth $file
 edit
 cat >policy.json <<JSON
 {"machine":"lab-01","drift":{"$devices":"reconcile","/usr/local/libexec/khnum-disk-health":"reconcile","$caddyfile":"reconcile","running config":"reconcile"}}
@@ -293,6 +321,38 @@ with_policy --schedule window.json
 settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
 proxied 8082
 closed 8083
+
+echo '== a reload for another unit or role does not load an ignored unit'
+units=/etc/systemd/system
+socket=khnum-disk-health.socket
+cat >policy.json <<JSON
+{"machine":"lab-01","drift":{"$units/$socket":"ignore","unit $socket":"ignore","$units/khnum-disk-health@.service":"reconcile","unit caddy.service":"reconcile"}}
+JSON
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+systemctl disable caddy.service # reloads systemd, so before the edit
+cp -p $units/$socket socket-before
+sed -i 's/^Description=.*/Description=mine/' $units/$socket
+chmod 600 $units/khnum-disk-health@.service
+with_policy
+settled test_file=in_place/ disk_health=blocked/ok caddy=blocked/ok etcd=in_place/ok
+has "$socket: loads_ignored" /var/lib/khnum/follow.json
+test "$(systemctl show --value -p NeedDaemonReload $socket)" = yes
+test "$(systemctl show --value -p Description $socket)" != mine
+test "$(stat -c %a $units/khnum-disk-health@.service)" = 600
+# Once the administrator loads the edit, the other changes go on.
+systemctl daemon-reload
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+test "$(systemctl show --value -p Description $socket)" = mine
+test "$(stat -c %a $units/khnum-disk-health@.service)" = 644
+systemctl is-enabled caddy.service
+cp -p socket-before $units/$socket
+systemctl daemon-reload
+# The policy above ended reconcile for the other files. Start it again.
+cp reconcile.json policy.json
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
 
 echo '== ignore leaves a resource alone, also when another step would touch it'
 cat >policy.json <<JSON
