@@ -43,7 +43,11 @@ func localOutput(input, path string, args ...string) (string, string, error) {
 
 func (p *machinePlan) installed(r declaredRole, name string) {
 	var live string
-	defer func() { p.observe(r, "package "+name, live, "installed") }()
+	desired := "installed"
+	if r.version != "" {
+		desired += " " + r.version
+	}
+	defer func() { p.observe(r, "package "+name, live, desired) }()
 	src := "dpkg-query " + name
 	value, msg, err := localOutput("", "/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", name)
 	if err != nil {
@@ -60,29 +64,55 @@ func (p *machinePlan) installed(r declaredRole, name string) {
 		return
 	}
 	live = state
-	if state == "installed" {
+	if state == "installed" && r.version != "" {
+		live = value
+	}
+	if live == desired {
 		return
 	}
-	effect, risk := p.installEffect(name)
-	p.compare(r, name, state, "installed", effect, risk)
+	effect, risk := p.installEffect(name, r.version, state == "installed")
+	p.compare(r, name, live, desired, effect, risk)
+}
+
+// Without a hold, the next system upgrade would leave the declared version.
+func (p *machinePlan) held(r declaredRole, name string) {
+	var live string
+	defer func() { p.observe(r, "hold "+name, live, "held") }()
+	src := "dpkg-query " + name + " selection"
+	value, msg, err := localOutput("", "/usr/bin/dpkg-query", "-W", "-f=${db:Status-Want}", name)
+	if err != nil && msg != "dpkg-query: no packages found matching "+name {
+		p.unknown(src, "package query failed")
+		return
+	}
+	live = "absent"
+	if value == "hold" {
+		live = "held"
+	}
+	p.record(src, live)
+	p.compare(r, name+" hold", live, "held", "keep this version during system upgrades", "routine")
 }
 
 // What the scripts of a reviewed package do. The effect of any other package is unknown.
-var reviewedPackages = map[string]string{"smartmontools": "start its smartd service"}
+var reviewedPackages = map[string]string{"smartmontools": "start its smartd service", "caddy": "start its caddy service"}
 
 var aptStep = regexp.MustCompile(`(?m)^(Inst|Remv|Conf) (\S+)(?: \[[^\]]*\])?(?: \((\S+))?`)
 
 // Simulate without writing the package cache. The accepted scope then names the
 // exact version, and nothing but the reviewed package may change.
-func (p *machinePlan) installEffect(name string) (effect, risk string) {
+func (p *machinePlan) installEffect(name, version string, replace bool) (effect, risk string) {
 	script, ok := reviewedPackages[name]
 	if !ok {
 		return "install package. Dependencies and scripts may affect services", "unknown"
 	}
-	out, _, err := localOutput("", "/usr/bin/apt-get", "-s", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
-		"install", "--no-install-recommends", name)
+	spec := name
+	if version != "" {
+		spec += "=" + version
+	}
+	// With -y APT also refuses a downgrade.
+	out, _, err := localOutput("", "/usr/bin/apt-get", "-s", "-y", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+		"install", "--no-install-recommends", "--allow-change-held-packages", spec)
 	if err != nil {
-		return "install package. APT cannot resolve it, its package lists may need an update", "unknown"
+		return "install package. APT cannot resolve " + spec + " or it is a downgrade, its package lists may need an update", "unknown"
 	}
 	version, others := simulatedInstall(out, name)
 	if version == "" || len(others) > 0 {
@@ -92,6 +122,9 @@ func (p *machinePlan) installEffect(name string) (effect, risk string) {
 		p.packages = map[string]string{}
 	}
 	p.packages[name] = version
+	if replace {
+		return "replace the installed version with " + version + " alone and restart its service", "disruptive"
+	}
 	return "install version " + version + " alone and " + script, "routine"
 }
 
@@ -114,6 +147,12 @@ func (r declaredRole) providesUnit(name string) bool {
 	return slices.Contains(r.resources, roleResource{"file", unitDir + name})
 }
 
+// A package can bring the unit that has its name.
+func (r declaredRole) packagedUnit(unit string) (pkg string, ok bool) {
+	pkg = "package " + strings.TrimSuffix(unit, ".service")
+	return pkg, slices.ContainsFunc(r.resources, func(x roleResource) bool { return x.kind == "package" && x.name+".service" == unit })
+}
+
 func (p *machinePlan) unit(r declaredRole, name string) {
 	var live string
 	desired := "loaded current"
@@ -124,6 +163,8 @@ func (p *machinePlan) unit(r declaredRole, name string) {
 	reloadRisk, startRisk, provideRisk := "disruptive", "disruptive", "unknown"
 	if r.providesUnit(name) {
 		reloadRisk, startRisk, provideRisk = "routine", "routine", "routine"
+	} else if pkg, ok := r.packagedUnit(name); ok && p.observation(pkg).Live == "absent" {
+		provideRisk = "routine"
 	}
 	defer func() { p.observe(r, "unit "+name, live, desired) }()
 	// Resolve an instance of a template without starting it.
@@ -184,7 +225,7 @@ func (p *machinePlan) fileMode(r declaredRole, path, want string, mode os.FileMo
 	if p.files == nil {
 		p.files = map[string]plannedFile{}
 	}
-	p.files[path] = plannedFile{want, mode}
+	p.files[path] = plannedFile{content: want, mode: mode}
 	attrsWanted := fmt.Sprintf("0:0 %04o", mode)
 	// Apply creates its own state directory before it compares the machine.
 	if dir := filepath.Dir(path); dir != stateDir {
@@ -255,49 +296,12 @@ func (p *machinePlan) probe(url string, allowed bool) {
 	defer resp.Body.Close()
 	status := fmt.Sprint(resp.StatusCode)
 	p.record("HEAD "+url, status)
+	if via := resp.Header.Get("Via"); via != "" {
+		p.record("HEAD "+url+" via", via)
+	}
 	if resp.StatusCode/100 != 2 {
 		p.Problems = append(p.Problems, url+": HTTP "+status)
 	}
-}
-
-func (p *machinePlan) running(r declaredRole, config string) {
-	const url = "http://127.0.0.1:2019/config/"
-	var live, desired string
-	defer func() { p.observe(r, "running config", live, desired) }()
-	expected, _, err := localOutput(config, "/usr/bin/caddy", "adapt", "--config", "-", "--adapter", "caddyfile")
-	if err != nil {
-		p.unknown(url, "cannot adapt desired Caddyfile")
-		return
-	}
-	resp, err := localRequest("GET", url, 3*time.Second)
-	if err != nil {
-		p.unknown(url, "admin API unavailable")
-		return
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
-	if resp.StatusCode != 200 || err != nil || len(data) > 1<<20 {
-		p.unknown(url, "invalid admin response")
-		return
-	}
-	live, desired = p.compareRunning(r, url, data, []byte(expected))
-}
-
-func (p *machinePlan) compareRunning(r declaredRole, url string, data, expected []byte) (string, string) {
-	var actual, want map[string]any
-	if json.Unmarshal(data, &actual) != nil || json.Unmarshal(expected, &want) != nil || actual["apps"] == nil || want["apps"] == nil {
-		p.unknown(url, "invalid config")
-		return "", ""
-	}
-	a, _ := json.Marshal(actual)
-	w, _ := json.Marshal(want)
-	if bytes.Equal(a, w) {
-		p.record(url, "matches adapted declaration")
-	} else {
-		p.record(url, "differs from adapted declaration")
-		p.compare(r, "running config", "different", "declared routes", "reload Caddy, potentially changing listeners and upstreams", "disruptive")
-	}
-	return digest(string(a)), digest(string(w))
 }
 
 // Socket activation runs the probe as root, so nobody else may be able to change it.
@@ -353,25 +357,15 @@ func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 		switch res.kind {
 		case "package":
 			p.installed(r, res.name)
+		case "hold":
+			p.held(r, res.name)
 		case "unit":
 			p.unit(r, res.name)
 		}
 	}
 	switch r.name {
 	case "caddy":
-		var config strings.Builder
-		for _, route := range r.routes {
-			fmt.Fprintf(&config, "http://%s {\n\tbind %s\n\treverse_proxy %s\n}\n", route.listen, route.listen.Addr(), route.upstream)
-		}
-		p.file(r, "/etc/caddy/Caddyfile", config.String(), "validate Caddyfile before any reload", "disruptive")
-		p.running(r, config.String())
-		for _, route := range r.routes {
-			if !route.listen.Addr().IsLoopback() {
-				p.unknown(route.listen.String(), "only loopback probes supported")
-				continue
-			}
-			p.probe("http://"+route.listen.String()+"/", allowProbes)
-		}
+		p.caddy(r, allowProbes)
 	case "test_file":
 		p.file(r, testFilePath, r.content+"\n", "affect no service", "routine")
 	case "disk_health":

@@ -79,11 +79,11 @@ func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
 		x.Decision = "unknown"
 	case !known && live == "absent":
 		x.Decision = "create"
-	case !known && !p.providedUnit(r, target):
+	case !known && !p.providedUnit(r, target) && !(target == runningConfig && p.fromFile):
 		x.Decision = "adoption_required"
 	case e.Adopt != "" && live != e.Adopt:
 		x.Decision = "adoption_mismatch"
-	case e.Applied != "" && live != e.Applied && !(p.providedUnit(r, target) && live == strings.Replace(e.Applied, "loaded current", "loaded stale", 1)):
+	case e.Applied != "" && live != e.Applied && !p.accountedFor(r, target, e.Applied, live):
 		x.Decision = "drift"
 	case live == desired:
 		x.Decision = "unchanged"
@@ -93,15 +93,32 @@ func (p *machinePlan) observe(r declaredRole, target, live, desired string) {
 	p.Observe = append(p.Observe, x)
 }
 
+// Differences from the last verified value that are no local edit.
+func (p *machinePlan) accountedFor(r declaredRole, target, applied, live string) bool {
+	switch {
+	case strings.HasPrefix(target, "package "):
+		// The declaration started or stopped naming a version.
+		return strings.HasPrefix(live, applied+" ") || strings.HasPrefix(applied, live+" ")
+	case target == runningConfig:
+		return p.fromFile
+	}
+	return p.providedUnit(r, target) && live == strings.Replace(applied, "loaded current", "loaded stale", 1)
+}
+
 // An attempt can stop after writing a unit file and before activating the unit.
 // systemd may load the new file by itself, which leaves the unit without a
 // basis, or keep an older definition. The file has its own drift check.
+// The same goes for a unit that came with a package Khnum installed.
 func (p *machinePlan) providedUnit(r declaredRole, target string) bool {
 	name, ok := strings.CutPrefix(target, "unit ")
-	if !ok || !r.providesUnit(name) {
+	source := unitDir + name
+	if !r.providesUnit(name) {
+		source, ok = r.packagedUnit(name)
+	}
+	if !ok {
 		return false
 	}
-	i := p.basis.index(unitDir + name)
+	i := p.basis.index(source)
 	return i >= 0 && p.basis[i].Role == r.name && p.basis[i].Applied != ""
 }
 
