@@ -604,6 +604,62 @@ checks:
 - `names` maps `deployment/unit`, `deployment` and `target` values to what
   people call them.
 
+## See operations and what they reach
+
+`operations` polls one JSON catalog of administrative operations. **Machines →
+Operations** shows what each one reaches, which steps are allowed and the last
+recorded run of every step. Khnum starts none of them.
+
+```json
+"operations": {
+  "url": "https://runner.example.org/operations",
+  "token_file": "/run/khnum/operations-reader",
+  "run_url": "https://runner.example.org/run",
+  "machines": { "app-01": "h1" },
+  "timeout": "10s",
+  "interval": "5m"
+}
+```
+
+```json
+{
+  "catalog_at": "2030-01-10T12:00:00Z", "revision": "5f0c…",
+  "operations": [
+    {
+      "name": "disk-probe", "summary": "Install the disk probe", "target": "disk_nodes",
+      "hosts": ["app-01", "app-02"], "risk": "low", "executor": "ansible", "sources": ["probe.yml"],
+      "steps": [
+        { "mode": "check", "inputs": [] },
+        { "mode": "apply", "blocked": "Uses local credentials", "reason": "local_credentials" },
+        { "mode": "verify", "inputs": [] }
+      ]
+    }
+  ],
+  "procedures": [],
+  "latest_runs": [
+    { "name": "disk-probe", "mode": "apply", "status": "succeeded", "hosts": ["app-01"],
+      "started": "2030-01-09T11:00:00Z", "finished": "2030-01-09T11:01:00Z" }
+  ]
+}
+```
+
+- `check` looks at a change before it is made, `apply` makes it and `verify`
+  reads whether the result works. Each has its own history, so an installed
+  probe never counts as a checked one.
+- `hosts` names every machine that one run covers. Without it Khnum shows
+  `target` as it is. `machines` maps these names to machine IDs, apart from the
+  `target` names of other lists, which can mean another machine. A host input with `hosts` takes one of them for each run.
+- An allowed step links to `run_url` with the parameters `select` and `mode`.
+  A step with `blocked` has no link and shows why. `procedures` are done by
+  hand or in a terminal, so each of their steps must be blocked.
+- `latest_runs` holds the newest run per operation and mode. A run that names
+  only a `playbook` belongs to the operations with it in `sources`. Khnum says
+  so when there are several. Without a run Khnum says that none was recorded.
+- As soon as the catalog cannot be read, is invalid or is older than three
+  intervals, Khnum keeps the last one and removes every link. `valid_until` in
+  the view says when that happens, so an open page does it without contact too.
+- `GET /api/operations` returns the same view to a signed-in reader.
+
 ## Measure disk space
 
 `khnum disk` measures the mounts named in a file on Linux or macOS. It needs

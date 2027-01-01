@@ -142,6 +142,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/resources", s.handleResources)
 	s.mux.HandleFunc("/api/machines", s.handleMachines)
 	s.mux.HandleFunc("/api/checks", s.handleChecks)
+	s.mux.HandleFunc("/api/operations", s.handleOperations)
 	s.mux.HandleFunc("/api/overview", s.handleAPIOverview)
 	s.mux.HandleFunc("/api/rechecks", s.handleAPIRechecks)
 	s.mux.HandleFunc("/api/rechecks/", s.handleAPIRecheckByID)

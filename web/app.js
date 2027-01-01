@@ -518,6 +518,10 @@
     els.backupsList.replaceChildren();
     els.deployments.hidden = true;
     els.deploymentsList.replaceChildren();
+    $("operations").hidden = true;
+    $("operations-list").replaceChildren();
+    clearTimeout(operations.timer);
+    Object.assign(operations, { view: null, missing: false, failed: false, at: 0, signature: "" });
     els.browse.hidden = true;
     els.browseList.replaceChildren();
     els.resource.hidden = true;
@@ -1161,6 +1165,167 @@
     els.deploymentsList.replaceChildren(...d.units.filter((u) => u.state !== "ok").map(deploymentRow), ...(ok.length > 0 ? [runningDeployments(ok)] : []));
   }
 
+  const OPERATIONS_EVERY_MS = 30000;
+  const operations = { view: null, missing: false, failed: false, loading: false, at: 0, signature: "", timer: null };
+  const operationsShown = () => state.page === "machines" && state.tab === "operations" && !state.selectedResource;
+
+  // Links work only on a successful read that has not expired.
+  const operationsCurrent = () => !!operations.view && !operations.failed && !operations.view.unknown && serverNowMs() < Date.parse(operations.view.valid_until);
+
+  // An unchanged list stays as it is, so the reader keeps their place.
+  function refreshOperations() {
+    const signature = JSON.stringify([operations.failed, operations.missing, operationsCurrent(), operations.view && { ...operations.view, read_at: "", catalog_at: "", valid_until: "" }]);
+    if (signature !== operations.signature && state.data && operationsShown()) keepFocus(renderOperations);
+    operations.signature = signature;
+  }
+
+  // Runs on its own, because the links must expire even when Khnum is away.
+  function watchOperations() {
+    clearTimeout(operations.timer);
+    if (!state.authenticated || !operationsShown()) return;
+    const expires = operationsCurrent() ? Date.parse(operations.view.valid_until) - serverNowMs() : Infinity;
+    const due = operations.at + OPERATIONS_EVERY_MS - Date.now();
+    operations.timer = setTimeout(() => { refreshOperations(); fetchOperations(); }, Math.max(250, Math.min(expires, due)));
+  }
+
+  async function fetchOperations() {
+    if (operations.loading) return;
+    if (Date.now() - operations.at < OPERATIONS_EVERY_MS) { watchOperations(); return; }
+    operations.loading = true;
+    operations.at = Date.now();
+    try {
+      const res = await fetch("/api/operations", { credentials: "same-origin", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+      operations.missing = res.status === 404;
+      operations.view = operations.missing ? null : await res.json();
+      operations.failed = false;
+    } catch {
+      operations.failed = true;
+    } finally {
+      operations.loading = false;
+    }
+    refreshOperations();
+    watchOperations();
+  }
+
+  function machineCount(n) {
+    const few = n % 10 > 1 && n % 10 < 5 && (n % 100 < 12 || n % 100 > 14);
+    return t(n === 1 ? "1 machine" : `${n} machines`, n === 1 ? "1 maszyna" : `${n} ${few ? "maszyny" : "maszyn"}`);
+  }
+
+  const hostNames = (hosts) => hosts.map((h) => h.name).join(", ");
+
+  // What one run reaches. A group never passes for a single machine.
+  function operationReach(o) {
+    if (o.hosts.length > 1) return t(`Whole group: ${machineCount(o.hosts.length)}`, `Cała grupa: ${machineCount(o.hosts.length)}`);
+    if (o.hosts.length === 1) return o.hosts[0].name;
+    const choices = o.steps.find((s) => s.choices.length)?.choices.length;
+    return choices ? t(`One machine of ${choices}, chosen for each run`, `Jedna maszyna z ${choices}, wybierana przy uruchomieniu`) : o.target;
+  }
+
+  function blockedText(step) {
+    return {
+      manual: t("Done by hand, following the runbook", "Czynność ręczna, według instrukcji"),
+      shell: t("Terminal only", "Tylko z terminala"),
+      check_only: t("This operation only checks", "Ta operacja służy tylko do kontroli"),
+      terraform_apply: t("Terminal only: the plan needs a review first", "Tylko z terminala: najpierw trzeba przejrzeć plan"),
+      secret_input: t("Terminal only: asks for a secret", "Tylko z terminala: pyta o sekret"),
+      local_credentials: t("Terminal only: makes changes with the operator's credentials", "Tylko z terminala: zmienia coś z poświadczeniami operatora"),
+      local_input: t("Terminal only: needs a file or value from the operator's computer", "Tylko z terminala: potrzebuje pliku lub wartości z komputera operatora"),
+      manual_check: t("Terminal only: a person has to check part of it", "Tylko z terminala: część sprawdza człowiek"),
+      incomplete: t("Its catalog entry is incomplete", "Wpis w katalogu jest niepełny"),
+      no_hosts: t("No active machine fits", "Żadna aktywna maszyna nie pasuje"),
+    }[step.reason] || step.blocked;
+  }
+
+  function lastRunLine(o, last) {
+    if (!last) return [t("No recorded run", "Brak zapisanych uruchomień")];
+    const status = {
+      succeeded: t("Last run succeeded", "Ostatnio się udało"),
+      failed: t("Last run failed", "Ostatnio się nie udało"),
+      queued: t("Waiting to start", "Czeka na start"),
+      running: t("Running", "Trwa"),
+    }[last.status] || t("The last result is unknown", "Ostatni wynik jest nieznany");
+    const line = [status, " · ", makeTimeEl(last.at, "ago-with-abs")];
+    if (!last.hosts.length) line.push(t(" · the record names no machines", " · zapis nie podaje maszyn"));
+    else if (o.hosts.length > last.hosts.length) line.push(t(` · only ${last.hosts.length} of ${o.hosts.length}: ${hostNames(last.hosts)}`, ` · tylko ${last.hosts.length} z ${o.hosts.length}: ${hostNames(last.hosts)}`));
+    else line.push(` · ${hostNames(last.hosts)}`);
+    if (last.shared_with) line.push(t(` · possibly another operation with the same playbook: ${last.shared_with.join(", ")}`, ` · być może inna operacja z tym samym playbookiem: ${last.shared_with.join(", ")}`));
+    return line;
+  }
+
+  function operationStep(o, step) {
+    const [title, meaning] = {
+      check: [t("Check before a change", "Kontrola przed zmianą"), t("Changes nothing. Does not prove that the result works.", "Niczego nie zmienia. Nie dowodzi, że całość działa.")],
+      apply: [t("Apply", "Wykonanie"), t("Makes changes.", "Wprowadza zmiany.")],
+      verify: [t("Verify the result", "Sprawdzenie skutku"), t("Reads the state afterwards. Changes nothing.", "Odczytuje stan po wykonaniu. Niczego nie zmienia.")],
+    }[step.mode];
+    const only = step.mode === "check" && !o.steps.some((s) => s.mode === "apply");
+    const kind = step.last ? { succeeded: "ok", failed: "problem" }[step.last.status] || "stale" : "none";
+    const icon = el("span", `status-icon status-${kind}`);
+    icon.appendChild(createIcon(kind, 16));
+    let action;
+    if (step.url && operationsCurrent()) {
+      action = el("a", "resource-link", t("Open to run ↗", "Przejdź do uruchomienia ↗"));
+      action.href = step.url;
+      action.target = "_blank";
+      action.rel = "noopener noreferrer";
+      action.dataset.key = `${o.name} ${step.mode}`;
+    } else {
+      action = el("span", "attention-meta", step.blocked ? t("Blocked here. ", "Stąd zablokowane. ") + blockedText(step) + "."
+        : !operationsCurrent() ? t("Not available until the catalog is current.", "Niedostępne, dopóki katalog nie będzie aktualny.") : t("Allowed.", "Dozwolone."));
+    }
+    return el("li", "copy-row", icon, el("div", "row-text",
+      el("span", "", only ? t("Check", "Kontrola") : title),
+      el("span", "attention-meta", only ? t("Only reads. Changes nothing.", "Tylko odczytuje. Niczego nie zmienia.") : meaning),
+      step.choices.length ? el("span", "attention-meta", t("One of: ", "Jedna z: ") + hostNames(step.choices)) : "",
+      el("span", "attention-meta", ...lastRunLine(o, step.last)), action));
+  }
+
+  function operationRow(o) {
+    const manual = o.executor === "manual";
+    const status = [operationReach(o), manual ? t("by hand", "ręcznie") : !o.steps.some((s) => s.mode === "apply") ? t("only checks", "tylko kontrola") : ""].filter(Boolean).join(" · ");
+    const last = o.steps.map((s) => s.last?.at).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b)).pop();
+    const summary = el("summary", "row-link", el("span", "status-icon", symbol("tune")), el("span", "row-text", el("span", "row-name", o.name), el("span", "row-status", status)),
+      el("span", "row-time", last ? makeTimeEl(last, "ago") : t("no history", "brak historii")), el("span", "row-chevron", "›"));
+    summary.dataset.resource = `operation:${o.name}`;
+    const machines = o.hosts.length
+      ? o.hosts.flatMap((h, i) => [i ? ", " : "", h.resource && state.resources.has(h.resource) ? resourceLink(h.resource, "resource-link", h.name) : h.name])
+      : [operationReach(o)];
+    return keepOpen(el("details", "backup", summary, el("div", "backup-source",
+      el("p", "", o.summary),
+      el("p", "", o.hosts.length > 1 ? t("Always covers the whole group: ", "Zawsze obejmuje całą grupę: ") : t("Covers: ", "Obejmuje: "), ...machines),
+      el("ul", "rows", ...o.steps.map((s) => operationStep(o, s))))), summary.dataset.resource);
+  }
+
+  function renderOperations() {
+    const { view, missing, failed } = operations;
+    $("operations").hidden = missing;
+    $("empty-view").hidden = !missing;
+    if (missing) { $("empty-view").textContent = t("No data", "Brak danych"); return; }
+    const summary = [];
+    if (failed) summary.push(t("Couldn't refresh the operations. ", "Nie udało się odświeżyć operacji. "));
+    if (!view) summary.push(failed ? "" : t("Loading…", "Wczytuję…"));
+    else if (!view.catalog_at) summary.push(t("The catalog was never read. ", "Katalogu jeszcze nie odczytano. "), view.error ? backupErrorText(view.error) : "");
+    else {
+      if (view.unknown || serverNowMs() >= Date.parse(view.valid_until)) summary.push(t("The catalog is out of date. Below is the one from ", "Katalog jest nieaktualny. Poniżej stan z "), makeTimeEl(view.catalog_at, "ago-with-abs"), ". ", view.error ? backupErrorText(view.error) + " " : "");
+      summary.push(t("Khnum starts nothing here. A successful run does not prove that a service works now.", "Khnum niczego tu nie uruchamia. Udane uruchomienie nie dowodzi, że usługa działa teraz."));
+    }
+    $("operations-summary").replaceChildren(...summary);
+    const words = $("operations-input").value.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = (view?.operations || []).filter((o) => {
+      const text = [o.name, o.summary, o.target, hostNames(o.hosts), ...o.steps.map((s) => hostNames(s.choices))].join(" ").toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+    $("operations-note").textContent = view?.operations.length && !found.length ? t("No results", "Brak wyników") : "";
+    const rows = (procedure) => found.filter((o) => o.procedure === procedure).map(operationRow);
+    const procedures = rows(true);
+    if (words.length || !procedures.length) { $("operations-list").replaceChildren(...rows(false), ...procedures); return; }
+    const box = el("summary", "row-link", el("span", "status-icon", symbol("tune")), el("span", "row-text", el("span", "row-name", t(`By hand or in a terminal: ${procedures.length}`, `Ręcznie lub z terminala: ${procedures.length}`))), el("span", "row-time"), el("span", "row-chevron", "›"));
+    box.dataset.resource = "operation:";
+    $("operations-list").replaceChildren(...rows(false), keepOpen(el("details", "backup", box, ...procedures), box.dataset.resource));
+  }
+
   const metrics = window.KhnumMetrics({
     t, el, resourceName, resourceLink, serverNowMs,
     onExpired: () => showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie.")),
@@ -1171,7 +1336,7 @@
   };
   const serviceTabs = { list: pages.services, copies: t("Backups", "Kopie"), versions: t("Deployments", "Wdrożenia") };
   const pageTabs = {
-    machines: { list: pages.machines, updates: t("Updates", "Aktualizacje") },
+    machines: { list: pages.machines, updates: t("Updates", "Aktualizacje"), operations: t("Operations", "Operacje") },
     services: serviceTabs,
     checks: { list: pages.checks, planned: t("Outages", "Przerwy"), history: t("History", "Historia") },
   };
@@ -1688,7 +1853,7 @@
       $("empty-view").hidden = false;
     };
     keepFocus(() => {
-      for (const section of [els.attention, els.outside, els.expected, els.backups, els.deployments, els.browse, els.resource]) section.hidden = true;
+      for (const section of [els.attention, els.outside, els.expected, els.backups, els.deployments, $("operations"), els.browse, els.resource]) section.hidden = true;
       if (id) return renderResource(data);
       if (!tabsNode.hidden) tabsNode.replaceChildren(...tabs(pageTabs[page], tab, key => navigate(page, key)));
       if (page === "overview") {
@@ -1701,6 +1866,9 @@
       } else if (page === "services" && tab === "versions") {
         renderDeployments(data);
         if (!data.deployments) empty();
+      } else if (page === "machines" && tab === "operations") {
+        renderOperations();
+        fetchOperations();
       } else if (page === "checks" && tab === "planned") {
         renderExpected(data);
         if (els.expected.hidden) empty();
@@ -2057,6 +2225,7 @@
       renderOverview(data);
       fetchMeasurements();
       fetchRechecks();
+      if (operationsShown()) fetchOperations();
       updateFreshnessLabel();
       scheduleNextPoll();
     } catch (err) {
@@ -2207,6 +2376,8 @@
     history.replaceState({ search: els.searchInput.value }, "", location.href);
     if (state.data) renderBrowse();
   });
+  $("operations-input").placeholder = t("Operation or machine", "Operacja lub maszyna");
+  $("operations-input").addEventListener("input", () => { if (state.data) renderOperations(); });
   els.app.addEventListener("click", e => {
     const button = e.target.closest("button[data-page]");
     if (button) { navigate(button.dataset.page, button.dataset.tab); return; }
