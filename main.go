@@ -156,7 +156,7 @@ func runServe(args []string) int {
 			return 2
 		}
 		client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		srv.remote, err = configureRemote(ctx, *remoteOrigin, client)
+		srv.remote, err = configureRemote(ctx, *remoteOrigin, client, cfg.Declaration != nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 2

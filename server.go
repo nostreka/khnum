@@ -32,6 +32,7 @@ type sessionRecord struct {
 type Principal struct {
 	Actor      string
 	CanRecheck bool
+	CanEdit    bool
 }
 
 // Server serves the health panel and authenticated JSON API.
@@ -143,6 +144,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/machines", s.handleMachines)
 	s.mux.HandleFunc("/api/checks", s.handleChecks)
 	s.mux.HandleFunc("/api/operations", s.handleOperations)
+	s.mux.HandleFunc("/api/declaration", s.handleDeclaration)
 	s.mux.HandleFunc("/api/overview", s.handleAPIOverview)
 	s.mux.HandleFunc("/api/rechecks", s.handleAPIRechecks)
 	s.mux.HandleFunc("/api/rechecks/", s.handleAPIRecheckByID)
@@ -259,13 +261,13 @@ func (s *Server) authenticate(r *http.Request) (Principal, bool) {
 		rec, ok := s.sessions[c.Value]
 		s.mu.RUnlock()
 		if ok {
-			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck}, true
+			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck, CanEdit: rec.canRecheck}, true
 		}
 	}
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
 		if actor, canRecheck, ok := s.matchToken(strings.TrimPrefix(auth, "Bearer ")); ok {
-			return Principal{Actor: actor, CanRecheck: canRecheck}, true
+			return Principal{Actor: actor, CanRecheck: canRecheck, CanEdit: canRecheck}, true
 		}
 	}
 	return Principal{}, false
@@ -450,8 +452,9 @@ func (s *Server) handleAPIOverview(w http.ResponseWriter, r *http.Request) {
 		overview.addDeployments(cfg.EvaluateDeployments(feed, s.now()))
 	}
 	overview.Capabilities = &SessionCapabilities{
-		Actor:      principal.Actor,
-		CanRecheck: principal.CanRecheck,
+		Actor:       principal.Actor,
+		CanRecheck:  principal.CanRecheck,
+		Declaration: cfg.Declaration != nil,
 	}
 	writeJSON(w, http.StatusOK, overview)
 }

@@ -518,6 +518,8 @@
     els.backupsList.replaceChildren();
     els.deployments.hidden = true;
     els.deploymentsList.replaceChildren();
+    $("declaration").hidden = true;
+    if (!keepScopes) declaration.clear();
     $("operations").hidden = true;
     $("operations-list").replaceChildren();
     clearTimeout(operations.timer);
@@ -1330,13 +1332,18 @@
     t, el, resourceName, resourceLink, serverNowMs,
     onExpired: () => showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie.")),
   });
+  const declaration = window.KhnumDeclaration({
+    t, el, section: $("declaration"),
+    onExpired: () => showSignIn(t("Your session ended. Sign in again.", "Sesja wygasła. Zaloguj się ponownie.")),
+  });
+  const declarationShown = () => state.page === "machines" && state.tab === "declaration" && !state.selectedResource && state.data?.capabilities?.declaration;
   const pages = {
     overview: t("Overview", "Przegląd"), machines: t("Machines", "Maszyny"),
     services: t("Services", "Usługi"), checks: t("Checks", "Kontrole"), search: t("Search", "Szukaj"),
   };
   const serviceTabs = { list: pages.services, copies: t("Backups", "Kopie"), versions: t("Deployments", "Wdrożenia") };
   const pageTabs = {
-    machines: { list: pages.machines, updates: t("Updates", "Aktualizacje"), operations: t("Operations", "Operacje") },
+    machines: { list: pages.machines, updates: t("Updates", "Aktualizacje"), operations: t("Operations", "Operacje"), declaration: t("Configuration", "Konfiguracja") },
     services: serviceTabs,
     checks: { list: pages.checks, planned: t("Outages", "Przerwy"), history: t("History", "Historia") },
   };
@@ -1853,9 +1860,10 @@
       $("empty-view").hidden = false;
     };
     keepFocus(() => {
-      for (const section of [els.attention, els.outside, els.expected, els.backups, els.deployments, $("operations"), els.browse, els.resource]) section.hidden = true;
+      for (const section of [els.attention, els.outside, els.expected, els.backups, els.deployments, $("operations"), $("declaration"), els.browse, els.resource]) section.hidden = true;
       if (id) return renderResource(data);
       if (!tabsNode.hidden) tabsNode.replaceChildren(...tabs(pageTabs[page], tab, key => navigate(page, key)));
+      if (!tabsNode.hidden && !data.capabilities?.declaration) tabsNode.querySelector('[data-key="declaration"]')?.remove();
       if (page === "overview") {
         renderAttention(data);
         renderExpected(data);
@@ -1869,6 +1877,9 @@
       } else if (page === "machines" && tab === "operations") {
         renderOperations();
         fetchOperations();
+      } else if (page === "machines" && tab === "declaration") {
+        if (declarationShown()) declaration.show();
+        else empty();
       } else if (page === "checks" && tab === "planned") {
         renderExpected(data);
         if (els.expected.hidden) empty();
@@ -2226,6 +2237,7 @@
       fetchMeasurements();
       fetchRechecks();
       if (operationsShown()) fetchOperations();
+      if (declarationShown()) declaration.show();
       updateFreshnessLabel();
       scheduleNextPoll();
     } catch (err) {

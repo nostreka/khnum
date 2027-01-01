@@ -169,6 +169,42 @@ QEMU uses a disposable overlay and restricted networking. Inside the guest
 live configuration snapshots across reads, including a stale upstream that
 still answers HTTP 200.
 
+### Edit a machine declaration in the panel
+
+Keep the declaration in a bare Git repository on the machine that runs the
+panel, and name it in the panel configuration:
+
+```json
+"declaration": {"repository": "/srv/git/machines.git", "branch": "main", "path": "machines.yaml"}
+```
+
+Khnum needs `git` and write access to the repository. People push to the same
+branch as usual. **Machines → Configuration** shows the file and a form for the
+addresses of Caddy routes and the lists of arrays and drives.
+
+- **Show changes** displays the difference in the file and what it means for
+  the machine. For the machine Khnum runs on it also compares the edited
+  declaration with the present state, like `khnum plan`, but sends no requests
+  to the declared listeners. Set `basis` to the absolute path of a
+  `--basis` file to use its last verified values.
+- **Save** commits to the branch through the hooks of the repository, with the
+  caller as the author. It changes no machine.
+- Only the edited values change in the file. Comments, formatting and entries
+  this version does not know keep their bytes. If a value is written in a way
+  that rules this out, such as with an anchor, Khnum asks you to edit it in Git.
+- Changes pushed to Git since the form was opened stay. Different fields are
+  combined. The listener and the upstream of a route are separate fields, and
+  each device list is one field. The same field changed on both sides stops
+  the save and shows both values. If the branch moves after the preview,
+  nothing is saved until you have seen the new difference.
+- An edit cannot add a machine or a role, or change a policy, a role definition
+  or any other entry. `khnum validate` and `khnum plan` still reject
+  files with unknown entries.
+
+Editing needs the local session token or the `edit` role. Everyone who can
+sign in can read the declaration, so keep secrets out of it. The API is
+`GET` and `POST /api/declaration`. A `POST` without `save_on` only previews.
+
 ### Run the local health panel
 
 Start the loopback panel with periodic checks and SQLite persistence:
@@ -259,7 +295,8 @@ the original Host, serve the panel at the root of a dedicated origin, and
 exclude callback query strings, cookies and authorization headers from logs.
 Register a confidential web client with authorization code flow, PKCE (S256),
 client secret basic and the exact callback `https://panel.example.org/oidc/callback`.
-Use a dedicated project with role keys `read` and `recheck`.
+Use a dedicated project with role keys `read` and `recheck`. To edit a
+[machine declaration](#edit-a-machine-declaration-in-the-panel), add the role key `edit`.
 
 Set `KHNUM_ISSUER` (e.g. `https://id.example.org`), `KHNUM_CLIENT_ID`,
 `KHNUM_CLIENT_SECRET_FILE` (path to a protected file), `KHNUM_SUBJECT`
@@ -275,7 +312,8 @@ Every API request requires an active token with the `read` grant in Zitadel's
 introspection response. Starting a recheck also requires `recheck`, verified
 again immediately before the probe. A failed verification blocks access.
 Only operators with filesystem access can change sources via the trusted
-configuration file and restart. Neither role grants configuration access.
+configuration file and restart. No role grants access to that file. `edit`
+covers only the supported fields of the machine declaration.
 
 Tokens stay in memory. History identifies the caller by OIDC subject.
 Sessions end at the earlier ID or access token expiry, at panel sign-out

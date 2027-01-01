@@ -32,7 +32,7 @@ func httpsOrigin(raw string) bool {
 	return err == nil && u.Scheme == "https" && u.Hostname() != "" && raw == "https://"+u.Host
 }
 
-func configureRemote(ctx context.Context, origin string, client *http.Client) (*remoteAuth, error) {
+func configureRemote(ctx context.Context, origin string, client *http.Client, editing bool) (*remoteAuth, error) {
 	a := &remoteAuth{
 		origin: origin, client: client,
 		issuer:  os.Getenv("KHNUM_ISSUER"),
@@ -71,6 +71,9 @@ func configureRemote(ctx context.Context, origin string, client *http.Client) (*
 			"urn:zitadel:iam:org:project:role:read",
 			"urn:zitadel:iam:org:project:role:recheck",
 		},
+	}
+	if editing {
+		a.oauth.Scopes = append(a.oauth.Scopes, "urn:zitadel:iam:org:project:role:edit")
 	}
 	a.verifier = provider.Verifier(&oidc.Config{ClientID: id})
 	return a, nil
@@ -187,7 +190,7 @@ func (a *remoteAuth) authorize(ctx context.Context, rec sessionRecord, now func(
 	if grant.Exp <= at.Unix() || !at.Before(rec.expires) || grant.Roles["read"][a.org] == "" {
 		return Principal{}, false
 	}
-	return Principal{Actor: "oidc:" + grant.Sub, CanRecheck: grant.Roles["recheck"][a.org] != ""}, true
+	return Principal{Actor: "oidc:" + grant.Sub, CanRecheck: grant.Roles["recheck"][a.org] != "", CanEdit: grant.Roles["edit"][a.org] != ""}, true
 }
 
 func (s *Server) remotePrincipal(ctx context.Context, sid string) (Principal, bool) {

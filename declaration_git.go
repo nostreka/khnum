@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const maxDeclaration = 1 << 20
+
+// DeclarationSpec names the machine declaration the panel opens and edits. The
+// branch of a local bare repository is the only copy, so people can push to it
+// while somebody edits in the panel.
+type DeclarationSpec struct {
+	Repository string `json:"repository"`
+	Branch     string `json:"branch"`
+	Path       string `json:"path"`
+	// Basis is the list of last verified values, as in khnum plan --basis.
+	Basis string `json:"basis,omitempty"`
+}
+
+var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+var commitID = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+func (s *DeclarationSpec) validate() error {
+	if !filepath.IsAbs(s.Repository) || s.Basis != "" && !filepath.IsAbs(s.Basis) {
+		return errors.New("repository and basis must be absolute paths")
+	}
+	if !branchName.MatchString(s.Branch) {
+		return errors.New("branch must name a branch")
+	}
+	if s.Path == "" || path.IsAbs(s.Path) || path.Clean(s.Path) != s.Path || strings.HasPrefix(s.Path, "..") {
+		return errors.New("path must be relative to the top of the repository")
+	}
+	return nil
+}
+
+func (s *DeclarationSpec) ref() string { return "refs/heads/" + s.Branch }
+
+func (s *DeclarationSpec) git(ctx context.Context, env []string, input string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + s.Repository}, args...)...)
+	cmd.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"), env...)
+	cmd.Stdin = strings.NewReader(input)
+	var msg bytes.Buffer
+	cmd.Stderr = &msg
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out), fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(msg.String()))
+	}
+	return string(out), nil
+}
+
+func (s *DeclarationSpec) tip(ctx context.Context) (string, error) {
+	out, err := s.git(ctx, nil, "", "rev-parse", "--verify", s.ref()+"^{commit}")
+	return strings.TrimSpace(out), err
+}
+
+func (s *DeclarationSpec) read(ctx context.Context, commit string) (*editableDeclaration, error) {
+	text, err := s.git(ctx, nil, "", "cat-file", "blob", commit+":"+s.Path)
+	if err != nil {
+		return nil, err
+	}
+	if len(text) > maxDeclaration {
+		return nil, fmt.Errorf("%s exceeds 1 MiB", s.Path)
+	}
+	d, err := readEditable(text)
+	if err != nil {
+		return nil, invalidDeclaration{fmt.Errorf("%s:%w", s.Path, err)}
+	}
+	return d, nil
+}
+
+// invalidDeclaration is a fault in the file that its author can correct.
+type invalidDeclaration struct{ error }
+
+var errBranchMoved = errors.New("the branch has changed since the preview")
+
+// commit saves text on top of parent. The push goes through the hooks of the
+// repository and fails when the branch is no longer at parent.
+func (s *DeclarationSpec) commit(ctx context.Context, parent, text, actor, message string) (string, error) {
+	entry, err := s.git(ctx, nil, "", "ls-tree", parent, "--", s.Path)
+	if err != nil {
+		return "", err
+	}
+	mode, _, _ := strings.Cut(entry, " ")
+	if mode != "100644" && mode != "100755" {
+		return "", fmt.Errorf("%s is not a regular file in Git", s.Path)
+	}
+	dir, err := os.MkdirTemp("", "khnum-edit-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	env := []string{
+		"GIT_INDEX_FILE=" + filepath.Join(dir, "index"),
+		"GIT_AUTHOR_NAME=" + actor, "GIT_AUTHOR_EMAIL=khnum@localhost",
+		"GIT_COMMITTER_NAME=Khnum", "GIT_COMMITTER_EMAIL=khnum@localhost",
+	}
+	var out string
+	run := func(input string, args ...string) string {
+		if err == nil {
+			out, err = s.git(ctx, env, input, args...)
+		}
+		return strings.TrimSpace(out)
+	}
+	blob := run(text, "hash-object", "-w", "--stdin")
+	run("", "read-tree", parent)
+	run("", "update-index", "--cacheinfo", mode+","+blob+","+s.Path)
+	tree := run("", "write-tree")
+	id := run(message+"\n", "commit-tree", tree, "-p", parent)
+	if err != nil {
+		return "", err
+	}
+	_, pushErr := s.git(ctx, nil, "", "push", "--quiet", "--force-with-lease="+s.ref()+":"+parent, s.Repository, id+":"+s.ref())
+	// The branch itself tells what happened, also after a lost answer.
+	now, err := s.tip(context.WithoutCancel(ctx))
+	switch {
+	case err != nil:
+		return "", errors.Join(pushErr, err)
+	case now == id || pushErr == nil:
+		return id, nil
+	case now != parent:
+		return "", errBranchMoved
+	}
+	return "", pushErr
+}
+
+// textDiff returns the changed lines with their surroundings.
+func (s *DeclarationSpec) textDiff(ctx context.Context, before, after string) (string, error) {
+	if before == after {
+		return "", nil
+	}
+	dir, err := os.MkdirTemp("", "khnum-diff-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	if err := errors.Join(os.WriteFile(a, []byte(before), 0o600), os.WriteFile(b, []byte(after), 0o600)); err != nil {
+		return "", err
+	}
+	// Exit status 1 only says that the files differ.
+	out, err := s.git(ctx, nil, "", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--", a, b)
+	at := strings.Index(out, "\n@@")
+	if at < 0 {
+		return "", errors.Join(errors.New("git shows no difference"), err)
+	}
+	return out[at+1:], nil
+}
+
+type declarationView struct {
+	Revision string          `json:"revision"`
+	Branch   string          `json:"branch"`
+	Path     string          `json:"path"`
+	Text     string          `json:"text"`
+	Machines []machineParams `json:"machines"`
+	Unknown  []string        `json:"unknown"`
+	CanEdit  bool            `json:"can_edit"`
+}
+
+type declarationPreview struct {
+	Revision string       `json:"revision"` // what the preview was made on
+	Merged   bool         `json:"merged"`   // Git has changed since the form was opened
+	Diff     string       `json:"diff"`
+	Effects  []editEffect `json:"effects"`
+	// Live is the comparison with this machine, left out for other machines.
+	Live []observedTarget `json:"live,omitempty"`
+}
+
+func (s *Server) handleDeclaration(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	principal, ok := s.authenticate(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	spec := s.config().Declaration
+	if spec == nil {
+		writeJSONError(w, http.StatusNotFound, "no declaration configured")
+		return
+	}
+	if len(r.URL.Query()) > 0 {
+		writeJSONError(w, http.StatusBadRequest, "query parameters are not supported")
+		return
+	}
+	// Reading the machine can take longer than the server's usual limit.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if r.Method == http.MethodPost {
+		if !principal.CanEdit {
+			writeJSONError(w, http.StatusForbidden, "edit permission required")
+			return
+		}
+		s.editDeclaration(ctx, w, r, spec, principal)
+		return
+	}
+	tip, err := spec.tip(ctx)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	d, err := spec.read(ctx, tip)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, declarationView{tip, spec.Branch, spec.Path, d.text, d.machines, d.unknown, principal.CanEdit})
+}
+
+// declarationError shows faults in the file and keeps those of the server in its log.
+func declarationError(w http.ResponseWriter, err error) {
+	var invalid invalidDeclaration
+	if errors.As(err, &invalid) {
+		writeJSONError(w, http.StatusUnprocessableEntity, invalid.Error())
+		return
+	}
+	log.Printf("khnum: declaration: %v", err)
+	writeJSONError(w, http.StatusBadGateway, "could not use the Git repository, see the log of Khnum")
+}
+
+func (s *Server) editDeclaration(ctx context.Context, w http.ResponseWriter, r *http.Request, spec *DeclarationSpec, principal Principal) {
+	var body struct {
+		Base string `json:"base"` // revision the form was opened on
+		machineParams
+		// SaveOn is the revision of the preview. Without it nothing is saved.
+		SaveOn string `json:"save_on"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF || !commitID.MatchString(body.Base) {
+		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with base, machine and the parameters of its roles")
+		return
+	}
+	tip, err := spec.tip(ctx)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	moved := func() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": errBranchMoved.Error(), "moved": true})
+	}
+	if body.SaveOn != "" && body.SaveOn != tip {
+		moved()
+		return
+	}
+	if _, err := spec.git(ctx, nil, "", "merge-base", "--is-ancestor", body.Base, tip); err != nil {
+		writeJSONError(w, http.StatusConflict, "the opened revision is no longer part of the branch, open the declaration again")
+		return
+	}
+	base, err := spec.read(ctx, body.Base)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	now, err := spec.read(ctx, tip)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	after, conflicts, err := mergeEdit(base, now, body.machineParams)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(conflicts) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "the same field was changed in Git", "conflicts": conflicts})
+		return
+	}
+	if body.SaveOn != "" {
+		if after.text == now.text {
+			writeJSONError(w, http.StatusBadRequest, "nothing to save")
+			return
+		}
+		id, err := spec.commit(ctx, tip, after.text, principal.Actor, "Edit "+body.Machine+" in the panel")
+		if errors.Is(err, errBranchMoved) {
+			moved()
+		} else if err != nil {
+			declarationError(w, err)
+		} else {
+			writeJSON(w, http.StatusOK, map[string]string{"revision": id})
+		}
+		return
+	}
+	view := declarationPreview{Revision: tip, Merged: tip != body.Base, Effects: []editEffect{}}
+	if after.text != now.text {
+		if view.Diff, err = spec.textDiff(ctx, now.text, after.text); err != nil {
+			declarationError(w, err)
+			return
+		}
+		view.Effects = editEffects(now.machine(body.Machine), after.machine(body.Machine))
+		if view.Live, err = spec.live(after.roles, body.Machine); err != nil {
+			declarationError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// live compares the edited declaration with the machine Khnum runs on. It
+// sends no requests to the declared listeners, since nobody accepted them yet.
+func (s *DeclarationSpec) live(roles []declaredRole, machine string) ([]observedTarget, error) {
+	host, err := os.Hostname()
+	if err != nil || host != machine || runtime.GOOS != "linux" {
+		return nil, nil
+	}
+	p := machinePlan{Machine: host, skipHTTP: true}
+	if s.Basis != "" {
+		if p.basis, err = readBasis(s.Basis, host); err != nil {
+			return nil, err
+		}
+	}
+	p.read(roles)
+	return p.Observe, nil
+}

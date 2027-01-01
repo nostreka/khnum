@@ -10,6 +10,7 @@ import (
 
 type machinePlan struct {
 	basis    planBasis
+	skipHTTP bool             // leave out requests to declared listeners
 	Observe  []observedTarget `json:"observe"`
 	Machine  string           `json:"machine"`
 	Evidence []observation    `json:"evidence"`
@@ -68,7 +69,7 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	p := machinePlan{Machine: host, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
+	p := machinePlan{Machine: host}
 	if basisPath != "" {
 		p.basis, err = readBasis(basisPath, host)
 		if err != nil {
@@ -76,24 +77,10 @@ func runPlan(args []string, out, stderr io.Writer) int {
 			return 2
 		}
 	}
-	// Even a proxy listed before disk_health can activate the root service.
-	allowProbes := true
-	for _, r := range roles {
-		if host == r.machine && r.name == "disk_health" {
-			r.location = args[0] + ":" + r.location
-			allowProbes = p.checkDiskProbe(r, diskProbePath)
-		}
+	for i := range roles {
+		roles[i].location = args[0] + ":" + roles[i].location
 	}
-	found := false
-	for _, r := range roles {
-		if host != r.machine {
-			continue
-		}
-		found = true
-		r.location = args[0] + ":" + r.location
-		p.inspect(r, allowProbes)
-	}
-	if !found {
+	if !p.read(roles) {
 		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)
 		return 2
 	}
@@ -105,4 +92,25 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// read compares the roles declared for p.Machine with the local state. It
+// returns false when there are none.
+func (p *machinePlan) read(roles []declaredRole) bool {
+	p.Evidence, p.Changes, p.Missing, p.Problems = []observation{}, []difference{}, []string{}, []string{}
+	// Even a proxy listed before disk_health can activate the root service.
+	allowProbes := true
+	for _, r := range roles {
+		if r.machine == p.Machine && r.name == "disk_health" {
+			allowProbes = p.checkDiskProbe(r, diskProbePath)
+		}
+	}
+	found := false
+	for _, r := range roles {
+		if r.machine == p.Machine {
+			found = true
+			p.inspect(r, allowProbes)
+		}
+	}
+	return found
 }
