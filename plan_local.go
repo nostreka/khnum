@@ -115,14 +115,18 @@ func (p *machinePlan) unit(r declaredRole, name string) {
 
 func digest(data string) string { return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(data))) }
 
-func (p *machinePlan) file(r declaredRole, path, want, effect string) {
+func (p *machinePlan) file(r declaredRole, path, want, effect, risk string) {
+	if p.files == nil {
+		p.files = map[string]string{}
+	}
+	p.files[path] = want
 	var live string
 	defer func() { p.observe(r, path, live, "0:0 0644 "+digest(want)) }()
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		live = "absent"
 		p.record(path, "absent")
-		p.compare(r, path, "absent", "root:root 0644 "+digest(want), "create file and "+effect, "disruptive")
+		p.compare(r, path, "absent", "root:root 0644 "+digest(want), "create file and "+effect, risk)
 		return
 	}
 	if err != nil {
@@ -146,7 +150,7 @@ func (p *machinePlan) file(r declaredRole, path, want, effect string) {
 	actual := digest(string(data))
 	live = attrs + " " + actual
 	p.record(path, actual)
-	p.compare(r, path, actual, digest(want), "replace file and "+effect, "disruptive")
+	p.compare(r, path, actual, digest(want), "replace file and "+effect, risk)
 }
 
 // Do not follow redirects or use ambient proxy settings.
@@ -261,7 +265,7 @@ func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 		for _, route := range r.routes {
 			fmt.Fprintf(&config, "http://%s {\n\tbind %s\n\treverse_proxy %s\n}\n", route.listen, route.listen.Addr(), route.upstream)
 		}
-		p.file(r, "/etc/caddy/Caddyfile", config.String(), "validate Caddyfile before any reload")
+		p.file(r, "/etc/caddy/Caddyfile", config.String(), "validate Caddyfile before any reload", "disruptive")
 		p.running(r, config.String())
 		for _, route := range r.routes {
 			if !route.listen.Addr().IsLoopback() {
@@ -270,11 +274,13 @@ func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 			}
 			p.probe("http://"+route.listen.String()+"/", allowProbes)
 		}
+	case "test_file":
+		p.file(r, testFilePath, r.content+"\n", "affect no service", "routine")
 	case "disk_health":
 		devices, _ := json.Marshal(map[string][]string{"arrays": append([]string{}, r.arrays...), "drives": append([]string{}, r.drives...)})
-		p.file(r, "/etc/khnum/disk-health.json", string(devices)+"\n", "use new device list on the next probe")
-		p.file(r, "/etc/systemd/system/khnum-disk-health.socket", "[Socket]\nListenStream="+diskListener+"\nAccept=yes\n\n[Install]\nWantedBy=sockets.target\n", "reload systemd and restart socket")
-		p.file(r, "/etc/systemd/system/khnum-disk-health@.service", "[Service]\nExecStart="+diskProbePath+" /etc/khnum/disk-health.json\nStandardInput=socket\n", "reload systemd for future connections")
+		p.file(r, "/etc/khnum/disk-health.json", string(devices)+"\n", "use new device list on the next probe", "disruptive")
+		p.file(r, "/etc/systemd/system/khnum-disk-health.socket", "[Socket]\nListenStream="+diskListener+"\nAccept=yes\n\n[Install]\nWantedBy=sockets.target\n", "reload systemd and restart socket", "disruptive")
+		p.file(r, "/etc/systemd/system/khnum-disk-health@.service", "[Service]\nExecStart="+diskProbePath+" /etc/khnum/disk-health.json\nStandardInput=socket\n", "reload systemd for future connections", "disruptive")
 		p.probe("http://"+diskListener+"/", allowProbes)
 	}
 }

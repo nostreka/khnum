@@ -26,6 +26,8 @@ var builtInResources = map[string][]roleResource{
 		{"unit", "khnum-disk-health@.service"},
 	},
 	"caddy": {{"package", "caddy"}, {"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
+	// Affects no service, for trying out changes on a machine.
+	"test_file": {{"file", testFilePath}},
 }
 
 type declaredRole struct {
@@ -33,9 +35,11 @@ type declaredRole struct {
 	resources               []roleResource
 	arrays, drives          []string
 	routes                  []proxyRoute
+	content                 string
 }
 
 const diskListener = "127.0.0.1:9000"
+const testFilePath = stateDir + "/test-file"
 const diskProbePath = "/usr/local/libexec/khnum-disk-health"
 
 type proxyRoute struct{ listen, upstream netip.AddrPort }
@@ -256,6 +260,16 @@ func (role *declaredRole) parse(n *yaml.Node) error {
 			}
 			role.routes = append(role.routes, proxyRoute{listen, upstream})
 		}
+	case "test_file":
+		params, err := fields(n, "content")
+		if err != nil {
+			return err
+		}
+		content := params["content"]
+		if content.Kind != yaml.ScalarNode || content.ShortTag() != "!!str" || len(content.Value) > 4096 {
+			return fmt.Errorf("%s: expected text up to 4096 bytes", location(content))
+		}
+		role.content = content.Value
 	default:
 		return fmt.Errorf("%s: unknown role", role.location)
 	}

@@ -40,7 +40,7 @@ func TestPlanFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	check := func() machinePlan {
 		var p machinePlan
-		p.file(declaredRole{}, path, "desired", "reload")
+		p.file(declaredRole{}, path, "desired", "reload", "disruptive")
 		return p
 	}
 	if p := check(); len(p.Changes) != 1 || p.Changes[0].Actual != "absent" {

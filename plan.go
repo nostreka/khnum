@@ -6,19 +6,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"runtime"
+	"strings"
 )
 
 type machinePlan struct {
-	basis    planBasis
-	skipHTTP bool             // leave out requests to declared listeners
-	Policy   []scopePolicy    `json:"policy"`
-	Observe  []observedTarget `json:"observe"`
-	Machine  string           `json:"machine"`
-	Evidence []observation    `json:"evidence"`
-	Changes  []difference     `json:"changes"`
-	Missing  []string         `json:"missing_checks"`
-	Problems []string         `json:"problems"`
+	basis        planBasis
+	files        map[string]string // desired content by path
+	Installation string            `json:"installation"`
+	skipHTTP     bool              // leave out requests to declared listeners
+	Policy       []scopePolicy     `json:"policy"`
+	Observe      []observedTarget  `json:"observe"`
+	Machine      string            `json:"machine"`
+	Evidence     []observation     `json:"evidence"`
+	Changes      []difference      `json:"changes"`
+	Missing      []string          `json:"missing_checks"`
+	Problems     []string          `json:"problems"`
 }
 
 type observation struct {
@@ -63,51 +67,9 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Usage: khnum plan [--basis STATE.json] [--policy POLICY.json [--proposed-policy NEW.json]] FILE (local Linux host)")
 		return 2
 	}
-	f, err := os.Open(args[0])
+	p, _, err := localPlan(args[0], basisPath, policyPath, proposedPath)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 2
-	}
-	defer f.Close()
-	roles, err := readDeclaration(f, builtInResources)
-	if err != nil {
-		fmt.Fprintf(stderr, "%s:%v\n", args[0], err)
-		return 2
-	}
-	host, err := os.Hostname()
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
-	}
-	policy := hostPolicy{Machine: host}
-	if policyPath != "" {
-		policy, err = readPolicy(policyPath, host)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-	}
-	p := machinePlan{Machine: host, Policy: []scopePolicy{}, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
-	if basisPath != "" {
-		p.basis, err = readBasis(basisPath, host)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-	}
-	if proposedPath != "" {
-		proposed, err := readPolicy(proposedPath, host)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-		p.comparePolicy(policy, proposed, proposedPath)
-	}
-	for i := range roles {
-		roles[i].location = args[0] + ":" + roles[i].location
-	}
-	if !p.read(roles, policy) {
-		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)
 		return 2
 	}
 	if err := json.NewEncoder(out).Encode(p); err != nil {
@@ -119,6 +81,72 @@ func runPlan(args []string, out, stderr io.Writer) int {
 	}
 	return 0
 }
+
+// Planning and execution share this reading so they cannot disagree on a scope.
+func localPlan(path, basisPath, policyPath, proposedPath string) (machinePlan, hostPolicy, error) {
+	fail := func(err error) (machinePlan, hostPolicy, error) { return machinePlan{}, hostPolicy{}, err }
+	f, err := os.Open(path)
+	if err != nil {
+		return fail(err)
+	}
+	defer f.Close()
+	roles, err := readDeclaration(f, builtInResources)
+	if err != nil {
+		return fail(fmt.Errorf("%s:%w", path, err))
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		return fail(err)
+	}
+	policy := hostPolicy{Machine: host}
+	if policyPath != "" {
+		policy, err = readPolicy(policyPath, host)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	p := machinePlan{Machine: host, Policy: []scopePolicy{}, Evidence: []observation{}, Changes: []difference{}, Missing: []string{}, Problems: []string{}}
+	p.Installation, err = installationID("/etc/machine-id")
+	if err != nil {
+		p.unknown("/etc/machine-id", "cannot identify this installation")
+	}
+	if basisPath != "" {
+		p.basis, err = readBasis(basisPath, host)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	if proposedPath != "" {
+		proposed, err := readPolicy(proposedPath, host)
+		if err != nil {
+			return fail(err)
+		}
+		p.comparePolicy(policy, proposed, proposedPath)
+	}
+	for i := range roles {
+		roles[i].location = path + ":" + roles[i].location
+	}
+	if !p.read(roles, policy) {
+		return fail(fmt.Errorf("no declaration for local host %q", host))
+	}
+	return p, policy, nil
+}
+
+// A replacement machine can reuse the hostname. Publish only a digest since
+// the systemd machine ID is meant to stay on the host.
+func installationID(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(data))
+	if !machineID.MatchString(id) {
+		return "", fmt.Errorf("%s: no machine ID", path)
+	}
+	return digest("khnum installation " + id), nil
+}
+
+var machineID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // read compares the roles declared for p.Machine with the local state. It
 // returns false when there are none.

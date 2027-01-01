@@ -21,7 +21,7 @@ func TestObserveWholeFile(t *testing.T) {
 	check := func(decision string) observedTarget {
 		t.Helper()
 		p.Observe = nil
-		p.file(r, path, want, "reload")
+		p.file(r, path, want, "reload", "disruptive")
 		x := p.Observe[0]
 		if x.Decision != decision {
 			t.Fatalf("want %s, got %+v", decision, x)
@@ -44,7 +44,7 @@ func TestObserveWholeFile(t *testing.T) {
 	if x.Base != original.Live || x.Live == x.Base || x.Desired == x.Base || x.Desired == x.Live {
 		t.Fatal(x)
 	}
-	p.file(declaredRole{name: "disk_health"}, path+".independent", "{}", "use")
+	p.file(declaredRole{name: "disk_health"}, path+".independent", "{}", "use", "disruptive")
 	if x.allowsWrite() || !p.Observe[1].allowsWrite() || p.observation("unknown").allowsWrite() {
 		t.Fatal(p.Observe)
 	}
