@@ -161,6 +161,9 @@ func localRequest(method, url string) (*http.Response, error) {
 }
 
 func (p *machinePlan) probe(url string, allowed bool) {
+	if p.skipHTTP {
+		return
+	}
 	if !allowed {
 		p.unknown("HEAD "+url, "disk probe is missing or unsafe to activate")
 		return

@@ -11,6 +11,7 @@ import (
 
 type machinePlan struct {
 	basis    planBasis
+	skipHTTP bool             // leave out requests to declared listeners
 	Policy   []scopePolicy    `json:"policy"`
 	Observe  []observedTarget `json:"observe"`
 	Machine  string           `json:"machine"`
@@ -102,28 +103,10 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		}
 		p.comparePolicy(policy, proposed, proposedPath)
 	}
-	// Even a proxy listed before disk_health can activate the root service.
-	allowProbes := true
-	for _, r := range roles {
-		if host == r.machine && r.name == "disk_health" {
-			r.location = args[0] + ":" + r.location
-			allowProbes = p.checkDiskProbe(r, diskProbePath)
-		}
+	for i := range roles {
+		roles[i].location = args[0] + ":" + roles[i].location
 	}
-	found := false
-	for _, r := range roles {
-		if host != r.machine {
-			continue
-		}
-		found = true
-		r.location = args[0] + ":" + r.location
-		p.inspect(r, allowProbes)
-		scope := p.scope(policy, r.name)
-		if len(scope.Actions) > 0 {
-			p.Policy = append(p.Policy, scope.evaluate())
-		}
-	}
-	if !found {
+	if !p.read(roles, policy) {
 		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)
 		return 2
 	}
@@ -135,4 +118,28 @@ func runPlan(args []string, out, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// read compares the roles declared for p.Machine with the local state. It
+// returns false when there are none.
+func (p *machinePlan) read(roles []declaredRole, policy hostPolicy) bool {
+	// Even a proxy listed before disk_health can activate the root service.
+	allowProbes := true
+	for _, r := range roles {
+		if r.machine == p.Machine && r.name == "disk_health" {
+			allowProbes = p.checkDiskProbe(r, diskProbePath)
+		}
+	}
+	found := false
+	for _, r := range roles {
+		if r.machine == p.Machine {
+			found = true
+			p.inspect(r, allowProbes)
+			scope := p.scope(policy, r.name)
+			if len(scope.Actions) > 0 {
+				p.Policy = append(p.Policy, scope.evaluate())
+			}
+		}
+	}
+	return found
 }

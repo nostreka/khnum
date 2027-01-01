@@ -588,6 +588,8 @@ func latestFilesystemsTx(ctx context.Context, tx *sql.Tx) (map[string]*Filesyste
 type SessionCapabilities struct {
 	Actor      string `json:"actor"`
 	CanRecheck bool   `json:"can_recheck"`
+	// Declaration says that the panel has a machine declaration to show.
+	Declaration bool `json:"declaration,omitempty"`
 }
 
 // ScopeOverview is the evaluated health answer for one selected scope at a point in time.

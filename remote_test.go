@@ -73,6 +73,8 @@ func TestRemotePanel(t *testing.T) {
 			sub = "43"
 		case "no-read":
 			delete(roles, "read")
+		case "editor":
+			roles["edit"] = roles["read"]
 		case "operator", "revoke":
 			if current == "operator" || grants.Add(1) == 1 {
 				roles["recheck"] = roles["read"]
@@ -103,7 +105,7 @@ func TestRemotePanel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.remote, err = configureRemote(t.Context(), origin, provider.Client())
+	s.remote, err = configureRemote(t.Context(), origin, provider.Client(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +169,13 @@ func TestRemotePanel(t *testing.T) {
 	request(overview, "", nil, "", 401)
 	request("/session", `{"token":"fixture-local"}`, nil, origin, 403)
 	cookie := login()
+	cfg.Declaration = &DeclarationSpec{}
+	mode.Store("operator")
+	request("/api/declaration", "{}", cookie, origin, 403)
+	mode.Store("editor")
+	request("/api/declaration", "{}", cookie, origin, 400) // allowed, but incomplete
+	mode.Store("reader")
+	cfg.Declaration = nil
 	if !strings.Contains(request(overview, "", cookie, "", 200).Body.String(), `"can_recheck":false`) {
 		t.Fatal("missing reader capabilities")
 	}

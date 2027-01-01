@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/metrics.css">
   <script src="/static/metrics.js" defer></script>
+  <script src="/static/declaration.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -135,6 +136,10 @@
           <p id="operations-note" class="muted-note search-note" role="status"></p>
         </div>
         <div id="operations-list" class="machines" data-live></div>
+      </section>
+
+      <section id="declaration" class="section" aria-labelledby="declaration-heading" hidden>
+        <h2 id="declaration-heading" class="sr-only" data-pl="Konfiguracja maszyn">Machine configuration</h2>
       </section>
 
       <section id="browse" class="section" aria-labelledby="browse-heading" hidden>

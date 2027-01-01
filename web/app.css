@@ -665,6 +665,7 @@ a {
 button, select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
 button { display: inline-flex; gap: 7px; align-items: center; justify-content: center; padding: 0; }
 button:hover:enabled { color: var(--accent); }
+.btn-primary:hover:enabled { color: var(--on-accent); }
 button:disabled { opacity: .65; cursor: default; }
 .symbol { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 [data-icon="menu"] .symbol { stroke-width: 3; }
@@ -772,3 +773,19 @@ body:has(.compact:not([hidden])) .landscape { height: 198px; mask-image: linear-
 .reading strong { font: 660 16px/1.35 SG, sans-serif; color: var(--text); }
 .reading progress { width: 100%; margin: 7px 0; height: 7px; accent-color: var(--blue); }
 @media (max-width: 500px) { .readings { grid-template-columns: 1fr 1fr; } }
+
+.edit-form { padding: 0 var(--s4) var(--s4); }
+.edit-head { grid-template-columns: minmax(0, 1fr) auto; }
+.edit-field { display: block; min-width: 0; margin-bottom: var(--s3); font-size: 13px; color: var(--muted); }
+.edit-input { display: block; width: 100%; margin-top: var(--s1); font: 16px/22px var(--mono); padding: 8px 10px; border: 1px solid var(--control); border-radius: var(--radius); background: var(--surface); color: var(--text); }
+.edit-input:read-only { border-color: var(--line); }
+.edit-route { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 0 var(--s3); align-items: end; }
+.edit-route .btn { margin-bottom: var(--s3); }
+.edit-form .subsection-heading { margin-top: var(--s4); }
+.edit-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-block: var(--s4); }
+.edit-list { margin: 0 0 var(--s3); padding-left: 1.2em; overflow-wrap: anywhere; }
+.code { margin: 0 0 var(--s3); padding: var(--s3); overflow-x: auto; font: 13px/20px var(--mono); background: var(--tint); border-radius: var(--radius); }
+.diff-add { color: var(--ok); }
+.diff-remove { color: var(--bad); }
+.diff-at { color: var(--muted); }
+@media (max-width: 620px) { .edit-route { grid-template-columns: minmax(0, 1fr); padding-bottom: var(--s2); border-bottom: 1px solid var(--line); margin-bottom: var(--s3); } .edit-route .btn { justify-self: start; } }

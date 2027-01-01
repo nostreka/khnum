@@ -96,6 +96,14 @@ func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
 var machineName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 func readDeclaration(r io.Reader, resources map[string][]roleResource) ([]declaredRole, error) {
+	root, err := decodeDeclaration(r)
+	if err != nil {
+		return nil, err
+	}
+	return checkDeclaration(root, resources)
+}
+
+func decodeDeclaration(r io.Reader) (*yaml.Node, error) {
 	dec := yaml.NewDecoder(r)
 	var doc, extra yaml.Node
 	if err := dec.Decode(&doc); err != nil {
@@ -106,7 +114,11 @@ func readDeclaration(r io.Reader, resources map[string][]roleResource) ([]declar
 	} else if err != io.EOF {
 		return nil, err
 	}
-	root, err := fields(doc.Content[0], "version", "machines")
+	return doc.Content[0], nil
+}
+
+func checkDeclaration(doc *yaml.Node, resources map[string][]roleResource) ([]declaredRole, error) {
+	root, err := fields(doc, "version", "machines")
 	if err != nil {
 		return nil, err
 	}
@@ -182,11 +194,19 @@ func deviceList(n *yaml.Node, pattern *regexp.Regexp) ([]string, error) {
 }
 
 func endpoint(n *yaml.Node) (netip.AddrPort, error) {
-	addr, err := netip.ParseAddrPort(n.Value)
-	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
+	addr, ok := parseEndpoint(n.Value)
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || !ok {
 		return netip.AddrPort{}, fmt.Errorf("%s: expected a literal IP and port 1-65535", location(n))
 	}
-	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), nil
+	return addr, nil
+}
+
+func parseEndpoint(s string) (netip.AddrPort, bool) {
+	addr, err := netip.ParseAddrPort(s)
+	if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), true
 }
 
 func (role *declaredRole) parse(n *yaml.Node) error {
