@@ -21,6 +21,7 @@ type fakeExecutor struct {
 	runs    map[string]map[string]any
 	started int
 	puts    int
+	gets    int
 	finish  map[string]any // added to a run when it is read
 	lose    bool           // take the request but break the connection
 	down    bool           // break the connection at once
@@ -62,6 +63,9 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.lose {
 			panic(http.ErrAbortHandler)
 		}
+	}
+	if r.Method == http.MethodGet {
+		f.gets++
 	}
 	run := f.runs[id]
 	if run == nil {
@@ -315,6 +319,26 @@ func TestRequestedCheckIsReadAfterItsGrantEnds(t *testing.T) {
 		f.executor.finish = map[string]any{"status": "succeeded", "finished_at": "2030-01-10T12:01:10Z"}
 	})
 	f.until(run.ID, "result", status("succeeded"))
+
+	// The request never arrived, and the permission comes back before it expires.
+	f.executor.set(func() { f.executor.down, f.executor.answer, f.executor.started = true, 0, 0 })
+	run = f.start()
+	f.until(run.ID, "no contact", func(r OperationRunView) bool { return r.Error == "read_error" })
+	f.executor.set(func() { f.executor.down, f.executor.answer = false, http.StatusForbidden })
+	f.until(run.ID, "refused, then not found", func(r OperationRunView) bool { return r.Error == "not_found" })
+	f.executor.set(func() { f.executor.answer, f.executor.puts, f.executor.gets = 0, 0, 0 })
+	for contacts := 0; contacts < 5 && f.view(f.call("session-token", http.MethodGet, operationRunsPath+"/"+run.ID, "", http.StatusOK)).Active; time.Sleep(time.Millisecond) {
+		f.executor.set(func() { contacts = f.executor.gets + f.executor.puts })
+	}
+	f.pass(operationRunValidity + 2*operationRunMargin)
+	if run := f.until(run.ID, "never arrived", status("refused")); run.Reason != "not_accepted" {
+		t.Errorf("never arrived: %+v", run)
+	}
+	f.executor.set(func() {
+		if f.executor.puts != 0 || f.executor.started != 0 || f.executor.runs[run.ID] != nil {
+			t.Errorf("sent %d times after the refusal", f.executor.puts)
+		}
+	})
 }
 
 // Catches: a group that grew between showing it and the click.

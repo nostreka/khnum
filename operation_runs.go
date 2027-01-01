@@ -315,10 +315,10 @@ func newUUID() (string, error) {
 }
 
 func (m *OperationRuns) follow(spec *OperationsSpec, run OperationRun, authorize func(context.Context) bool) {
-	maybeSent := authorize == nil
+	from := sender{authorize: authorize}
 	for attempt := 0; ; attempt++ {
 		if !run.done() {
-			m.contact(spec, &run, authorize, &maybeSent)
+			m.contact(spec, &run, &from)
 		}
 		if m.ctx.Err() != nil {
 			return // the next process reads the result
@@ -355,15 +355,22 @@ var refusals = map[int]string{
 	http.StatusUnprocessableEntity: "not_allowed",
 }
 
+// sender knows whether a run may still be sent.
+type sender struct {
+	authorize func(context.Context) bool // nil when the run may only be read
+	maybeSent bool                       // an answer was lost, so it may have arrived
+}
+
 // contact asks the executor once. Sending the same ID again is safe, because it
 // never starts a second run, so a lost answer needs no guess.
-func (m *OperationRuns) contact(spec *OperationsSpec, run *OperationRun, authorize func(context.Context) bool, maybeSent *bool) {
-	send := run.Status == runRequested && authorize != nil && authorize(m.ctx)
+func (m *OperationRuns) contact(spec *OperationsSpec, run *OperationRun, from *sender) {
+	send := run.Status == runRequested && from.authorize != nil && from.authorize(m.ctx)
 	code, failure := spec.exchange(m.ctx, run, send)
-	if send && refusals[code] == "not_granted" && *maybeSent {
+	if send && refusals[code] == "not_granted" && from.maybeSent {
 		// An earlier request whose answer was lost may have run. The executor
 		// checks the permission to start before the ID, and reading needs less.
-		send = false
+		// A permission that comes back later must not start this run any more.
+		send, from.authorize = false, nil
 		code, failure = spec.exchange(m.ctx, run, false)
 	}
 	now := m.now().UTC()
@@ -386,7 +393,7 @@ func (m *OperationRuns) contact(spec *OperationsSpec, run *OperationRun, authori
 	default:
 		run.Error = failure
 		if send && (code == 0 || code >= 500 && failure != "busy" || code == http.StatusOK) {
-			*maybeSent = true
+			from.maybeSent = true
 		}
 	}
 	if !run.done() && now.After(run.RequestedAt.Add(operationRunGiveUp)) {
