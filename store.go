@@ -168,7 +168,7 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL + operationSchemaSQL + runnerListSchemaSQL + eventSchemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + resourceSchema + backupSchemaSQL + deploymentSchemaSQL + operationSchemaSQL + operationRunSchemaSQL + runnerListSchemaSQL + eventSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}

@@ -122,19 +122,31 @@ func fetchGatusFeed(ctx context.Context, feed GatusFeedSpec) ([]byte, string) {
 	return fetchFeed(ctx, feed.URL, "", feed.timeoutDur, feed.allowedNets, maxBytes)
 }
 
-// fetchFeed reads one trusted JSON source without following redirects.
-func fetchFeed(ctx context.Context, source, bearer string, timeout time.Duration, allowed []netip.Prefix, maxBytes int) ([]byte, string) {
-	transport := newSafeTransport(ProbePolicy{
-		Timeout:      timeout,
-		AllowedCIDRs: allowed,
-	})
-	defer transport.CloseIdleConnections()
-
-	client := http.Client{
+// feedClient reaches one trusted source and follows no redirects.
+func feedClient(timeout time.Duration, allowed []netip.Prefix) *http.Client {
+	return &http.Client{
 		Timeout:       timeout,
-		Transport:     transport,
+		Transport:     newSafeTransport(ProbePolicy{Timeout: timeout, AllowedCIDRs: allowed}),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// feedFailure names why a source gave no answer, without its address.
+func feedFailure(err error) string {
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errDisallowedAddress):
+		return "disallowed_address"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	}
+	return "read_error"
+}
+
+// fetchFeed reads one trusted JSON source without following redirects.
+func fetchFeed(ctx context.Context, source, bearer string, timeout time.Duration, allowed []netip.Prefix, maxBytes int) ([]byte, string) {
+	client := feedClient(timeout, allowed)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, "read_error"
@@ -145,14 +157,7 @@ func fetchFeed(ctx context.Context, source, bearer string, timeout time.Duration
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, errDisallowedAddress) {
-			return nil, "disallowed_address"
-		}
-		var netErr net.Error
-		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, "timeout"
-		}
-		return nil, "read_error"
+		return nil, feedFailure(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -160,11 +165,7 @@ func fetchFeed(ctx context.Context, source, bearer string, timeout time.Duration
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
-		var netErr net.Error
-		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, "timeout"
-		}
-		return nil, "read_error"
+		return nil, feedFailure(err)
 	}
 	if len(body) > maxBytes {
 		return nil, "read_error"

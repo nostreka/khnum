@@ -176,6 +176,7 @@ func runServe(args []string) int {
 	}
 	rechecks := NewRecheckManager(ctx, cfg, store, nil)
 	srv.SetRecheckManager(rechecks)
+	srv.runs = NewOperationRuns(ctx, store, nil, log.New(os.Stderr, "khnum: ", log.LstdFlags))
 
 	var roToken string
 	if *readOnlyTokenFile != "" {
@@ -208,6 +209,11 @@ func runServe(args []string) int {
 		}
 	}
 
+	if err := srv.runs.Resume(cfg.Operations); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		ln.Close()
+		return 2
+	}
 	sched := NewScheduler(cfg, store, log.New(os.Stderr, "khnum: ", log.LstdFlags))
 	schedDone := make(chan struct{})
 	go func() {
@@ -246,6 +252,7 @@ func runServe(args []string) int {
 		_ = httpServer.Shutdown(shutdownCtx)
 		<-schedDone
 		rechecks.Wait()
+		srv.runs.Wait()
 		if err := <-serveErr; err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -255,6 +262,7 @@ func runServe(args []string) int {
 		stop()
 		<-schedDone
 		rechecks.Wait()
+		srv.runs.Wait()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
