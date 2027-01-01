@@ -9,11 +9,12 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
   const message = el("p", "recheck-feedback");
   message.setAttribute("role", "status");
   message.hidden = true;
+  const followed = el("div");
   const pulls = el("div");
   const list = el("div", "machines");
   const source = el("pre", "code");
   const file = el("details", "tech", el("summary", "", t("Whole file", "Cały plik")), source);
-  section.append(summary, message, pulls, list, file);
+  section.append(summary, message, followed, pulls, list, file);
 
   let view = null;
   let loading = false;
@@ -155,7 +156,9 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
         const id = saved.body.revision.slice(0, 7);
         say(review
           ? t(`Pull request ${id} for ${view.branch}. The branch has not changed.`, `Prośba o scalenie ${id} z ${view.branch}. Gałąź się nie zmieniła.`)
-          : t(`Saved to ${view.branch} as ${id}. The machine has not changed.`, `Zapisano na ${view.branch} jako ${id}. Maszyna się nie zmieniła.`));
+          : t(`Saved to ${view.branch} as ${id}. `, `Zapisano na ${view.branch} jako ${id}. `) + (view.followed?.machine === machine.machine
+            ? t("The machine applies routine changes by itself. The result appears below.", "Maszyna sama zastosuje zwykłe zmiany. Wynik pojawi się poniżej.")
+            : t("The machine has not changed.", "Maszyna się nie zmieniła.")));
         render();
         await load(true);
       }
@@ -166,7 +169,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
         : p.merged ? t("Git has newer changes. They stay, yours are added to them.", "W Git są nowsze zmiany. Zostają, a Twoje są do nich dołożone.") : "";
       result.replaceChildren(...(note ? [el("p", "", note)] : []),
         el("h3", "subsection-heading", t("Change in the file", "Zmiana w pliku")), diff(p.diff),
-        el("h3", "subsection-heading", t("What it means for the machine", "Skutki dla maszyny")), ...effects(p), actions);
+        el("h3", "subsection-heading", t("What it means for the machine", "Skutki dla maszyny")), ...effects({ ...p, machine: machine.machine }), actions);
     }
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -198,6 +201,59 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
       el("span", { "+": "diff-add", "-": "diff-remove", "@": "diff-at" }[line[0]] || "", line + "\n")));
   }
 
+  const decision = {
+    create: t("will be created", "powstanie"),
+    update: t("will be changed", "zmieni się"),
+    drift: t("blocked: changed outside Khnum", "zablokowane: zmienione poza Khnumem"),
+    adoption_required: t("blocked: already exists and was not taken over", "zablokowane: już istnieje i nie zostało przejęte"),
+    adoption_mismatch: t("blocked: changed since the takeover was agreed", "zablokowane: zmieniło się od zgody na przejęcie"),
+    owner_unknown: t("blocked: belongs to another role", "zablokowane: należy do innej roli"),
+    unknown: t("blocked: could not be checked", "zablokowane: nie udało się sprawdzić"),
+    "unknown effect": t("blocked: unknown effect", "zablokowane: nieznany skutek"),
+    window: t("needs a maintenance window", "wymaga okna serwisowego"),
+    approval: t("needs approval", "wymaga zgody"),
+  };
+
+  // Saved, applied and working are three separate facts.
+  function outcome(f) {
+    const at = (time) => new Date(time).toLocaleString(document.documentElement.lang, { dateStyle: "short", timeStyle: "short" });
+    const states = {
+      in_place: t("Matches the branch", "Zgodne z gałęzią"),
+      pending: t("Not finished yet", "Jeszcze nieskończone"),
+      waiting: t("Waits", "Czeka"),
+      blocked: t("Blocked", "Wstrzymane"),
+      failed: t("Failed", "Nie udało się"),
+      unknown: t("Result unknown, check the machine", "Wynik nieznany, sprawdź maszynę"),
+    };
+    const health = {
+      ok: t("Works", "Działa"),
+      failing: t("Problem", "Problem"),
+      unknown: t("Not confirmed", "Niepotwierdzone"),
+    };
+    const names = { caddy: "Caddy", disk_health: t("Disk health", "Stan dysków") };
+    const reason = (text) => {
+      const cut = text.lastIndexOf(": ");
+      const known = decision[text.slice(cut < 0 ? 0 : cut + 2)];
+      return known ? (cut < 0 ? known : `${text.slice(0, cut)} · ${known}`) : text;
+    };
+    const details = (items) => items?.length ? [el("ul", "edit-list", ...items.map((text) => el("li", "", text)))] : [];
+    const head = el("p", "muted-note", f.revision === view.revision
+      ? t(`Read the latest commit. Last checked ${at(f.checked_at)}.`, `Maszyna zna najnowszy zapis. Ostatnio sprawdzona ${at(f.checked_at)}.`)
+      : f.revision ? t(`Has not read ${view.revision.slice(0, 7)} yet. Last checked ${at(f.checked_at)} at ${f.revision.slice(0, 7)}.`, `Maszyna nie odczytała jeszcze ${view.revision.slice(0, 7)}. Ostatnio sprawdzona ${at(f.checked_at)} przy ${f.revision.slice(0, 7)}.`)
+        : t("Has not read the branch yet.", "Maszyna nie odczytała jeszcze gałęzi."));
+    return [
+      el("h3", "subsection-heading", f.machine ? t(`Applied on ${f.machine}`, `Wykonanie na ${f.machine}`) : t("Applied", "Wykonanie")), head,
+      ...(f.problem ? [el("p", "field-error", f.problem)] : []),
+      ...(f.roles || []).flatMap((r) => [
+        el("p", "", el("strong", "", names[r.role] || r.role),
+          ` · ${states[r.state] || r.state}${t(" since ", " od ")}${at(r.since)}`,
+          r.attempt ? el("span", "muted-note", t(` · last attempt ${at(r.attempted_at)}`, ` · ostatnia próba ${at(r.attempted_at)}`)) : ""),
+        ...details((r.reasons || []).map(reason)),
+        ...(r.health ? [el("p", "", t("Health", "Kondycja"), ` · ${health[r.health] || r.health}`), ...details(r.problems)] : []),
+      ]),
+    ];
+  }
+
   function effects(p) {
     const items = p.effects.map((e) => ({
       listener: !e.from ? t(`Opens ${e.name} and sends requests to ${e.to}`, `Otwiera ${e.name} i przekazuje żądania do ${e.to}`)
@@ -211,21 +267,14 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
     if (p.effects.some((e) => e.risk !== "routine")) out.push(el("p", "", t("This can disrupt services on the machine.", "To może zakłócić działanie usług na maszynie.")));
     if (!p.live) out.push(el("p", "muted-note", t("Based on the declaration alone. Khnum runs on another machine and did not read this one.", "Na podstawie samej deklaracji. Khnum działa na innej maszynie i nie odczytał stanu tej.")));
     else {
-      const decision = {
-        create: t("will be created", "powstanie"),
-        update: t("will be changed", "zmieni się"),
-        drift: t("blocked: changed outside Khnum", "zablokowane: zmienione poza Khnumem"),
-        adoption_required: t("blocked: already exists and was not taken over", "zablokowane: już istnieje i nie zostało przejęte"),
-        adoption_mismatch: t("blocked: changed since the takeover was agreed", "zablokowane: zmieniło się od zgody na przejęcie"),
-        owner_unknown: t("blocked: belongs to another role", "zablokowane: należy do innej roli"),
-        unknown: t("blocked: could not be checked", "zablokowane: nie udało się sprawdzić"),
-      };
       const open = p.live.filter((x) => x.decision !== "unchanged");
       out.push(el("h3", "subsection-heading", t("Compared with this machine now", "W porównaniu z obecnym stanem maszyny")),
         open.length ? el("ul", "edit-list", ...open.map((x) => el("li", "", el("strong", "", x.target), ` · ${decision[x.decision] || x.decision}`)))
           : el("p", "", t("The machine already matches.", "Maszyna już jest zgodna.")));
     }
-    out.push(el("p", "muted-note", t("Saving changes only the file in Git.", "Zapis zmienia tylko plik w Git.")));
+    out.push(el("p", "muted-note", view.followed?.machine === p.machine
+      ? t("After a save to the branch the machine applies routine changes by itself. Others wait.", "Po zapisie na gałęzi maszyna sama zastosuje zwykłe zmiany. Inne poczekają.")
+      : t("Saving changes only the file in Git.", "Zapis zmienia tylko plik w Git.")));
     return out;
   }
 
@@ -267,6 +316,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
       merged: t("Merged", "Scalono"),
       unknown: t("Unknown review result", "Nieznany wynik sprawdzenia"),
     };
+    followed.replaceChildren(...(view.followed ? outcome(view.followed) : []));
     pulls.replaceChildren();
     if (view.pulls?.length) pulls.append(el("h3", "subsection-heading", t("Recent pull requests", "Ostatnie prośby o scalenie")),
       el("ul", "edit-list", ...view.pulls.map((p) => el("li", "", el("strong", "", states[p.review]),
@@ -298,6 +348,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
       view = null;
       loadedAt = 0;
       forms = new Map();
+      followed.replaceChildren();
       pulls.replaceChildren();
       list.replaceChildren();
       source.textContent = "";

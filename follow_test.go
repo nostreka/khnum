@@ -1,0 +1,209 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type followLab struct {
+	*testing.T
+	follower
+	file    string
+	policy  hostPolicy
+	planned func()             // runs between planning and the write
+	check   func(string) error // of the file before the write
+}
+
+// A real repository and journal around a file that the test user can own.
+func newFollowLab(t *testing.T) *followLab {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("needs git")
+	}
+	s, next := lab(t)
+	l := &followLab{T: t, policy: hostPolicy{Machine: "lab"}}
+	l.state, l.file = s, next("x", "").Target
+	l.spec = DeclarationSpec{Repository: filepath.Join(t.TempDir(), "repo.git"), Branch: "main", Path: "machines.yaml"}
+	l.git("init", "-q", "--bare", "-b", "main", l.spec.Repository)
+	l.plan = func(text string) (machinePlan, hostPolicy, error) {
+		roles, err := readDeclaration(strings.NewReader(text), builtInResources)
+		if err != nil {
+			return machinePlan{}, hostPolicy{}, err
+		}
+		r := roles[0]
+		r.resources = []roleResource{{"file", l.file}}
+		p := machinePlan{Machine: "lab", Installation: "one", roles: []declaredRole{r}}
+		if path := s.currentBasis(); path != "" {
+			p.basis, err = readBasis(path, "lab")
+			must(t, err)
+		}
+		a := next("x", r.content)
+		p.files = map[string]plannedFile{l.file: {content: r.content, mode: 0o644, check: l.check}}
+		p.compare(r, l.file, a.Before, a.Desired, "affect no service", "routine")
+		p.observe(r, l.file, a.Before, a.Desired)
+		if l.planned != nil {
+			l.planned()
+		}
+		return p, l.policy, nil
+	}
+	return l
+}
+
+func (l *followLab) git(args ...string) string {
+	l.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Ann", "GIT_AUTHOR_EMAIL=ann@example.org", "GIT_COMMITTER_NAME=Ann", "GIT_COMMITTER_EMAIL=ann@example.org")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		l.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (l *followLab) push(content, comment string) string {
+	l.Helper()
+	work := l.TempDir()
+	l.git("clone", "-q", l.spec.Repository, work)
+	text := fmt.Sprintf("# %s\nversion: 1\nmachines: {lab: {roles: {test_file: {content: %s}}}}\n", comment, content)
+	must(l.T, os.WriteFile(filepath.Join(work, "machines.yaml"), []byte(text), 0o600))
+	l.git("-C", work, "add", ".")
+	l.git("-C", work, "commit", "-q", "-m", comment)
+	l.git("-C", work, "push", "-q", "origin", "HEAD:main")
+	return l.git("-C", work, "rev-parse", "HEAD")
+}
+
+func (l *followLab) follow(state, content string, attempts int) followedRole {
+	l.Helper()
+	must(l.T, l.follower.run(l.Context()))
+	return l.expect(state, content, attempts)
+}
+
+func (l *followLab) expect(state, content string, attempts int) followedRole {
+	l.Helper()
+	saved, err := readFollow(l.state.dir)
+	must(l.T, err)
+	all, err := l.state.attempts()
+	must(l.T, err)
+	data, _ := os.ReadFile(l.file)
+	if len(saved.Roles) != 1 || saved.Roles[0].State != state || string(data) != content || len(all) != attempts {
+		l.Fatalf("want %s %q after %d attempts, got %q after %d: %+v", state, content, attempts, data, len(all), saved)
+	}
+	return saved.Roles[0]
+}
+
+func TestFollowAppliesTheLatestCommitOnce(t *testing.T) {
+	l := newFollowLab(t)
+	first := l.push("one", "first")
+	l.follow("in_place", "one", 1)
+	before := inode(l.file)
+	l.follow("in_place", "one", 1)
+	if inode(l.file) != before {
+		t.Fatal("a repeated event wrote again")
+	}
+	// Nobody reported these two, and a third arrives after planning.
+	l.push("two", "missed")
+	l.push("three", "missed")
+	l.planned = func() {
+		l.planned = nil
+		l.push("four", "late")
+	}
+	role := l.follow("in_place", "four", 2)
+	a, err := readAttempt(l.state.dir, role.Attempt)
+	must(t, err)
+	if tip := l.git("--git-dir="+l.spec.Repository, "rev-parse", "main"); a.Revision != tip || l.status.Revision != tip || role.Effect != "written" {
+		t.Fatal(a, l.status)
+	}
+	// A restored or rewritten repository must not take the machine back.
+	l.git("--git-dir="+l.spec.Repository, "update-ref", "refs/heads/main", first)
+	if err := l.follower.run(t.Context()); err == nil || l.status.Problem == "" {
+		t.Fatal("followed an older commit")
+	}
+	l.expect("in_place", "four", 2)
+}
+
+func TestFollowKeepsLocalEdits(t *testing.T) {
+	l := newFollowLab(t)
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+	edit := func(content string) { must(t, os.WriteFile(l.file, []byte(content), 0o644)) }
+
+	l.push("two", "second")
+	l.planned = func() {
+		l.planned = nil
+		edit("hotfix")
+	}
+	if role := l.follow("blocked", "hotfix", 2); role.Effect != "not_written" || role.Reasons[0] != l.file+": drift" {
+		t.Fatalf("%+v", role)
+	}
+	l.push("three", "third")
+	l.follow("blocked", "hotfix", 2)
+	edit("one")
+	l.follow("in_place", "three", 3)
+}
+
+func TestFollowWaitsWithOneQuestion(t *testing.T) {
+	l := newFollowLab(t)
+	l.policy.RequireWindow = true
+	l.push("one", "first")
+	asked := l.follow("waiting", "", 0)
+	time.Sleep(2 * time.Millisecond)
+	revision := l.push("one", "only a comment")
+	again := l.follow("waiting", "", 0)
+	if again.Scope != asked.Scope || !again.Since.Equal(asked.Since) || l.status.Revision != revision {
+		t.Fatalf("%+v\n%+v", asked, again)
+	}
+	l.push("two", "another effect")
+	if other := l.follow("waiting", "", 0); other.Scope == asked.Scope || other.Since.Equal(asked.Since) {
+		t.Fatalf("%+v", other)
+	}
+}
+
+func TestFollowAfterAnInterruptedAttempt(t *testing.T) {
+	l := newFollowLab(t)
+	l.push("one", "first")
+	l.follow("in_place", "one", 1)
+	interrupted := func(id string) attempt {
+		a := attempt{ID: id, Machine: "lab", Installation: "one", Role: "test_file", Target: l.file, Before: liveFile(l.file), Left: []string{l.file}}
+		a.Desired = strings.Replace(a.Before, digest("one"), digest("two"), 1)
+		must(t, l.state.begin(&a))
+		return a
+	}
+	// Nothing was written, so the change can go on.
+	interrupted("killed-before")
+	l.push("two", "second")
+	l.follow("in_place", "two", 3)
+
+	// Somebody replaced the file while the result was open.
+	a := interrupted("killed-after")
+	interruptBeforeInstall(t, l.state, &a)
+	must(t, os.WriteFile(l.file, []byte("other"), 0o644))
+	l.push("three", "third")
+	l.follow("unknown", "other", 4)
+	// Going back to the known value does not explain what happened.
+	must(t, os.WriteFile(l.file, []byte("two"), 0o644))
+	l.follow("unknown", "two", 4)
+	by := attempt{ID: "by-hand", Machine: "lab", Installation: "one", Role: "test_file", Target: l.file}
+	must(t, l.state.begin(&by))
+	must(t, l.state.finish(&by, errors.New("looked into it")))
+	l.follow("in_place", "three", 6)
+}
+
+func TestFollowStopsRepeatingAFailure(t *testing.T) {
+	l := newFollowLab(t)
+	l.check = func(string) error { return errors.New("rejected") }
+	l.push("one", "first")
+	for run := 1; run <= followTries+2; run++ {
+		if role := l.follow("failed", "", min(run, followTries)); role.Reasons[0] != "rejected" {
+			t.Fatalf("%+v", role)
+		}
+	}
+	l.check = nil
+	l.follow("failed", "", followTries)
+	l.push("one", "try again")
+	l.follow("in_place", "one", followTries+1)
+}

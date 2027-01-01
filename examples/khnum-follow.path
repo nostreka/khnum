@@ -1,0 +1,8 @@
+[Unit]
+Description=Notice a change of the accepted branch
+
+[Path]
+PathChanged=/srv/git/machines.git/refs/heads/main
+
+[Install]
+WantedBy=paths.target

@@ -45,7 +45,7 @@ jobs:
             -ldflags "-s -w" \
             -o "$stage/examples/khnum-probe" ./examples/probe
           cp LICENSE README.md "$stage/"
-          cp examples/*.json "$stage/examples/"
+          cp examples/*.json examples/khnum-follow.* "$stage/examples/"
           "$stage/khnum" version
           tar czf "khnum-${{ matrix.platform }}.tar.gz" -C "$stage" khnum LICENSE README.md examples
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -77,7 +77,7 @@ jobs:
             -ldflags "-s -w" \
             -o "$stage/examples/khnum-probe" ./examples/probe
           cp LICENSE README.md "$stage/"
-          cp examples/*.json "$stage/examples/"
+          cp examples/*.json examples/khnum-follow.* "$stage/examples/"
           tar czf khnum-linux-arm64.tar.gz -C "$stage" khnum LICENSE README.md examples
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:

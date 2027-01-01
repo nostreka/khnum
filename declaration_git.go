@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -31,6 +32,8 @@ type DeclarationSpec struct {
 	Path       string `json:"path"`
 	// Basis is the list of last verified values, as in khnum plan --basis.
 	Basis string `json:"basis,omitempty"`
+
+	owner *syscall.Credential
 }
 
 var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -53,7 +56,13 @@ func (s *DeclarationSpec) ref() string { return "refs/heads/" + s.Branch }
 
 func (s *DeclarationSpec) git(ctx context.Context, env []string, input string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + s.Repository}, args...)...)
-	cmd.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"), env...)
+	// A replace ref would change what an accepted commit says.
+	cmd.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"), env...)
+	if s.owner != nil {
+		cmd.Dir = s.Repository
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: s.owner}
+	}
 	cmd.Stdin = strings.NewReader(input)
 	var msg bytes.Buffer
 	cmd.Stderr = &msg
@@ -64,18 +73,36 @@ func (s *DeclarationSpec) git(ctx context.Context, env []string, input string, a
 	return string(out), nil
 }
 
+// The configuration of a repository can name programs to run. Root reads one
+// that belongs to somebody else with the rights of that person.
+func (s *DeclarationSpec) readAsOwner() error {
+	info, err := os.Stat(s.Repository)
+	if err != nil {
+		return err
+	}
+	if stat := info.Sys().(*syscall.Stat_t); os.Geteuid() == 0 && stat.Uid != 0 {
+		s.owner = &syscall.Credential{Uid: stat.Uid, Gid: stat.Gid}
+	}
+	return nil
+}
+
 func (s *DeclarationSpec) tip(ctx context.Context) (string, error) {
 	out, err := s.git(ctx, nil, "", "rev-parse", "--verify", s.ref()+"^{commit}")
 	return strings.TrimSpace(out), err
 }
 
-func (s *DeclarationSpec) read(ctx context.Context, commit string) (*editableDeclaration, error) {
+func (s *DeclarationSpec) text(ctx context.Context, commit string) (string, error) {
 	text, err := s.git(ctx, nil, "", "cat-file", "blob", commit+":"+s.Path)
+	if err == nil && len(text) > maxDeclaration {
+		err = fmt.Errorf("%s exceeds 1 MiB", s.Path)
+	}
+	return text, err
+}
+
+func (s *DeclarationSpec) read(ctx context.Context, commit string) (*editableDeclaration, error) {
+	text, err := s.text(ctx, commit)
 	if err != nil {
 		return nil, err
-	}
-	if len(text) > maxDeclaration {
-		return nil, fmt.Errorf("%s exceeds 1 MiB", s.Path)
 	}
 	d, err := readEditable(text)
 	if err != nil {
@@ -231,6 +258,8 @@ type declarationView struct {
 	Machines  []machineParams   `json:"machines"`
 	Unknown   []string          `json:"unknown"`
 	CanEdit   bool              `json:"can_edit"`
+	// Followed is what khnum follow did with the branch on this machine.
+	Followed *followStatus `json:"followed,omitempty"`
 }
 
 type declarationPreview struct {
@@ -288,7 +317,24 @@ func (s *Server) handleDeclaration(w http.ResponseWriter, r *http.Request) {
 		declarationError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, declarationView{Revision: tip, Branch: spec.Branch, Path: spec.Path, Text: d.text, Machines: d.machines, Unknown: d.unknown, CanEdit: principal.CanEdit, CanCommit: principal.CanEdit && principal.CanCommit, Pulls: pulls})
+	writeJSON(w, http.StatusOK, declarationView{Revision: tip, Branch: spec.Branch, Path: spec.Path, Text: d.text, Machines: d.machines, Unknown: d.unknown, CanEdit: principal.CanEdit, CanCommit: principal.CanEdit && principal.CanCommit, Pulls: pulls, Followed: spec.followed(stateDir)})
+}
+
+// followed is nil unless khnum follow runs here for the same declaration.
+func (s *DeclarationSpec) followed(dir string) *followStatus {
+	status, err := readFollow(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		log.Printf("khnum: declaration: %v", err)
+		return &followStatus{Branch: s.Branch, Path: s.Path, Problem: "cannot read what this machine applied, see the log of Khnum"}
+	}
+	if !status.follows(s) {
+		return nil
+	}
+	status.Repository = ""
+	return &status
 }
 
 // declarationError shows faults in the file and keeps those of the server in its log.

@@ -39,6 +39,7 @@ type attempt struct {
 	Effect       string    `json:"effect,omitempty"` // written, not_written, partial or unknown
 	Reason       string    `json:"reason,omitempty"`
 	Actor        string    `json:"actor,omitempty"`
+	Revision     string    `json:"revision,omitempty"` // commit that asked for the change
 	Machine      string    `json:"machine,omitempty"`
 	Installation string    `json:"installation,omitempty"`
 	Role         string    `json:"role,omitempty"`
@@ -104,6 +105,14 @@ func journalPath(dir, id string) string { return filepath.Join(dir, "attempts", 
 
 func (s *targetState) basisPath() string { return filepath.Join(s.dir, "basis.yaml") }
 
+// Empty before the first successful change.
+func (s *targetState) currentBasis() string {
+	if _, err := os.Lstat(s.basisPath()); errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	return s.basisPath()
+}
+
 // A crash can tear the last record. Its step had not begun, because each
 // record reaches the disk first, so the previous record still holds.
 func readAttempt(dir, id string) (attempt, error) {
@@ -146,22 +155,28 @@ func (s *targetState) record(a *attempt, state string, flags int) error {
 // Creating the journal claims the ID, so a repeated delivery cannot run twice.
 func (s *targetState) begin(a *attempt) error { return s.record(a, "started", os.O_CREATE|os.O_EXCL) }
 
-func (s *targetState) unfinished() (string, error) {
+func (s *targetState) attempts() ([]attempt, error) {
 	paths, err := filepath.Glob(filepath.Join(s.dir, "attempts", "*.jsonl"))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	var result []attempt
 	for _, path := range paths {
-		name := filepath.Base(path)
-		a, err := readAttempt(s.dir, name[:len(name)-len(".jsonl")])
+		a, err := readAttempt(s.dir, strings.TrimSuffix(filepath.Base(path), ".jsonl"))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if a.State != "finished" {
-			return a.ID, nil
-		}
+		result = append(result, a)
 	}
-	return "", nil
+	return result, nil
+}
+
+func (s *targetState) unfinished() (string, error) {
+	attempts, err := s.attempts()
+	if i := slices.IndexFunc(attempts, func(a attempt) bool { return a.State != "finished" }); i >= 0 {
+		return attempts[i].ID, nil
+	}
+	return "", err
 }
 
 func syncDir(path string) error {
@@ -442,18 +457,22 @@ func (s *targetState) conclude(a *attempt, effect string) error {
 	a.Effect = effect
 	if effect == "written" {
 		var p machinePlan
-		switch a.Role {
-		case "disk_health":
-			p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
-		case "caddy":
-			// A route can lead to the disk probe, which runs as root.
-			_, err := os.Lstat(diskProbePath)
-			p.routes(a.Listen, errors.Is(err, os.ErrNotExist) || safeProbe(diskProbePath))
-			p.closed(a.Closed, 5*time.Second)
-		}
+		p.askService(a.Role, a.Listen)
+		p.closed(a.Closed, 5*time.Second)
 		a.Checks, a.Problems = p.Evidence, append(p.Problems, p.Missing...)
 	}
 	return s.record(a, "finished", 0)
+}
+
+func (p *machinePlan) askService(role string, listen []netip.AddrPort) {
+	switch role {
+	case "disk_health":
+		p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
+	case "caddy":
+		// A route can lead to the disk probe, which runs as root.
+		_, err := os.Lstat(diskProbePath)
+		p.routes(listen, errors.Is(err, os.ErrNotExist) || safeProbe(diskProbePath))
+	}
 }
 
 func (s *targetState) advanceBasis(a *attempt, live string) error {
@@ -498,8 +517,12 @@ func inspectAttempt(dir, id string) (attempt, error) {
 	if err != nil || a.State == "finished" {
 		return a, err
 	}
-	err = s.finish(&a, errors.New("process ended before recording the result"))
+	err = s.recover(&a)
 	return a, err
+}
+
+func (s *targetState) recover(a *attempt) error {
+	return s.finish(a, errors.New("process ended before recording the result"))
 }
 
 // Recompute the accepted scope under the lock. The operator can waive the
@@ -617,11 +640,7 @@ func runApply(args []string, out, stderr io.Writer) int {
 	} else if id != "" {
 		return refuse(fmt.Errorf("attempt %s has no established result, run khnum attempt %s", id, id))
 	}
-	basisPath := s.basisPath()
-	if _, err := os.Lstat(basisPath); errors.Is(err, os.ErrNotExist) {
-		basisPath = ""
-	}
-	p, policy, err := localPlan(flags.Arg(0), basisPath, policyPath, "")
+	p, policy, err := localPlan(flags.Arg(0), s.currentBasis(), policyPath, "")
 	if err != nil {
 		return refuse(err)
 	}
