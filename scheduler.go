@@ -102,6 +102,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 			pollDeployments(ctx, s.cfg.Deployments, s.store, s.logger)
 		}()
 	}
+	if s.cfg.Operations != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pollOperations(ctx, s.cfg.Operations, s.store, s.logger)
+		}()
+	}
 	wg.Wait()
 }
 

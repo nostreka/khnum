@@ -604,6 +604,59 @@ checks:
 - `names` maps `deployment/unit`, `deployment` and `target` values to what
   people call them.
 
+## See operations and what they reach
+
+`operations` polls one JSON catalog of administrative operations. **Machines →
+Operations** shows what each one reaches, which steps are allowed and the last
+recorded run of every step. Khnum starts none of them.
+
+```json
+"operations": {
+  "url": "https://runner.example.org/operations",
+  "token_file": "/run/khnum/operations-reader",
+  "run_url": "https://runner.example.org/run",
+  "timeout": "10s",
+  "interval": "5m"
+}
+```
+
+```json
+{
+  "catalog_at": "2030-01-10T12:00:00Z", "revision": "5f0c…",
+  "operations": [
+    {
+      "name": "disk-probe", "summary": "Install the disk probe", "target": "disk_nodes",
+      "hosts": ["app-01", "app-02"], "risk": "low", "executor": "ansible", "sources": ["probe.yml"],
+      "steps": [
+        { "mode": "check", "inputs": [] },
+        { "mode": "apply", "blocked": "Uses local credentials", "reason": "local_credentials" },
+        { "mode": "verify", "inputs": [] }
+      ]
+    }
+  ],
+  "procedures": [],
+  "latest_runs": [
+    { "name": "disk-probe", "mode": "apply", "status": "succeeded", "hosts": ["app-01"],
+      "started": "2030-01-09T11:00:00Z", "finished": "2030-01-09T11:01:00Z" }
+  ]
+}
+```
+
+- `check` looks at a change before it is made, `apply` makes it and `verify`
+  reads whether the result works. Each has its own history, so an installed
+  probe never counts as a checked one.
+- `hosts` names every machine that one run covers. Without it Khnum shows
+  `target` as it is. A host input with `hosts` takes one of them for each run.
+- An allowed step links to `run_url` with the parameters `select` and `mode`.
+  A step with `blocked` has no link and shows why. `procedures` are done by
+  hand or in a terminal, so each of their steps must be blocked.
+- `latest_runs` holds the newest run per operation and mode. A run that names
+  only a `playbook` belongs to the operations with it in `sources`. Khnum says
+  so when there are several. Without a run Khnum says that none was recorded.
+- As soon as the catalog cannot be read, is invalid or is older than three
+  intervals, Khnum keeps the last one and removes every link.
+- `GET /api/operations` returns the same view to a signed-in reader.
+
 ## Measure disk space
 
 `khnum disk` measures the mounts named in a file on Linux or macOS. It needs
@@ -787,7 +840,7 @@ under `resources` only to add something to it:
   must be known, and parents cannot form a loop. It only describes placement.
   To group problems as well, add the host to `depends_on`.
 - `pinned` marks a machine or service as pinned by default.
-- `target` on a machine is its name in the `backups` and `deployments` lists,
+- `target` on a machine is its name in the `backups`, `deployments` and `operations` lists,
   such as `"target": "app-01"`. One name belongs to one machine.
 - `GET /api/overview` returns `parent` and `pinned` with each resource in every
   scope. Deployed units and services with backups carry the ID of their service

@@ -22,7 +22,7 @@ type ResourceSpec struct {
 	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
 	UpdateHost   string       `json:"update_host,omitempty"`
 	Deployment   string       `json:"deployment,omitempty"` // "deployment/unit" that runs the service
-	Target       string       `json:"target,omitempty"`     // the machine's name in the backups and deployments lists
+	Target       string       `json:"target,omitempty"`     // the machine's name in the backups, deployments and operations lists
 	Parent       string       `json:"parent,omitempty"`     // machine that hosts this virtual machine
 	Pinned       bool         `json:"pinned,omitempty"`     // pinned in the panel by default
 }
@@ -198,8 +198,8 @@ func (c *PanelConfig) buildResources() error {
 			c.deployedAs[unit] = id
 		}
 		if target := spec.Target; target != "" {
-			if c.Deployments == nil && c.Backups == nil || spec.Service != "" || c.targetHosts[target] != "" {
-				return fmt.Errorf("resource[%d]: target needs a machine, a deployments or backups list and a name no other machine uses", i)
+			if c.Deployments == nil && c.Backups == nil && c.Operations == nil || spec.Service != "" || c.targetHosts[target] != "" {
+				return fmt.Errorf("resource[%d]: target needs a machine, a deployments, backups or operations list and a name no other machine uses", i)
 			}
 			c.targetHosts[target] = id
 		}

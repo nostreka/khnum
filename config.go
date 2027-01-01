@@ -43,6 +43,7 @@ type PanelConfig struct {
 	Updates     *FeedSpec         `json:"updates,omitempty"`
 	Backups     *BackupsSpec      `json:"backups,omitempty"`
 	Deployments *DeploymentsSpec  `json:"deployments,omitempty"`
+	Operations  *OperationsSpec   `json:"operations,omitempty"`
 	Filesystems []FilesystemsSpec `json:"filesystems,omitempty"`
 	Runners     []RunnerSpec      `json:"runners,omitempty"`
 	// MetricsTokenFile holds a token for programs that only read machine metrics.
@@ -216,6 +217,11 @@ func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 	if cfg.Deployments != nil {
 		if err := cfg.Deployments.validate(); err != nil {
 			return nil, fmt.Errorf("deployments: %w", err)
+		}
+	}
+	if cfg.Operations != nil {
+		if err := cfg.Operations.validate(); err != nil {
+			return nil, fmt.Errorf("operations: %w", err)
 		}
 	}
 
