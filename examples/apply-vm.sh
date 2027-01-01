@@ -78,6 +78,19 @@ crash() {
     return 1
 }
 
+echo '== killed before creating the file, then somebody else creates the same one'
+declare_content first
+plan
+stall foreign linkat delay_enter
+crash
+test ! -e "$file"
+echo first >"$file"
+status foreign '"effect":"unknown"'
+test ! -e /var/lib/khnum/basis.yaml
+khnum plan desired.yaml >plan.json
+grep -q '"decision":"adoption_required"' plan.json
+rm "$file"
+
 echo '== the panel works over SSH, its connection drops, the CLI cannot write beside it'
 declare_content first
 plan

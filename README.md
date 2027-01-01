@@ -229,9 +229,9 @@ only after reading the written file back. To adopt an existing file, add its
 | `state` | `effect` | Meaning |
 | --- | --- | --- |
 | `running` | | The process is still working |
-| `finished` | `written` | The file was read back with the desired content, owner and mode |
+| `finished` | `written` | The file Khnum prepared is in place with the desired content, owner and mode |
 | `finished` | `not_written` | The write never began, or the file still has its earlier value |
-| `finished` | `unknown` | The file matches neither value. Inspect it before planning again |
+| `finished` | `unknown` | The file has another value, or somebody else may have put the same content there. Inspect it before planning again |
 | `not_found` | | No write began under this ID. A delayed request may still arrive |
 
 If the process is gone, `khnum attempt` reads the file and records the effect.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Closing the state without finishing releases the lock like a killed process.
@@ -79,6 +80,72 @@ func TestTargetLock(t *testing.T) {
 	}
 }
 
+// Leave the journal and the prepared file as a process killed just before the
+// last step would.
+func interruptBeforeInstall(t *testing.T, s *targetState, a *attempt) {
+	t.Helper()
+	tmp := a.Target + ".khnum-new"
+	must(t, os.WriteFile(tmp, []byte("new"), 0o644))
+	a.Inode = inode(tmp)
+	must(t, s.record(a, "writing", 0))
+}
+
+func TestInterruptedCreateLeavesForeignFileUnowned(t *testing.T) {
+	for _, killed := range []bool{true, false} {
+		s, next := lab(t)
+		a := next("op", "new")
+		must(t, s.begin(&a))
+		interruptBeforeInstall(t, s, &a)
+		must(t, os.WriteFile(a.Target, []byte("new"), 0o644))
+		must(t, os.Chmod(a.Target, 0o644))
+		if liveFile(a.Target) != a.Desired {
+			t.Fatal("files differ")
+		}
+		want := "unknown"
+		if killed {
+			s.close()
+			got, err := inspectAttempt(s.dir, "op")
+			must(t, err)
+			a = got
+		} else {
+			want = "not_written"
+			must(t, s.finish(&a, os.Link(a.Target+".khnum-new", a.Target)))
+		}
+		if a.State != "finished" || a.Effect != want {
+			t.Fatal(a)
+		}
+		if _, err := os.Stat(s.basisPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("took over a foreign file", err)
+		}
+	}
+}
+
+// The lock passes from one attempt to the next while a query waits for it.
+func TestFinishedAttemptWhileAnotherRuns(t *testing.T) {
+	s, next := lab(t)
+	a := next("op-a", "one")
+	must(t, s.begin(&a))
+	type result struct {
+		a   attempt
+		err error
+	}
+	done := make(chan result)
+	go func() {
+		got, err := inspectAttempt(s.dir, "op-a")
+		done <- result{got, err}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	must(t, s.finish(&a, s.write(&a, "one")))
+	b := next("op-b", "two")
+	must(t, s.begin(&b))
+	if r := <-done; r.err != nil || r.a.State != "finished" || r.a.Effect != "written" {
+		t.Fatal(r)
+	}
+	if got, err := inspectAttempt(s.dir, "op-b"); err != nil || got.State != "running" {
+		t.Fatal(got, err)
+	}
+}
+
 func TestInterruptedAttempt(t *testing.T) {
 	for _, tc := range []struct {
 		name, effect string
@@ -97,6 +164,15 @@ func TestInterruptedAttempt(t *testing.T) {
 		{"edited after the file changed", "unknown", func(t *testing.T, s *targetState, a *attempt) {
 			must(t, s.write(a, "new"))
 			must(t, os.WriteFile(a.Target, []byte("edit"), 0o644))
+		}},
+		{"before the file changed, same content from elsewhere", "unknown", func(t *testing.T, s *targetState, a *attempt) {
+			interruptBeforeInstall(t, s, a)
+			must(t, os.Remove(a.Target))
+			must(t, os.WriteFile(a.Target, []byte("new"), 0o644))
+			must(t, os.Chmod(a.Target, 0o644))
+			if liveFile(a.Target) != a.Desired {
+				t.Fatal("files differ")
+			}
 		}},
 		{"torn record", "not_written", func(t *testing.T, s *targetState, a *attempt) {
 			f, err := os.OpenFile(journalPath(s.dir, a.ID), os.O_WRONLY|os.O_APPEND, 0)

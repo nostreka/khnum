@@ -42,6 +42,7 @@ type attempt struct {
 	Target       string    `json:"target,omitempty"`
 	Before       string    `json:"before,omitempty"`
 	Desired      string    `json:"desired,omitempty"`
+	Inode        uint64    `json:"inode,omitempty"` // of the prepared file, set when writing
 	At           time.Time `json:"at,omitzero"`
 }
 
@@ -158,8 +159,9 @@ func syncDir(path string) error {
 }
 
 // The last step replaces the whole file at once, or refuses an existing file
-// when create is set. The ready callback runs immediately before that step.
-func installFile(path string, data []byte, mode os.FileMode, create bool, ready func() error) error {
+// when create is set. The ready callback runs immediately before that step
+// with the inode that the installed file will keep.
+func installFile(path string, data []byte, mode os.FileMode, create bool, ready func(inode uint64) error) error {
 	tmp := path + ".khnum-new"
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -172,7 +174,7 @@ func installFile(path string, data []byte, mode os.FileMode, create bool, ready 
 	_, err = f.Write(data)
 	err = errors.Join(err, f.Chmod(mode), f.Sync(), f.Close())
 	if err == nil && ready != nil {
-		err = ready()
+		err = ready(inode(tmp))
 	}
 	if err != nil {
 		return err
@@ -195,11 +197,25 @@ func liveFile(path string) string {
 	return p.Observe[0].Live
 }
 
+// The prepared file and its target share a directory, so the inode is enough.
+// Device numbers can change when the machine restarts. Zero means no file.
+func inode(path string) uint64 {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Sys().(*syscall.Stat_t).Ino
+}
+
 func (s *targetState) write(a *attempt, content string) error {
-	return installFile(a.Target, []byte(content), 0o644, a.Before == "absent", func() error {
+	return installFile(a.Target, []byte(content), 0o644, a.Before == "absent", func(prepared uint64) error {
 		if liveFile(a.Target) != a.Before {
 			return errors.New("target changed after it was checked")
 		}
+		if prepared == 0 {
+			return errors.New("cannot identify the prepared file")
+		}
+		a.Inode = prepared
 		return s.record(a, "writing", 0)
 	})
 }
@@ -212,11 +228,13 @@ func (s *targetState) finish(a *attempt, cause error) error {
 	}
 	live := liveFile(a.Target)
 	switch {
-	case a.State != "writing":
+	case a.State != "writing", errors.Is(cause, os.ErrExist):
+		// Only the final link of a new file can report an existing target.
 		a.Effect = "not_written"
 	case live == "":
 		return fmt.Errorf("cannot read %s to establish the effect of attempt %s", a.Target, a.ID)
-	case live == a.Desired:
+	case live == a.Desired && a.Inode != 0 && inode(a.Target) == a.Inode:
+		// Equal content alone could be somebody else's file.
 		if err := s.advanceBasis(a, live); err != nil {
 			return err
 		}
@@ -254,8 +272,13 @@ func inspectAttempt(dir, id string) (attempt, error) {
 	}
 	s, err := lockTarget(dir)
 	if errors.Is(err, errTargetBusy) {
-		a.State = "running"
-		return a, nil
+		// The attempt may have finished and passed the lock to another one. While
+		// it is unfinished no other attempt can begin.
+		a, err = readAttempt(dir, id)
+		if err == nil && a.State != "finished" {
+			a.State = "running"
+		}
+		return a, err
 	}
 	if err != nil {
 		return a, err
