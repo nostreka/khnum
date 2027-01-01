@@ -88,10 +88,56 @@ machines:
   like `md0` and drive paths like `/dev/sda`, `/dev/vda` or `/dev/nvme0n1`.
 - Unknown fields, duplicate keys, repeated devices or listeners and YAML aliases
   are rejected.
-- Roles are trusted code built into Khnum. They claim the files and systemd units
+- Roles are trusted code built into Khnum. They claim the packages, files and systemd units
   they own on each machine. A declaration cannot supply commands or override files.
   If roles claim the same file or unit, validation reports both roles and their
   source locations before printing any results.
+
+### Preview local machine changes
+
+On a Debian or Ubuntu system with systemd, run `./khnum plan FILE` with a
+trusted declaration. The machine ID must match the local hostname exactly.
+The command uses the caller's permissions. It never installs packages, updates
+files or tells systemd or Caddy to change state.
+
+Read the JSON `changes` for actual and desired values, source locations,
+effects and risk. `evidence` lists observations, including package versions,
+systemd state, file owners, modes and SHA-256 digests. File contents and
+admin responses stay out of the report. An unreadable file goes into
+`missing_checks`. Only a confirmed absence calls for creation.
+
+- Caddy uses an HTTP site per route with an explicit bind and reverse proxy.
+  The planner compares `/etc/caddy/Caddyfile` and independently compares
+  `caddy adapt` of the declaration with the live JSON at `127.0.0.1:2019/config/`.
+  A disabled admin API leaves that check unresolved.
+- Disk health expects `smartmontools`, an executable at
+  `/usr/local/libexec/khnum-disk-health`, a JSON device list and a systemd
+  socket on `127.0.0.1:9000` with a per-connection service. A Caddy listener
+  cannot claim this address or a wildcard on that port on the same host.
+  The address is valid as an upstream. Since socket activation runs the probe
+  as root, the planner expects a regular file owned by root:root with mode
+  0755. If that check fails, it skips both direct and proxied HEAD requests,
+  including routes that may still use an older upstream.
+- HTTP checks send `HEAD /` to loopback listeners only, without redirects
+  or proxies. Use endpoints safe to probe. A non-2xx response appears under
+  `problems` independently of configuration changes. Other addresses and
+  failed requests leave missing checks.
+
+Exit 0 means no changes, missing checks or problems. Exit 1 means at least
+one of those lists is nonempty. Exit 2 indicates a usage or input error.
+
+To reproduce the integration check on Linux with KVM, QEMU, `genisoimage`
+and Go, supply a clean Ubuntu 24.04 amd64 cloud image (qcow2) and the official
+Caddy 2.11.4 amd64 package. From the source tree run
+
+```sh
+bash examples/plan-vm.sh noble-server-cloudimg-amd64.img caddy.deb
+```
+
+QEMU uses a disposable overlay and restricted networking. Inside the guest
+`nobody` runs the planner. The test compares package, file, process and
+live configuration snapshots across reads, including a stale upstream that
+still answers HTTP 200.
 
 ### Run the local health panel
 

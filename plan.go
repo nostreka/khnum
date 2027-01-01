@@ -1,0 +1,91 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+)
+
+type machinePlan struct {
+	Machine  string        `json:"machine"`
+	Evidence []observation `json:"evidence"`
+	Changes  []difference  `json:"changes"`
+	Missing  []string      `json:"missing_checks"`
+	Problems []string      `json:"problems"`
+}
+
+type observation struct {
+	Source string `json:"source"`
+	Value  string `json:"value"`
+}
+
+type difference struct {
+	Role     string `json:"role"`
+	Location string `json:"declaration"`
+	Resource string `json:"resource"`
+	Actual   string `json:"actual"`
+	Desired  string `json:"desired"`
+	Effect   string `json:"effect"`
+	Risk     string `json:"risk"`
+}
+
+func (p *machinePlan) compare(r declaredRole, resource, actual, desired, effect, risk string) {
+	if actual != desired {
+		p.Changes = append(p.Changes, difference{r.name, r.location, resource, actual, desired, effect, risk})
+	}
+}
+
+func runPlan(args []string, out, stderr io.Writer) int {
+	if len(args) != 1 || runtime.GOOS != "linux" {
+		fmt.Fprintln(stderr, "Usage: khnum plan FILE (local Linux host)")
+		return 2
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	defer f.Close()
+	roles, err := readDeclaration(f, builtInResources)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s:%v\n", args[0], err)
+		return 2
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	p := machinePlan{host, []observation{}, []difference{}, []string{}, []string{}}
+	// Even a proxy listed before disk_health can activate the root service.
+	allowProbes := true
+	for _, r := range roles {
+		if host == r.machine && r.name == "disk_health" {
+			r.location = args[0] + ":" + r.location
+			allowProbes = p.checkDiskProbe(r, diskProbePath)
+		}
+	}
+	found := false
+	for _, r := range roles {
+		if host != r.machine {
+			continue
+		}
+		found = true
+		r.location = args[0] + ":" + r.location
+		p.inspect(r, allowProbes)
+	}
+	if !found {
+		fmt.Fprintf(stderr, "no declaration for local host %q\n", host)
+		return 2
+	}
+	if err := json.NewEncoder(out).Encode(p); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if len(p.Changes)+len(p.Missing)+len(p.Problems) > 0 {
+		return 1
+	}
+	return 0
+}

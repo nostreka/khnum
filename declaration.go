@@ -17,13 +17,15 @@ type roleResource struct{ kind, name string }
 // the typed parameters below, never paths, templates or lifecycle commands.
 var builtInResources = map[string][]roleResource{
 	"disk_health": {
+		{"package", "smartmontools"},
+		{"file", diskProbePath},
 		{"file", "/etc/khnum/disk-health.json"},
 		{"file", "/etc/systemd/system/khnum-disk-health.socket"},
 		{"file", "/etc/systemd/system/khnum-disk-health@.service"},
 		{"unit", "khnum-disk-health.socket"},
 		{"unit", "khnum-disk-health@.service"},
 	},
-	"caddy": {{"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
+	"caddy": {{"package", "caddy"}, {"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
 }
 
 type declaredRole struct {
@@ -32,6 +34,9 @@ type declaredRole struct {
 	arrays, drives          []string
 	routes                  []proxyRoute
 }
+
+const diskListener = "127.0.0.1:9000"
+const diskProbePath = "/usr/local/libexec/khnum-disk-health"
 
 type proxyRoute struct{ listen, upstream netip.AddrPort }
 
@@ -135,6 +140,15 @@ func readDeclaration(r io.Reader, resources map[string][]roleResource) ([]declar
 			}
 			if err := role.parse(roles[key.Value]); err != nil {
 				return nil, fmt.Errorf("%w (machine %s, role %q)", err, host.Value, key.Value)
+			}
+			if disk := roles["disk_health"]; disk != nil {
+				reserved := netip.MustParseAddrPort(diskListener)
+				for _, route := range role.routes {
+					listen := route.listen
+					if listen == reserved || (listen.Port() == reserved.Port() && listen.Addr().IsUnspecified()) {
+						return nil, fmt.Errorf("%s: caddy on %s listens on %s, conflicting with disk_health %s at %s", role.location, role.machine, listen, diskListener, location(disk))
+					}
+				}
 			}
 			for _, id := range role.resources {
 				if prev, ok := owners[id]; ok {
