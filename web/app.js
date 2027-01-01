@@ -1347,7 +1347,7 @@
         if (run.mode === "apply") return ["ok", t("The executor reported success", "Wykonawca zgłosił powodzenie")];
         return ["ok", t("The check passed", "Kontrola przeszła") + (run.mode === "check" && run.changed ? t(` · differences: ${run.changed}`, ` · różnice: ${run.changed}`) : "")];
       case "failed":
-        if (run.mode === "apply") return ["problem", t("The change failed. Check the machine for partial changes.", "Zmiana się nie udała. Sprawdź, co zmieniło się na maszynie.")];
+        if (run.mode === "apply") return ["problem", t("The executor reported a failure. The change may still be running. Check the machine before trying again.", "Wykonawca zgłosił błąd. Zmiana może jeszcze trwać. Przed kolejną próbą sprawdź stan maszyny.")];
         return ["problem", t("The check failed or was interrupted. The reason is not known here.", "Kontrola nie przeszła albo została przerwana. Przyczyny stąd nie widać.")];
       case "rejected":
       case "refused":
@@ -2301,6 +2301,7 @@
     announceIfChanged(`${heading}: ${summary}`);
 
     const sig = JSON.stringify({
+      capabilities: data.capabilities,
       scope: data.scope,
       verdict: data.verdict,
       counts: data.counts,
