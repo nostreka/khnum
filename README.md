@@ -615,6 +615,7 @@ recorded run of every step. Khnum starts none of them.
   "url": "https://runner.example.org/operations",
   "token_file": "/run/khnum/operations-reader",
   "run_url": "https://runner.example.org/run",
+  "machines": { "app-01": "h1" },
   "timeout": "10s",
   "interval": "5m"
 }
@@ -646,7 +647,8 @@ recorded run of every step. Khnum starts none of them.
   reads whether the result works. Each has its own history, so an installed
   probe never counts as a checked one.
 - `hosts` names every machine that one run covers. Without it Khnum shows
-  `target` as it is. A host input with `hosts` takes one of them for each run.
+  `target` as it is. `machines` maps these names to machine IDs, apart from the
+  `target` names of other lists, which can mean another machine. A host input with `hosts` takes one of them for each run.
 - An allowed step links to `run_url` with the parameters `select` and `mode`.
   A step with `blocked` has no link and shows why. `procedures` are done by
   hand or in a terminal, so each of their steps must be blocked.
@@ -840,7 +842,7 @@ under `resources` only to add something to it:
   must be known, and parents cannot form a loop. It only describes placement.
   To group problems as well, add the host to `depends_on`.
 - `pinned` marks a machine or service as pinned by default.
-- `target` on a machine is its name in the `backups`, `deployments` and `operations` lists,
+- `target` on a machine is its name in the `backups` and `deployments` lists,
   such as `"target": "app-01"`. One name belongs to one machine.
 - `GET /api/overview` returns `parent` and `pinned` with each resource in every
   scope. Deployed units and services with backups carry the ID of their service

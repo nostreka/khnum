@@ -402,6 +402,9 @@ func parsePanelConfig(data []byte, lists ...*probeList) (*PanelConfig, error) {
 	if err := cfg.buildResources(); err != nil {
 		return nil, err
 	}
+	if err := cfg.linkOperations(); err != nil {
+		return nil, err
+	}
 	for _, c := range cfg.Checks {
 		cfg.checkIndex[c.ID] = c
 	}

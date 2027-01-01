@@ -14,8 +14,8 @@ import (
 const operationsConfig = `{
 	"scopes": [{"id": "main", "name": "Main", "checks": ["web"]}],
 	"checks": [{"id": "web", "host": "h1", "installation": "i", "check": "http", "url": "http://127.0.0.1:1/", "expect": "ok", "timeout": "1s", "interval": "1m", "valid_for": "3m"}],
-	"operations": {"url": "https://runner.example.org/operations", "run_url": "https://runner.example.org/run?tab=run", "timeout": "5s", "interval": "5m"},
-	"resources": [{"host": "h1", "name": "Server one", "target": "app-01"}]
+	"operations": {"url": "https://runner.example.org/operations", "run_url": "https://runner.example.org/run?tab=run", "timeout": "5s", "interval": "5m", "machines": {"app-01": "h1"}},
+	"resources": [{"host": "h1", "name": "Server one"}]
 }`
 
 const operationsDocument = `{"catalog_at": "2030-01-10T12:00:00Z", "revision": "abc", "operations": [
@@ -36,6 +36,9 @@ func TestOperationFactsStayApart(t *testing.T) {
 	cfg, err := ParsePanelConfig([]byte(operationsConfig))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := ParsePanelConfig([]byte(strings.Replace(operationsConfig, `"app-01": "h1"`, `"app-01": "missing"`, 1))); err == nil {
+		t.Error("an unknown machine was accepted")
 	}
 	store, err := OpenStore(filepath.Join(t.TempDir(), "khnum.db"))
 	if err != nil {

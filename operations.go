@@ -21,6 +21,9 @@ type OperationsSpec struct {
 	// RunURL is the page of the system that runs the operations. Khnum adds the
 	// operation and the step to it as the parameters select and mode.
 	RunURL string `json:"run_url,omitempty"`
+	// Machines maps a name in the catalog to the ID of a known machine. The
+	// catalog has its own names, so they are never guessed from other lists.
+	Machines map[string]string `json:"machines,omitempty"`
 }
 
 func (s *OperationsSpec) validate() error {
@@ -33,6 +36,19 @@ func (s *OperationsSpec) validate() error {
 	u, err := url.Parse(s.RunURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return fmt.Errorf("run_url must be an HTTP(S) URL without credentials")
+	}
+	return nil
+}
+
+// linkOperations checks the machine names once all machines are known.
+func (c *PanelConfig) linkOperations() error {
+	if c.Operations == nil {
+		return nil
+	}
+	for name, id := range c.Operations.Machines {
+		if r := c.resources[id]; r == nil || r.Service != "" {
+			return fmt.Errorf("operations: machine %q must name a known machine, got %q", name, id)
+		}
 	}
 	return nil
 }
@@ -166,7 +182,7 @@ type OperationResult struct {
 func (c *PanelConfig) operationHosts(names []string) []OperationHost {
 	hosts := make([]OperationHost, 0, len(names))
 	for _, name := range names {
-		host := OperationHost{Name: name, Resource: c.targetHosts[name]}
+		host := OperationHost{Name: name, Resource: c.Operations.Machines[name]}
 		if r := c.resources[host.Resource]; r != nil && r.Name != "" {
 			host.Name = r.Name
 		}
