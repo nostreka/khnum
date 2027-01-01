@@ -278,6 +278,45 @@ func TestDeclarationAPI(t *testing.T) {
 	call("editor", http.MethodPost, request(view.Revision, func(m *machineParams) { m.Disks = nil }), 400, nil)
 	call("editor", http.MethodPost, request(view.Revision, func(m *machineParams) { m.Caddy.Routes[0].Upstream = "127.0.0.1:1'\nx: y" }), 400, nil)
 
+	// A review request has its own ref. Drop the first reply and retry
+	// after a fresh server starts, even after a verdict has arrived.
+	proposal := `{"review":true,` + valid[1:]
+	agent := func(body string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/declaration", strings.NewReader(body))
+		server.editDeclaration(t.Context(), w, req, cfg.Declaration, Principal{Actor: "agent", CanEdit: true})
+		if w.Code != want {
+			t.Fatalf("got %d, want %d: %s", w.Code, want, w.Body)
+		}
+	}
+	agent(valid, 403)
+	agent(proposal, 200)
+	server, err = NewServer(cfg, store, "editor", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetReadOnlyToken("reader")
+	var reviewed declarationView
+	call("editor", "GET", "", 200, &reviewed)
+	if !reviewed.CanCommit || len(reviewed.Pulls) != 1 {
+		t.Fatalf("%+v", reviewed)
+	}
+	pr := reviewed.Pulls[0]
+	if pr.Base != view.Revision || pr.Actor != "agent" || pr.Review != "pending" || !strings.Contains(git("--git-dir="+repo, "show", pr.Revision+":machines.yaml"), "127.0.0.1:8090") {
+		t.Fatalf("%+v", pr)
+	}
+	// Make the candidate commit differ even on a fast test run.
+	t.Setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+	for _, state := range []string{"approved", "rejected"} {
+		git("--git-dir="+repo, "notes", "--ref=khnum-review", "add", "-f", "-m", state, pr.Revision)
+		agent(valid, 403)
+		agent(proposal, 200)
+		call("editor", "GET", "", 200, &reviewed)
+		if len(reviewed.Pulls) != 1 || reviewed.Pulls[0].Revision != pr.Revision || reviewed.Pulls[0].Review != state || reviewed.Revision != view.Revision || file() != strings.TrimSpace(editedYAML) {
+			t.Fatalf("%+v", reviewed)
+		}
+	}
 	var preview declarationPreview
 	call("editor", http.MethodPost, request("", port), 200, &preview)
 	if preview.Merged || !strings.Contains(preview.Diff, "+          - listen: '127.0.0.1:8090' # main") || len(preview.Effects) != 4 || preview.Live != nil {
@@ -302,7 +341,7 @@ func TestDeclarationAPI(t *testing.T) {
 		t.Fatalf("%+v", preview)
 	}
 	// The branch can still move after the last check, so the push decides.
-	if _, err := cfg.Declaration.commit(t.Context(), view.Revision, "lost", "ann", "late"); err != errBranchMoved {
+	if _, err := cfg.Declaration.commit(t.Context(), view.Revision, "lost", "ann", "late", false); err != errBranchMoved {
 		t.Fatal(err)
 	}
 	var saved struct{ Revision string }

@@ -174,6 +174,8 @@ func TestRemotePanel(t *testing.T) {
 	request("/api/declaration", "{}", cookie, origin, 403)
 	mode.Store("editor")
 	request("/api/declaration", "{}", cookie, origin, 400) // allowed, but incomplete
+	// Even an editor who knows the owner's preview revision cannot commit.
+	request("/api/declaration", `{"base":"`+strings.Repeat("a", 40)+`","save_on":"main"}`, cookie, origin, 403)
 	mode.Store("reader")
 	cfg.Declaration = nil
 	if !strings.Contains(request(overview, "", cookie, "", 200).Body.String(), `"can_recheck":false`) {

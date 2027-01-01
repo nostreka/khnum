@@ -9,10 +9,11 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
   const message = el("p", "recheck-feedback");
   message.setAttribute("role", "status");
   message.hidden = true;
+  const pulls = el("div");
   const list = el("div", "machines");
   const source = el("pre", "code");
   const file = el("details", "tech", el("summary", "", t("Whole file", "Cały plik")), source);
-  section.append(summary, message, list, file);
+  section.append(summary, message, pulls, list, file);
 
   let view = null;
   let loading = false;
@@ -106,11 +107,11 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
     else for (const node of form.querySelectorAll("input")) node.readOnly = true;
 
     const words = (field) => field.node.value.split(/[\s,]+/).filter(Boolean);
-    async function send(saveOn) {
+    async function send(saveOn, review) {
       const body = { base, machine: machine.machine };
       if (machine.caddy) body.caddy = { routes: rows.map((r) => ({ was: r.was || "", listen: r.listen.value, upstream: r.upstream.value })) };
       if (machine.disk_health) body.disk_health = { arrays: words(arrays), drives: words(drives) };
-      if (saveOn) body.save_on = saveOn;
+      if (saveOn) Object.assign(body, { save_on: saveOn, review });
       entry.busy = true;
       const controls = [...form.querySelectorAll("input, button")].filter((node) => !node.disabled);
       for (const node of controls) node.disabled = true;
@@ -140,21 +141,32 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
         result.replaceChildren(el("p", "muted-note", t("Nothing to save. Git already has these values.", "Nie ma czego zapisywać. W Git są już te wartości.")));
         return;
       }
-      const save = button(t(`Save to ${view.branch}`, `Zapisz na ${view.branch}`), "btn-primary", async () => {
-        const saved = await send(p.revision);
+      async function save(review) {
+        const saved = await send(p.revision, review);
         if (!saved) return;
         if (saved.body.moved) { show(true); return; }
-        if (!saved.ok) { result.replaceChildren(...failure(saved.body)); return; }
+        if (!saved.ok || !saved.body.revision) {
+          result.replaceChildren(el("p", "field-error", saved.body.error || unreachable()));
+          load(true);
+          return;
+        }
         entry.dirty = false;
         entry.stale = true;
+        const id = saved.body.revision.slice(0, 7);
+        say(review
+          ? t(`Pull request ${id} for ${view.branch}. The branch has not changed.`, `Prośba o scalenie ${id} z ${view.branch}. Gałąź się nie zmieniła.`)
+          : t(`Saved to ${view.branch} as ${id}. The machine has not changed.`, `Zapisano na ${view.branch} jako ${id}. Maszyna się nie zmieniła.`));
+        render();
         await load(true);
-        say(t(`Saved to ${view.branch} as ${saved.body.revision.slice(0, 7)}. The machine has not changed.`, `Zapisano na ${view.branch} jako ${saved.body.revision.slice(0, 7)}. Maszyna się nie zmieniła.`));
-      });
+      }
+      const actions = el("div", "edit-actions",
+        button(t("Send for review", "Wyślij do sprawdzenia"), "btn-primary", () => save(true)));
+      if (view.can_commit) actions.append(button(t(`Save to ${view.branch}`, `Zapisz na ${view.branch}`), "btn-secondary", () => save(false)));
       const note = moved ? t("Git changed after the preview, so nothing was saved yet. Check the changes again.", "Po podglądzie zmienił się Git, więc nic jeszcze nie zapisano. Sprawdź zmiany jeszcze raz.")
         : p.merged ? t("Git has newer changes. They stay, yours are added to them.", "W Git są nowsze zmiany. Zostają, a Twoje są do nich dołożone.") : "";
       result.replaceChildren(...(note ? [el("p", "", note)] : []),
         el("h3", "subsection-heading", t("Change in the file", "Zmiana w pliku")), diff(p.diff),
-        el("h3", "subsection-heading", t("What it means for the machine", "Skutki dla maszyny")), ...effects(p), el("div", "edit-actions", save));
+        el("h3", "subsection-heading", t("What it means for the machine", "Skutki dla maszyny")), ...effects(p), actions);
     }
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -248,6 +260,17 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
     summary.replaceChildren(`${view.path} · ${view.branch} · ${view.revision.slice(0, 7)}`);
     if (view.unknown.length) summary.append(el("br"), t("Not known to this version, so they stay as they are: ", "Tych wpisów ta wersja nie zna, więc zostają bez zmian: ") + view.unknown.join(", "));
     if (!view.can_edit) summary.append(el("br"), t("This session can only read.", "Ta sesja pozwala tylko czytać."));
+    const states = {
+      pending: t("Waiting for review", "Czeka na sprawdzenie"),
+      approved: t("Approved", "Zaakceptowano"),
+      rejected: t("Rejected", "Odrzucono"),
+      merged: t("Merged", "Scalono"),
+      unknown: t("Unknown review result", "Nieznany wynik sprawdzenia"),
+    };
+    pulls.replaceChildren();
+    if (view.pulls?.length) pulls.append(el("h3", "subsection-heading", t("Recent pull requests", "Ostatnie prośby o scalenie")),
+      el("ul", "edit-list", ...view.pulls.map((p) => el("li", "", el("strong", "", states[p.review]),
+        ` · ${p.subject} · ${p.actor} · ${p.base.slice(0, 7)} → ${p.revision.slice(0, 7)}`))));
     source.textContent = view.text;
     const next = new Map();
     for (const machine of view.machines) {
@@ -275,6 +298,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
       view = null;
       loadedAt = 0;
       forms = new Map();
+      pulls.replaceChildren();
       list.replaceChildren();
       source.textContent = "";
       summary.textContent = "";
