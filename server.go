@@ -33,6 +33,7 @@ type Principal struct {
 	Actor      string
 	CanRecheck bool
 	CanEdit    bool
+	CanCommit  bool
 }
 
 // Server serves the health panel and authenticated JSON API.
@@ -261,13 +262,13 @@ func (s *Server) authenticate(r *http.Request) (Principal, bool) {
 		rec, ok := s.sessions[c.Value]
 		s.mu.RUnlock()
 		if ok {
-			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck, CanEdit: rec.canRecheck}, true
+			return Principal{Actor: rec.actor, CanRecheck: rec.canRecheck, CanEdit: rec.canRecheck, CanCommit: rec.canRecheck}, true
 		}
 	}
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
 		if actor, canRecheck, ok := s.matchToken(strings.TrimPrefix(auth, "Bearer ")); ok {
-			return Principal{Actor: actor, CanRecheck: canRecheck, CanEdit: canRecheck}, true
+			return Principal{Actor: actor, CanRecheck: canRecheck, CanEdit: canRecheck, CanCommit: canRecheck}, true
 		}
 	}
 	return Principal{}, false

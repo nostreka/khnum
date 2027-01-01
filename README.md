@@ -274,8 +274,9 @@ addresses of Caddy routes and the lists of arrays and drives.
   declaration with the present state, like `khnum plan`, but sends no requests
   to the declared listeners. Set `basis` to the absolute path of a
   `--basis` file to use its last verified values.
-- **Save** commits to the branch through the hooks of the repository, with the
-  caller as the author. It changes no machine.
+- **Send for review** publishes a Git pull request. **Save to main** commits
+  directly to the configured branch. Both go through receive hooks, record
+  the caller as author and the preview revision as parent, and change no machine.
 - Only the edited values change in the file. Comments, formatting and entries
   this version does not know keep their bytes. If a value is written in a way
   that rules this out, such as with an anchor, Khnum asks you to edit it in Git.
@@ -288,9 +289,42 @@ addresses of Caddy routes and the lists of arrays and drives.
   or any other entry. `khnum validate` and `khnum plan` still reject
   files with unknown entries.
 
-Editing needs the local session token or the `edit` role. Everyone who can
-sign in can read the declaration, so keep secrets out of it. The API is
-`GET` and `POST /api/declaration`. A `POST` without `save_on` only previews.
+The local session token is an owner credential. Keep it out of automation.
+Remote editors need `edit` to preview and propose changes, plus `commit`
+to save directly. Give a reviewer or agent no `commit` grant. Everyone who
+can sign in can read the declaration, so keep secrets out of it. In
+`POST /api/declaration`, omit `save_on` for a preview. Set it to the preview
+revision and include `"review": true` for a pull request. Omitting `review`
+on a save requests a direct commit and requires the corresponding permission.
+
+#### Review in a bare Git repository
+
+The repository itself is the inbox. Each proposal is a fetchable ref under
+`refs/khnum/pulls/<target branch>/<path digest>/`. Keep these refs immutable,
+including after review. Repeating the same edit by the same caller on the same
+base returns the existing commit. A different edit gets its own request.
+
+An external workflow can watch new refs in `hooks/post-receive`. For example,
+this prints a standard Git pull request for each new proposal. Replace the
+output destination with the review queue used by your installation.
+
+```sh
+#!/bin/sh
+while read -r old new ref; do
+  case "$ref" in
+    refs/khnum/pulls/*) git request-pull "$new^" "$PWD" "$ref" ;;
+  esac
+done
+```
+
+To catch up after downtime, list `git for-each-ref refs/khnum/pulls/` and
+deduplicate by commit ID. Fetch the full ref and review the diff against its
+parent. The trusted workflow writes a note in the bare repository, for example
+`git notes --ref=khnum-review add -f -m approved <commit>`. The panel and
+`GET /api/declaration` show the latest 20 requests and their external status:
+`pending` (no note), `approved`, `rejected`, `merged` or `unknown`. A note
+never moves the branch or authorizes execution. Merging and reporting the
+merge remain separate actions of the external workflow.
 
 ### Run the local health panel
 
@@ -383,7 +417,7 @@ exclude callback query strings, cookies and authorization headers from logs.
 Register a confidential web client with authorization code flow, PKCE (S256),
 client secret basic and the exact callback `https://panel.example.org/oidc/callback`.
 Use a dedicated project with role keys `read` and `recheck`. To edit a
-[machine declaration](#edit-a-machine-declaration-in-the-panel), add the role key `edit`.
+[machine declaration](#edit-a-machine-declaration-in-the-panel), add `edit` and grant `commit` only for direct saves.
 
 Set `KHNUM_ISSUER` (e.g. `https://id.example.org`), `KHNUM_CLIENT_ID`,
 `KHNUM_CLIENT_SECRET_FILE` (path to a protected file), `KHNUM_SUBJECT`
