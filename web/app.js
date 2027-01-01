@@ -1310,7 +1310,7 @@
     }
   }
 
-  async function requestRun(o, step, machine, revision) {
+  async function requestRun(o, step, machine, revision, shownChange) {
     const key = runKey(o.name, step.mode);
     if (runs.sending) return;
     const body = { revision, operation: o.name, mode: step.mode, machine };
@@ -1318,10 +1318,23 @@
     if (step.mode === "apply") {
       try {
         pending = changeKey(state.data.capabilities.actor, o.name, machine, revision);
-        const saved = JSON.parse(localStorage.getItem(pending));
-        body.id = saved?.id ?? crypto.randomUUID();
-        body.expires = saved?.expires ?? new Date(Math.floor(serverNowMs() / 1000) * 1000 + 240000).toISOString();
-        localStorage.setItem(pending, JSON.stringify({ id: body.id, expires: body.expires }));
+        // A different tab may have acknowledged or replaced the displayed request.
+        // A stale Retry must never become a new Apply.
+        if (localStorage.getItem(pending) !== shownChange) {
+          runs.notice = null;
+          await fetchRuns();
+          redrawRuns();
+          return;
+        }
+        if (shownChange === null) {
+          body.id = crypto.randomUUID();
+          body.expires = new Date(Math.floor(serverNowMs() / 1000) * 1000 + 240000).toISOString();
+          localStorage.setItem(pending, JSON.stringify({ id: body.id, expires: body.expires }));
+        } else {
+          const saved = JSON.parse(shownChange);
+          body.id = saved.id;
+          body.expires = saved.expires;
+        }
       } catch {
         runs.notice = { key, text: t("Could not save the request in this browser. Nothing was sent.", "Nie udało się zapisać zlecenia w przeglądarce. Nic nie wysłano.") };
         redrawRuns();
@@ -1436,17 +1449,17 @@
       const { revision } = operations.view;
       const machine = step.change_machine;
       const busy = runs.sending === key || own.some((r) => r.active && r.machine === machine);
-      let retry = false;
+      let shownChange = null;
       try {
-        retry = !!localStorage.getItem(changeKey(state.data.capabilities.actor, o.name, machine, revision));
+        shownChange = localStorage.getItem(changeKey(state.data.capabilities.actor, o.name, machine, revision));
       } catch { /* Requests require storage before sending. */ }
-      const label = retry ? t(`Retry on ${machine}`, `Ponów na ${machine}`) : t(`Apply on ${machine}`, `Wykonaj na ${machine}`);
+      const label = shownChange !== null ? t(`Retry on ${machine}`, `Ponów na ${machine}`) : t(`Apply on ${machine}`, `Wykonaj na ${machine}`);
       const button = el("button", "btn btn-secondary", busy ? t("Applying…", "Wykonuję…") : label);
       button.type = "button";
       button.disabled = busy || !state.canApply;
       button.title = state.canApply ? "" : t("This session cannot make changes.", "Ta sesja nie pozwala wprowadzać zmian.");
       button.dataset.key = `run ${key}`;
-      button.addEventListener("click", () => requestRun(o, step, machine, revision));
+      button.addEventListener("click", () => requestRun(o, step, machine, revision, shownChange));
       box.append(el("div", "run-start", button));
     } else if (step.request && operationsCurrent()) {
       const { revision } = operations.view; // the one this row shows
