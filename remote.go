@@ -190,7 +190,12 @@ func (a *remoteAuth) authorize(ctx context.Context, rec sessionRecord, now func(
 	if grant.Exp <= at.Unix() || !at.Before(rec.expires) || grant.Roles["read"][a.org] == "" {
 		return Principal{}, false
 	}
-	return Principal{Actor: "oidc:" + grant.Sub, CanRecheck: grant.Roles["recheck"][a.org] != "", CanEdit: grant.Roles["edit"][a.org] != ""}, true
+	return Principal{
+		Actor:      "oidc:" + grant.Sub,
+		CanRecheck: grant.Roles["recheck"][a.org] != "",
+		CanEdit:    grant.Roles["edit"][a.org] != "",
+		CanCommit:  grant.Roles["commit"][a.org] != "",
+	}, true
 }
 
 func (s *Server) remotePrincipal(ctx context.Context, sid string) (Principal, bool) {

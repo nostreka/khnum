@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,9 +89,8 @@ type invalidDeclaration struct{ error }
 
 var errBranchMoved = errors.New("the branch has changed since the preview")
 
-// commit saves text on top of parent. The push goes through the hooks of the
-// repository and fails when the branch is no longer at parent.
-func (s *DeclarationSpec) commit(ctx context.Context, parent, text, actor, message string) (string, error) {
+// Both paths go through receive hooks. Only a direct save can advance the branch.
+func (s *DeclarationSpec) commit(ctx context.Context, parent, text, actor, message string, review bool) (string, error) {
 	entry, err := s.git(ctx, nil, "", "ls-tree", parent, "--", s.Path)
 	if err != nil {
 		return "", err
@@ -123,6 +123,22 @@ func (s *DeclarationSpec) commit(ctx context.Context, parent, text, actor, messa
 	id := run(message+"\n", "commit-tree", tree, "-p", parent)
 	if err != nil {
 		return "", err
+	}
+	if review {
+		// Publish once, including across simultaneous requests and a lost reply.
+		// Commit IDs include the time, so key the request by the actual edit.
+		ref := s.pullPrefix() + fmt.Sprintf("%x", sha256.Sum256([]byte(parent+"\x00"+actor+"\x00"+tree)))
+		_, pushErr := s.git(ctx, nil, "", "push", "--quiet", "--force-with-lease="+ref+":", s.Repository, id+":"+ref)
+		if pushErr == nil {
+			return id, nil
+		}
+		// Another submission may have won. Never move an existing review ref.
+		found, err := s.git(context.WithoutCancel(ctx), nil, "", "show", "-s", "--format=%H %P %T %an", ref)
+		existing, details, ok := strings.Cut(strings.TrimSuffix(found, "\n"), " ")
+		if err == nil && ok && details == parent+" "+tree+" "+actor {
+			return existing, nil
+		}
+		return "", pushErr
 	}
 	_, pushErr := s.git(ctx, nil, "", "push", "--quiet", "--force-with-lease="+s.ref()+":"+parent, s.Repository, id+":"+s.ref())
 	// The branch itself tells what happened, also after a lost answer.
@@ -161,14 +177,60 @@ func (s *DeclarationSpec) textDiff(ctx context.Context, before, after string) (s
 	return out[at+1:], nil
 }
 
+// A pull request is a fetchable ref in the bare repository. An external
+// workflow records its verdict as a Git note on the exact proposed commit.
+func (s *DeclarationSpec) pullPrefix() string {
+	return fmt.Sprintf("refs/khnum/pulls/%s/%x/", s.Branch, sha256.Sum256([]byte(s.Path)))
+}
+
+type declarationPull struct {
+	Revision string `json:"revision"`
+	Base     string `json:"base"`
+	Actor    string `json:"actor"`
+	Subject  string `json:"subject"`
+	Review   string `json:"review"`
+}
+
+func (s *DeclarationSpec) pulls(ctx context.Context) ([]declarationPull, error) {
+	// --no-walk must follow the limit, which otherwise re-enables ancestry.
+	out, err := s.git(ctx, nil, "", "log", "-20", "--no-walk", "--glob="+s.pullPrefix()+"*",
+		"--no-notes", "--notes=khnum-review", "-z", "--format=%H%x00%P%x00%an%x00%s%x00%N")
+	if err != nil {
+		return nil, err
+	}
+	var pulls []declarationPull
+	for out != "" {
+		var p declarationPull
+		for _, f := range []*string{&p.Revision, &p.Base, &p.Actor, &p.Subject, &p.Review} {
+			var ok bool
+			*f, out, ok = strings.Cut(out, "\x00")
+			if !ok {
+				return nil, errors.New("malformed pull request")
+			}
+		}
+		p.Review = strings.TrimSpace(p.Review)
+		switch p.Review {
+		case "":
+			p.Review = "pending"
+		case "approved", "rejected", "merged":
+		default:
+			p.Review = "unknown"
+		}
+		pulls = append(pulls, p)
+	}
+	return pulls, nil
+}
+
 type declarationView struct {
-	Revision string          `json:"revision"`
-	Branch   string          `json:"branch"`
-	Path     string          `json:"path"`
-	Text     string          `json:"text"`
-	Machines []machineParams `json:"machines"`
-	Unknown  []string        `json:"unknown"`
-	CanEdit  bool            `json:"can_edit"`
+	CanCommit bool              `json:"can_commit"`
+	Pulls     []declarationPull `json:"pulls,omitempty"`
+	Revision  string            `json:"revision"`
+	Branch    string            `json:"branch"`
+	Path      string            `json:"path"`
+	Text      string            `json:"text"`
+	Machines  []machineParams   `json:"machines"`
+	Unknown   []string          `json:"unknown"`
+	CanEdit   bool              `json:"can_edit"`
 }
 
 type declarationPreview struct {
@@ -221,7 +283,12 @@ func (s *Server) handleDeclaration(w http.ResponseWriter, r *http.Request) {
 		declarationError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, declarationView{tip, spec.Branch, spec.Path, d.text, d.machines, d.unknown, principal.CanEdit})
+	pulls, err := spec.pulls(ctx)
+	if err != nil {
+		declarationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, declarationView{Revision: tip, Branch: spec.Branch, Path: spec.Path, Text: d.text, Machines: d.machines, Unknown: d.unknown, CanEdit: principal.CanEdit, CanCommit: principal.CanEdit && principal.CanCommit, Pulls: pulls})
 }
 
 // declarationError shows faults in the file and keeps those of the server in its log.
@@ -241,11 +308,16 @@ func (s *Server) editDeclaration(ctx context.Context, w http.ResponseWriter, r *
 		machineParams
 		// SaveOn is the revision of the preview. Without it nothing is saved.
 		SaveOn string `json:"save_on"`
+		Review bool   `json:"review"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF || !commitID.MatchString(body.Base) {
 		writeJSONError(w, http.StatusBadRequest, "expected one JSON object with base, machine and the parameters of its roles")
+		return
+	}
+	if body.SaveOn != "" && !body.Review && !principal.CanCommit {
+		writeJSONError(w, http.StatusForbidden, "direct commit permission required")
 		return
 	}
 	tip, err := spec.tip(ctx)
@@ -288,7 +360,7 @@ func (s *Server) editDeclaration(ctx context.Context, w http.ResponseWriter, r *
 			writeJSONError(w, http.StatusBadRequest, "nothing to save")
 			return
 		}
-		id, err := spec.commit(ctx, tip, after.text, principal.Actor, "Edit "+body.Machine+" in the panel")
+		id, err := spec.commit(ctx, tip, after.text, principal.Actor, "Edit "+body.Machine+" in the panel", body.Review)
 		if errors.Is(err, errBranchMoved) {
 			moved()
 		} else if err != nil {
