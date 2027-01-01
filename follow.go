@@ -50,11 +50,13 @@ type followedRole struct {
 const followTries = 3
 
 type follower struct {
-	state  *targetState
-	spec   DeclarationSpec
-	plan   func(text string) (machinePlan, hostPolicy, error)
-	status followStatus
-	tried  map[string]bool
+	policyPath   string
+	schedulePath string
+	state        *targetState
+	spec         DeclarationSpec
+	plan         func(text string) (machinePlan, hostPolicy, error)
+	status       followStatus
+	tried        map[string]bool
 }
 
 func followPath(dir string) string { return filepath.Join(dir, "follow.json") }
@@ -149,10 +151,14 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	schedule, err := f.readSchedule(p.Machine)
+	if err != nil {
+		return false, err
+	}
 	var next *attempt
 	var roles []followedRole
 	for _, r := range p.roles {
-		role, a := f.assess(&p, policy, r, attempts)
+		role, a := f.assess(&p, policy, r, attempts, schedule)
 		roles = append(roles, role)
 		if next == nil {
 			next = a
@@ -167,8 +173,36 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	if err := f.save(); err != nil {
 		return false, err
 	}
+	// A scheduled start must still match the observations the operator saw.
+	if f.schedulePath != "" {
+		p, policy, err = f.plan(text)
+		if err != nil {
+			return false, err
+		}
+	}
 	if now, err := f.spec.tip(ctx); err != nil || now != tip {
 		return false, err
+	}
+	if f.policyPath != "" {
+		active, err := readPolicy(f.policyPath, p.Machine)
+		if err != nil || active != policy {
+			return false, err
+		}
+	}
+	if f.schedulePath != "" {
+		current, err := f.readSchedule(p.Machine)
+		if err != nil {
+			return false, err
+		}
+		i := slices.IndexFunc(p.roles, func(r declaredRole) bool { return r.name == next.Role })
+		if i < 0 {
+			return false, nil
+		}
+		_, fresh := f.assess(&p, policy, p.roles[i], attempts, current)
+		if fresh == nil || fresh.Scope != next.Scope || fresh.ID != next.ID {
+			return false, nil
+		}
+		next = fresh
 	}
 	f.tried[tip+next.Role] = true
 	if err := f.state.begin(next); err != nil {
@@ -179,8 +213,8 @@ func (f *follower) step(ctx context.Context) (done bool, err error) {
 	return false, err
 }
 
-// Returns an attempt when the role has a routine change to apply now.
-func (f *follower) assess(p *machinePlan, policy hostPolicy, r declaredRole, attempts []attempt) (followedRole, *attempt) {
+// Returns an attempt when the role has a change it can start now.
+func (f *follower) assess(p *machinePlan, policy hostPolicy, r declaredRole, attempts []attempt, schedule schedule) (followedRole, *attempt) {
 	scope := p.scope(policy, r.name)
 	d := scope.evaluate()
 	role := followedRole{Role: r.name, Scope: d.Scope, Since: time.Now().UTC(), Reasons: d.Blocked}
@@ -200,6 +234,7 @@ func (f *follower) assess(p *machinePlan, policy hostPolicy, r declaredRole, att
 			break
 		}
 	}
+	auth, reasons := schedule.permission(p, d, a, attempts, time.Now())
 	var ready *attempt
 	switch {
 	case len(scope.Actions) == 0 && !slices.ContainsFunc(scope.Targets, func(t observedTarget) bool { return t.Live == "" || t.Live != t.Desired }):
@@ -210,20 +245,14 @@ func (f *follower) assess(p *machinePlan, policy hostPolicy, r declaredRole, att
 		role.Reasons = append([]string{last.Target + ": " + last.Reason}, d.Blocked...)
 	case len(d.Blocked) > 0:
 		role.State = "blocked"
-	case d.Approval || d.Window:
-		role.State = "waiting"
-		if d.Window {
-			role.Reasons = append(role.Reasons, "window")
-		}
-		if d.Approval {
-			role.Reasons = append(role.Reasons, "approval")
-		}
+	case len(reasons) > 0:
+		role.State, role.Reasons = "waiting", reasons
 	case a.ID == "":
 		role.State = "failed"
 		role.Reasons = []string{last.Reason}
 	default:
 		role.State = "pending"
-		if err := p.authorize(policy, r.name, d.Scope, a); err != nil {
+		if err := p.authorizeStart(policy, r.name, d.Scope, a, auth); err != nil {
 			role.State, role.Reasons = "blocked", []string{err.Error()}
 		} else {
 			ready = a
@@ -296,19 +325,19 @@ func (f *follower) checkHealth(p *machinePlan) {
 }
 
 func runFollow(args []string, out, stderr io.Writer) int {
-	var policyPath string
 	f := follower{}
 	flags := flag.NewFlagSet("follow", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&f.spec.Repository, "repository", "", "bare Git repository on this machine")
 	flags.StringVar(&f.spec.Branch, "branch", "main", "accepted branch")
 	flags.StringVar(&f.spec.Path, "path", "", "declaration in the repository")
-	flags.StringVar(&policyPath, "policy", "", "active host policy")
+	flags.StringVar(&f.schedulePath, "schedule", "", "trusted local maintenance windows and decisions")
+	flags.StringVar(&f.policyPath, "policy", "", "active host policy")
 	if flags.Parse(args) != nil {
 		return 2
 	}
 	if flags.NArg() != 0 || runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "Usage: khnum follow --repository REPOSITORY --path FILE [--branch main] [--policy POLICY.json] (local Linux host)")
+		fmt.Fprintln(stderr, "Usage: khnum follow --repository REPOSITORY --path FILE [--branch main] [--policy POLICY.json] [--schedule SCHEDULE.json] (local Linux host)")
 		return 2
 	}
 	if err := f.spec.validate(); err != nil {
@@ -332,7 +361,7 @@ func runFollow(args []string, out, stderr io.Writer) int {
 	defer s.close()
 	f.state = s
 	f.plan = func(text string) (machinePlan, hostPolicy, error) {
-		return readPlan(strings.NewReader(text), f.spec.Path, s.currentBasis(), policyPath, "", true)
+		return readPlan(strings.NewReader(text), f.spec.Path, s.currentBasis(), f.policyPath, "", true)
 	}
 	if err := f.run(context.Background()); err != nil {
 		fmt.Fprintln(stderr, err)

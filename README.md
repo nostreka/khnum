@@ -203,8 +203,7 @@ attempt to the installation, machine identity, actor, current permissions,
 conditions, active policy, observed targets and ordered actions with their
 effects. Recompute these after merging. Source locations and revision IDs
 may change without changing the outcome. An explicit apply-now approval
-can waive the window for that attempt during its validity interval. The CLI
-does not issue approvals or schedule work. `khnum apply --now` only waives the
+can waive the window for that attempt during its validity interval. Use the local schedule below to give that approval to `khnum follow`. `khnum apply --now` only waives the
 window.
 
 #### Apply one accepted change
@@ -340,10 +339,10 @@ QEMU uses a disposable overlay and restricted networking. Inside the guest
 live configuration snapshots across reads, including a stale upstream that
 still answers HTTP 200.
 
-#### Apply routine changes from the accepted branch
+#### Apply changes from the accepted branch
 
 `khnum follow` reads the declaration from a branch of a bare Git repository on
-the same machine, plans it and applies every role whose change is routine. It
+the same machine, plans it and applies routine changes by default. It
 does not matter who moved the branch, an editor with `git push` or the panel.
 
 ```sh
@@ -369,6 +368,56 @@ Whoever can move this branch changes the machine within the built-in roles,
 so protect it in the receive hooks. Root reads the repository with the rights of its
 owner. Add `--policy POLICY.json` to the service to restrict the machine further.
 
+To schedule disruptive work, add `--schedule /etc/khnum/schedule.json` to
+the service. Keep the file and its parent writable only by trusted administrators,
+outside the repository. Use the same options on every invocation. Replace the
+file atomically. A missing or invalid configured file stops the run.
+
+```json
+{
+  "machine": "lab-01",
+  "windows": [{"from": "2027-05-01T02:00:00+02:00", "until": "2027-05-01T03:00:00+02:00"}]
+}
+```
+
+A window allows starts on this host from the first instant up to but excluding
+the last. Use RFC 3339 with an explicit offset or Z. The timer must run during
+the window. Start `khnum-follow.service` yourself for an immediate check.
+A closing window never interrupts an installation. A window alone cannot
+satisfy a separate approval requirement.
+
+To approve one attempt, review the plan and use its full role `scope` as
+the key in `decisions`. Copy the reviewed commit into `revision`. For example,
+replace the sample digest, revision and dates below with the actual values.
+
+```json
+{
+  "machine": "lab-01",
+  "approvers": {"ann": "grant-1"},
+  "decisions": {
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": {
+      "action": "apply_now", "id": "move-proxy-1",
+      "actor": "ann", "grant": "grant-1",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "from": "2027-04-30T14:00:00Z", "until": "2027-04-30T14:15:00Z"
+    }
+  }
+}
+```
+
+- `apply_now` also waives the window. Use `approve` to keep the window
+  requirement and include `windows` in the same file. Give each approval a
+  fresh attempt ID. The journal consumes it before the first step, even if
+  the attempt fails or the machine restarts.
+- The administrator maintains the current grants in `approvers`. Remove an
+  actor to revoke access. Give a new grant ID when permissions change. The
+  runner checks the plan, policy, decision, grant and time again before starting.
+- To pause, reject or cancel a pending start, replace its decision with
+  `{"action":"hold"}`, `{"action":"reject"}` or `{"action":"cancel"}`.
+  Each stops that exact scope even inside a window. A used, revoked or
+  expired approval also holds that scope. Remove the entry to return to
+  the normal rules. A different plan gets its own evaluation.
+
 The result is printed and kept in `/var/lib/khnum/follow.json`. **Machines →
 Configuration** and `followed` in `GET /api/declaration` show it on the panel of
 the same machine, as three separate facts. `revision` is the newest commit that
@@ -379,7 +428,7 @@ its service answers now (`ok`, `failing` or `unknown`).
 | --- | --- |
 | `in_place` | The machine matches the branch |
 | `pending` | The change is being applied |
-| `waiting` | It needs a maintenance window or approval. `khnum follow` never uses `--now`. Until Khnum has windows, apply it by hand with `khnum apply` |
+| `waiting` | Check `reasons` for the missing window or approval, a hold, rejection or cancellation |
 | `blocked` | A local edit, an existing resource without an owner, an unreadable value or an unknown effect stops it. `reasons` names it as in `blocked_by` |
 | `failed` | The attempt changed nothing or only a part. One commit gets three attempts at the same change, one in each run. After that fix the cause and push a commit or apply by hand |
 | `unknown` | The effect of the last attempt is not established. Nothing is tried again until you look at the machine and apply the role by hand |

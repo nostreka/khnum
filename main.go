@@ -75,7 +75,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  khnum plan [--basis STATE.json] [--policy POLICY.json [--proposed-policy NEW.json]] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum apply --id ID --role ROLE --accept SCOPE [--policy POLICY.json] [--actor WHO] FILE")
 		fmt.Fprintln(os.Stderr, "  khnum attempt ID")
-		fmt.Fprintln(os.Stderr, "  khnum follow --repository REPOSITORY --path FILE [--branch main] [--policy POLICY.json]")
+		fmt.Fprintln(os.Stderr, "  khnum follow --repository REPOSITORY --path FILE [--branch main] [--policy POLICY.json] [--schedule SCHEDULE.json]")
 		fmt.Fprintln(os.Stderr, "  khnum version")
 	}
 	flag.Parse()

@@ -212,6 +212,12 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
     "unknown effect": t("blocked: unknown effect", "zablokowane: nieznany skutek"),
     window: t("needs a maintenance window", "wymaga okna serwisowego"),
     approval: t("needs approval", "wymaga zgody"),
+    hold: t("on hold", "wstrzymano"),
+    reject: t("change rejected", "odrzucono zmianę"),
+    cancel: t("start cancelled", "anulowano wykonanie"),
+    approval_revoked: t("the approver no longer has this permission", "osoba zatwierdzająca utraciła to uprawnienie"),
+    approval_used: t("approval already used", "zgoda została już wykorzystana"),
+    approval_outside_interval: t("outside the approval period", "poza okresem ważności zgody"),
   };
 
   // Saved, applied and working are three separate facts.
@@ -273,7 +279,7 @@ window.KhnumDeclaration = ({ t, el, section, onExpired }) => {
           : el("p", "", t("The machine already matches.", "Maszyna już jest zgodna.")));
     }
     out.push(el("p", "muted-note", view.followed?.machine === p.machine
-      ? t("After a save to the branch the machine applies routine changes by itself. Others wait.", "Po zapisie na gałęzi maszyna sama zastosuje zwykłe zmiany. Inne poczekają.")
+      ? t("After a save to the branch the machine applies routine changes by itself. Others need a window or approval.", "Po zapisie na gałęzi maszyna sama zastosuje zwykłe zmiany. Pozostałe wymagają okna lub zgody.")
       : t("Saving changes only the file in Git.", "Zapis zmienia tylko plik w Git.")));
     return out;
   }
