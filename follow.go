@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -260,15 +261,28 @@ func (f *follower) note(a *attempt, err error) {
 }
 
 // A change that waits leaves the service as it was, so ask where it listens now.
+func (p *machinePlan) serving(r declaredRole, inPlace bool) []netip.AddrPort {
+	if _, ok := services[r.name]; ok {
+		if inPlace {
+			return []netip.AddrPort{r.client}
+		}
+		// Somebody else may hold the declared port.
+		if addr, ok := parseEndpoint(p.observation("listener " + r.name).Live); ok {
+			return []netip.AddrPort{addr}
+		}
+		return nil
+	}
+	if r.name == "caddy" && !inPlace && len(p.listening) > 0 {
+		return p.listening
+	}
+	return r.listeners()
+}
+
 func (f *follower) checkHealth(p *machinePlan) {
 	for i, r := range p.roles {
 		role := &f.status.Roles[i]
-		listen := r.listeners()
-		if role.State != "in_place" && len(p.listening) > 0 {
-			listen = p.listening
-		}
 		var h machinePlan
-		h.askService(r.name, listen)
+		h.askService(r.name, p.serving(r, role.State == "in_place"))
 		role.Checks, role.Problems = h.Evidence, append(h.Problems, h.Missing...)
 		switch {
 		case len(h.Problems) > 0:

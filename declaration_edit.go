@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"regexp"
@@ -68,13 +69,17 @@ func readEditable(text string) (*editableDeclaration, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &editableDeclaration{text: text, unknown: []string{}}
+	d := &editableDeclaration{text: text, machines: []machineParams{}, unknown: []string{}}
 	d.dropUnknown(root)
 	d.roles, err = checkDeclaration(root, builtInResources)
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range d.roles {
+		if _, ok := services[r.name]; ok {
+			continue // validated, but not editable
+		}
+
 		m := d.machine(r.machine)
 		if m == nil {
 			d.machines = append(d.machines, machineParams{Machine: r.machine})
@@ -115,6 +120,8 @@ func (d *editableDeclaration) dropUnknown(root *yaml.Node) {
 	if machines == nil || machines.Kind != yaml.MappingNode {
 		return
 	}
+	serviceNames := slices.Sorted(maps.Keys(services))
+	knownRoles := append([]string{"disk_health", "caddy"}, serviceNames...)
 	var kept []*yaml.Node
 	for i := 0; i < len(machines.Content); i += 2 {
 		id, machine := machines.Content[i], machines.Content[i+1]
@@ -122,9 +129,13 @@ func (d *editableDeclaration) dropUnknown(root *yaml.Node) {
 		keep(machine, at, "roles")
 		_, roles := child(machine, "roles")
 		before := len(d.unknown)
-		keep(roles, at+"roles.", "disk_health", "caddy")
+		keep(roles, at+"roles.", knownRoles...)
 		if len(d.unknown) > before && len(roles.Content) == 0 {
 			continue // nothing on this machine that this version can edit
+		}
+		for _, name := range serviceNames {
+			_, service := child(roles, name)
+			keep(service, at+"roles."+name+".", "port")
 		}
 		_, disks := child(roles, "disk_health")
 		keep(disks, at+"roles.disk_health.", "arrays", "drives")

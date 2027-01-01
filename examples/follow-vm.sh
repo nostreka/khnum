@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run from the repository root with an Ubuntu Noble amd64 cloud image, the
-# smartmontools .deb from Noble and the official Caddy .deb. Only the disposable
-# guest installs packages.
+# smartmontools .deb from Noble, the official Caddy .deb and the etcd-server .deb
+# from Noble. Only the disposable guest installs packages.
 set -eu
 umask 022
 image=$(realpath "$1")
@@ -11,6 +11,7 @@ mkdir "$lab/seed" "$lab/data"
 CGO_ENABLED=0 go build -o "$lab/data/khnum" .
 cp "$2" "$lab/data/smartmontools.deb"
 cp "$3" "$lab/data/caddy.deb"
+cp "$4" "$lab/data/etcd-server.deb"
 cp examples/khnum-follow.* "$lab/data/"
 cd "$lab"
 truncate -s 64M drive
@@ -35,7 +36,7 @@ install -m 755 /lab/khnum /usr/local/bin/khnum
 
 # A local package source, since the guest has no network.
 mkdir -m 755 /srv/repo
-install -m 644 /lab/caddy.deb /lab/smartmontools.deb /srv/repo/
+install -m 644 /lab/caddy.deb /lab/smartmontools.deb /lab/etcd-server.deb /srv/repo/
 (
     cd /srv/repo
     for deb in *.deb; do
@@ -69,7 +70,7 @@ as_panel git -C /home/panel/work config user.name Ann
 as_panel git -C /home/panel/work config user.email ann@example.org
 work=/home/panel/work/machines.yaml
 
-# declare CONTENT DRIVES [PORT]
+# declare_all CONTENT ARRAYS [CADDY-PORT ETCD-PORT]
 declare_all() {
     cat >desired.yaml <<YAML
 version: 1
@@ -87,6 +88,7 @@ YAML
         routes:
           - listen: 127.0.0.1:$3
             upstream: 127.0.0.1:9000
+      etcd: {port: $4}
 YAML
 }
 push() {
@@ -116,6 +118,7 @@ idle() { for i in {1..100}; do test "$(systemctl is-active khnum-follow.service)
 attempts() { find /var/lib/khnum/attempts -name '*.jsonl' | wc -l; }
 since() { python3 -c 'import json, sys; print([(r["since"], r["scope"]) for r in json.load(open("/var/lib/khnum/follow.json"))["roles"] if r["role"] == sys.argv[1]])' "$1"; }
 has() { grep -q -- "$1" "$2" || { echo "missing $1 in $2"; exit 1; }; }
+lacks() { ! grep -q -- "$1" "$2" || { echo "unexpected $1 in $2"; exit 1; }; }
 proxied() { curl -fsS "http://127.0.0.1:$1/" | grep -q '"smart": "ok"'; }
 closed() { result=0; curl -sS "http://127.0.0.1:$1/" 2>/dev/null || result=$?; test "$result" = 7; }
 file=/var/lib/khnum/test-file
@@ -181,29 +184,34 @@ grep -qx fourth $file
 test "$(attempts)" = $((count + 1))
 
 echo '== a disruptive change waits, the service keeps working'
-declare_all fourth '' 8080; push 'Add a proxy'
-settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok
+declare_all fourth '' 8080 2379; push 'Add a proxy and etcd'
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
 proxied 8080
-declare_all fifth '' 8081; push 'Move the proxy'
-settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok
+declare_all fifth '' 8081 2381; push 'Move both'
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=waiting/ok
 grep -qx fifth $file
 proxied 8080
 closed 8081
 since caddy >asked
 echo '# a comment' >>desired.yaml; push 'Comment'
-settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=waiting/ok
 since caddy | cmp - asked
-scope=$(python3 -c 'import json; print([r["scope"] for r in json.load(open("/var/lib/khnum/follow.json"))["roles"] if r["role"] == "caddy"][0])')
+has 'GET http://127.0.0.1:2379/health' /var/lib/khnum/follow.json
 idle
-khnum apply --id by-hand --role caddy --accept "$scope" --now desired.yaml
+for role in caddy etcd; do
+    scope=$(python3 -c 'import json, sys; print([r["scope"] for r in json.load(open("/var/lib/khnum/follow.json"))["roles"] if r["role"] == sys.argv[1]][0])' $role)
+    khnum apply --id by-hand-$role --role $role --accept "$scope" --now desired.yaml | tee result
+    lacks '"problems"' result
+done
+has 'GET http://127.0.0.1:2381/health' result
 systemctl start khnum-follow.service
-settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
 proxied 8081
 
 echo '== a local edit stays, an independent role goes on'
 echo '{"arrays":["md0"],"drives":[]}' >/etc/khnum/disk-health.json
-declare_all sixth md0 8081; push 'Change both'
-settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok
+declare_all sixth md0 8081 2381; push 'Change both'
+settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
 has '/etc/khnum/disk-health.json: drift' /var/lib/khnum/follow.json
 has '"drives":\[\]' /etc/khnum/disk-health.json
 grep -qx sixth $file

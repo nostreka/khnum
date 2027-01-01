@@ -3,6 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -206,4 +209,39 @@ func TestFollowStopsRepeatingAFailure(t *testing.T) {
 	l.follow("failed", "", followTries)
 	l.push("one", "try again")
 	l.follow("in_place", "one", followTries+1)
+}
+
+// Each role is asked where its own service listens, also while a change waits.
+func TestFollowHealthBesideAnotherService(t *testing.T) {
+	serve := func(body string) netip.AddrPort {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) }))
+		t.Cleanup(s.Close)
+		return netip.MustParseAddrPort(s.Listener.Addr().String())
+	}
+	healthy, sick, proxy := serve(`{"health":"true"}`), serve(`{"health":"false"}`), serve("")
+	unused := httptest.NewServer(nil)
+	closed := netip.MustParseAddrPort(unused.Listener.Addr().String())
+	unused.Close()
+	for _, tc := range []struct {
+		name, state string
+		declared    netip.AddrPort
+		live, want  string
+	}{
+		{"in place", "in_place", healthy, healthy.String(), "ok"},
+		{"in place, sick", "in_place", sick, sick.String(), "failing"},
+		{"in place, no answer", "in_place", closed, closed.String(), "unknown"},
+		{"waiting", "waiting", closed, healthy.String(), "ok"},
+		{"waiting, sick", "waiting", healthy, sick.String(), "failing"},
+		{"blocked, not running, port taken", "blocked", healthy, "absent", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := machinePlan{listening: []netip.AddrPort{proxy}, Observe: []observedTarget{{Role: "etcd", Target: "listener etcd", Live: tc.live}},
+				roles: []declaredRole{{name: "caddy", routes: []proxyRoute{{listen: closed}}}, {name: "etcd", client: tc.declared}}}
+			f := follower{status: followStatus{Roles: []followedRole{{Role: "caddy", State: "waiting"}, {Role: "etcd", State: tc.state}}}}
+			f.checkHealth(&p)
+			if r := f.status.Roles; r[0].Health != "ok" || r[1].Health != tc.want {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
 }

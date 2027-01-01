@@ -54,7 +54,7 @@ type attempt struct {
 	Left []string `json:"left,omitempty"`
 	// Waives the maintenance window for this attempt only.
 	Now bool `json:"now,omitempty"`
-	// Caddy listeners to check once every step is in place.
+	// Service listeners to check once every step is in place.
 	Listen []netip.AddrPort `json:"listen,omitempty"`
 	Closed []netip.AddrPort `json:"closed,omitempty"`
 	// What the installed service reports. It never changes the effect.
@@ -240,6 +240,9 @@ func inode(path string) uint64 {
 // The desired value tells whether the version of a package matters.
 func liveTarget(target, desired string) string {
 	var p machinePlan
+	if name, ok := strings.CutPrefix(target, "listener "); ok {
+		return services[name].listener()
+	}
 	if target == runningConfig {
 		return liveConfig()
 	} else if name, ok := strings.CutPrefix(target, "package "); ok {
@@ -286,6 +289,9 @@ func (s *targetState) run(p *machinePlan, a *attempt) error {
 func (s *targetState) step(p *machinePlan, a *attempt) error {
 	x := p.observation(a.Left[0])
 	a.Target, a.Before, a.Desired, a.Inode = a.Left[0], x.Live, x.Desired, 0
+	if strings.HasPrefix(a.Target, "listener ") {
+		return s.activate(p, a, services[a.Role])
+	}
 	if a.Target == runningConfig {
 		return s.reloadCaddy(p, a)
 	}
@@ -317,6 +323,11 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 	// Installing the package can change its own hold.
 	if isPackage && liveTarget(a.Target, a.Desired) != a.Before {
 		return errors.New("target changed after it was checked")
+	}
+	if svc, ok := services[a.Role]; ok && (isPackage || isUnit) {
+		if err := p.loadsExpected(a, svc.File); err != nil {
+			return err
+		}
 	}
 	if a.Role == "caddy" && (isPackage || isUnit) {
 		if err := p.loadsExpected(a, caddyfilePath); err != nil {
@@ -465,6 +476,13 @@ func (s *targetState) conclude(a *attempt, effect string) error {
 }
 
 func (p *machinePlan) askService(role string, listen []netip.AddrPort) {
+	if svc, ok := services[role]; ok {
+		if len(listen) == 0 {
+			p.unknown("listener "+role, "no address to ask")
+			return
+		}
+		p.serviceHealth(svc, listen[0])
+	}
 	switch role {
 	case "disk_health":
 		p.askDisks("http://"+diskListener+"/", safeProbe(diskProbePath))
@@ -567,6 +585,9 @@ func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *att
 			after = []string{unitDir + r.name} // needs a reload even when only its mode changed
 		case "hold":
 			after = []string{"package " + r.name} // an install can drop it
+		case "listener":
+			svc := services[r.name]
+			after = []string{svc.File, "package " + svc.Package, "unit " + svc.Unit}
 		case "running":
 			after = []string{"package caddy", "unit caddy.service"} // both load the file
 		}
@@ -578,6 +599,14 @@ func (p *machinePlan) authorize(policy hostPolicy, role, accepted string, a *att
 	// it never serves the default site. The package keeps an existing file.
 	if i := slices.Index(a.Left, caddyfilePath); i > 0 && p.observation("package caddy").Live == "absent" {
 		a.Left = slices.Insert(slices.Delete(a.Left, i, i+1), 0, caddyfilePath)
+	}
+	if _, ok := services[role]; ok {
+		a.Listen = []netip.AddrPort{p.roles[i].client}
+		x := p.observation("listener " + role)
+		if addr, ok := parseEndpoint(x.Live); ok && x.Live != x.Desired {
+			a.Closed = []netip.AddrPort{addr}
+		}
+
 	}
 	if role == "caddy" {
 		a.Listen = p.roles[i].listeners()
