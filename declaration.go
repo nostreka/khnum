@@ -84,7 +84,7 @@ func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
 		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || key.Value == "" {
 			return nil, fmt.Errorf("%s: expected a string key", location(key))
 		}
-		if len(allowed) > 0 && !slices.Contains(allowed, key.Value) && !slices.Contains(allowed, key.Value+"?") {
+		if len(allowed) > 0 && !slices.ContainsFunc(allowed, func(a string) bool { return strings.TrimSuffix(a, "?") == key.Value }) {
 			return nil, fmt.Errorf("%s: unknown field %q", location(key), key.Value)
 		}
 		if prev := result[key.Value]; prev != nil {

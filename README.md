@@ -251,9 +251,9 @@ process, which keeps its PID.
   holds the new port. Caddy then keeps serving the old routes, and the attempt
   ends as `partial` with `running config` in `left`. Fix the cause, plan again
   and apply. It reads the running configuration first and reloads only if it
-  still differs.
+  still differs. If the file was edited in the meantime, it refuses to load it.
 - After success `checks` shows a request to every loopback listener, with the
-  `via` header of a proxied answer, and that each removed listener is closed.
+  `via` header of a proxied answer, and that each removed listener refuses connections.
   `problems` names a listener that still answers or an upstream that fails.
 
 - The digest covers the installation from `/etc/machine-id`, the policy, the

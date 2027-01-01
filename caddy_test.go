@@ -36,9 +36,51 @@ func TestClosedListeners(t *testing.T) {
 	open := netip.MustParseAddrPort(l.Addr().String())
 	l.Close()
 	var p machinePlan
-	p.closed([]netip.AddrPort{open})
-	if len(p.Problems) != 0 || len(p.Evidence) != 1 {
+	p.closed([]netip.AddrPort{open}, 0)
+	if len(p.Problems)+len(p.Missing) != 0 || len(p.Evidence) != 1 {
 		t.Fatal(p)
+	}
+	got = closedListeners(addrs("[::]:80", "0.0.0.0:81", "[::]:82"), addrs("0.0.0.0:80", "[::]:81", "127.0.0.1:82"))
+	if !slices.Equal(got, addrs("[::]:80", "[::]:82")) {
+		t.Fatal(got)
+	}
+}
+
+func TestClosedNeedsRefusal(t *testing.T) {
+	// A TCP connection to the broadcast address fails without a refusal.
+	var p machinePlan
+	p.closed(addrs("255.255.255.255:80"), 0)
+	if len(p.Evidence) != 0 || len(p.Missing) != 1 {
+		t.Error(p)
+	}
+	l, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback")
+	}
+	defer l.Close()
+	port := netip.MustParseAddrPort(l.Addr().String()).Port()
+	p = machinePlan{}
+	p.closed([]netip.AddrPort{netip.AddrPortFrom(netip.IPv6Unspecified(), port)}, 0)
+	if len(p.Evidence) != 0 || len(p.Problems) != 1 {
+		t.Error("open IPv6 listener reported as closed", p)
+	}
+}
+
+func TestFileChangedBeforeLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	must(t, os.WriteFile(path, []byte("planned"), 0o644))
+	planned := liveFile(path)
+	p := machinePlan{Observe: []observedTarget{{Target: path, Live: planned, Desired: planned}}}
+	must(t, p.loadsExpected(&attempt{}, path))
+	must(t, os.WriteFile(path, []byte("edit"), 0o644))
+	if p.loadsExpected(&attempt{}, path) == nil {
+		t.Error("loads an edit")
+	}
+	p.Observe[0].Desired = liveFile(path)
+	must(t, p.loadsExpected(&attempt{Done: []string{path}}, path))
+	must(t, os.Remove(path))
+	if p.loadsExpected(&attempt{Done: []string{path}}, path) == nil {
+		t.Error("loads a missing file")
 	}
 }
 
@@ -56,6 +98,9 @@ func TestCaddyParameters(t *testing.T) {
 		if _, err := read("routes:", "version: "+version+"\n        routes:"); err == nil || !strings.Contains(err.Error(), "9:18: expected an exact package version") {
 			t.Error(version, err)
 		}
+	}
+	if _, err := read("routes:", "version?: 2.11.4\n        routes:"); err == nil || !strings.Contains(err.Error(), `unknown field "version?"`) {
+		t.Error(err)
 	}
 	for _, listen := range []string{caddyAdmin, "0.0.0.0:2019"} {
 		if _, err := read("127.0.0.1:8080", listen); err == nil || !strings.Contains(err.Error(), "admin API") {

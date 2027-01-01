@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -193,11 +194,24 @@ func configListeners(data []byte) []netip.AddrPort {
 	return result
 }
 
-// Previous listeners that no new listener covers.
+// Where to connect from this machine to reach a listener.
+func loopbackTarget(l netip.AddrPort) netip.AddrPort {
+	switch l.Addr() {
+	case netip.IPv4Unspecified():
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), l.Port())
+	case netip.IPv6Unspecified():
+		return netip.AddrPortFrom(netip.IPv6Loopback(), l.Port())
+	}
+	return l
+}
+
+// Previous listeners whose address no new listener answers. A new [::] listener
+// also takes IPv4 connections.
 func closedListeners(before, after []netip.AddrPort) []netip.AddrPort {
 	return slices.DeleteFunc(slices.Clone(before), func(old netip.AddrPort) bool {
+		target := loopbackTarget(old)
 		return slices.ContainsFunc(after, func(l netip.AddrPort) bool {
-			return l == old || l.Port() == old.Port() && (l.Addr().IsUnspecified() || old.Addr().IsUnspecified())
+			return l == target || l.Port() == old.Port() && l.Addr().IsUnspecified() && (l.Addr().Is6() || target.Addr().Is4())
 		})
 	})
 }
@@ -212,16 +226,17 @@ func (p *machinePlan) routes(listeners []netip.AddrPort, allowed bool) {
 	}
 }
 
-// Caddy closes old listeners right after it accepts a config.
-func (p *machinePlan) closed(listeners []netip.AddrPort) {
-	deadline := time.Now().Add(5 * time.Second)
+// Caddy closes old listeners right after it accepts a config. Only a refused
+// connection proves that.
+func (p *machinePlan) closed(listeners []netip.AddrPort, wait time.Duration) {
+	deadline := time.Now().Add(wait)
 	for _, l := range listeners {
-		target := l
-		if l.Addr().IsUnspecified() {
-			target = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), l.Port())
-		}
 		for {
-			conn, err := net.DialTimeout("tcp", target.String(), time.Second)
+			conn, err := net.DialTimeout("tcp", loopbackTarget(l).String(), time.Second)
+			if err != nil && !errors.Is(err, syscall.ECONNREFUSED) {
+				p.unknown("connect "+l.String(), "cannot tell whether it is closed")
+				break
+			}
 			if err != nil {
 				p.record("connect "+l.String(), "closed")
 				break

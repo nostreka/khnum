@@ -303,6 +303,11 @@ func (s *targetState) step(p *machinePlan, a *attempt) error {
 	if isPackage && liveTarget(a.Target, a.Desired) != a.Before {
 		return errors.New("target changed after it was checked")
 	}
+	if a.Role == "caddy" && (isPackage || isUnit) {
+		if err := p.loadsExpected(a, caddyfilePath); err != nil {
+			return err
+		}
+	}
 	if err := s.record(a, "writing", 0); err != nil {
 		return err
 	}
@@ -348,10 +353,27 @@ func (s *targetState) reloadCaddy(p *machinePlan, a *attempt) error {
 	case planned != "" && a.Before != planned && !slices.Contains(a.Done, "package caddy"):
 		return errors.New("running config changed after it was checked")
 	}
+	if err := p.loadsExpected(a, caddyfilePath); err != nil {
+		return err
+	}
 	if err := s.record(a, "writing", 0); err != nil {
 		return err
 	}
 	return s.command(a, "/usr/bin/systemctl", "reload", "caddy.service")
+}
+
+// A reload, a start and a package step make Caddy load the file from disk. Check
+// right before them that it is still the planned one.
+func (p *machinePlan) loadsExpected(a *attempt, path string) error {
+	x := p.observation(path)
+	want := x.Live
+	if slices.Contains(a.Done, path) {
+		want = x.Desired
+	}
+	if want == "" || liveFile(path) != want {
+		return fmt.Errorf("%s changed after it was checked", path)
+	}
+	return nil
 }
 
 // The command inherits the lock and writes to a file, so if this process dies
@@ -427,7 +449,7 @@ func (s *targetState) conclude(a *attempt, effect string) error {
 			// A route can lead to the disk probe, which runs as root.
 			_, err := os.Lstat(diskProbePath)
 			p.routes(a.Listen, errors.Is(err, os.ErrNotExist) || safeProbe(diskProbePath))
-			p.closed(a.Closed)
+			p.closed(a.Closed, 5*time.Second)
 		}
 		a.Checks, a.Problems = p.Evidence, append(p.Problems, p.Missing...)
 	}

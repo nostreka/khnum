@@ -206,6 +206,27 @@ fails apply still-blocked caddy --now
 has '"effect":"not_written"' failure
 proxied 8081
 systemctl stop occupied-8082
+
+# Edit the file once the attempt has begun, right before its reload.
+plan 1
+cp -p "$file" saved
+mv /usr/bin/caddy /usr/bin/caddy.real
+cat >/usr/bin/caddy <<'SH'
+#!/bin/bash
+if test "$1" = adapt && test -e /var/lib/khnum/attempts/raced.jsonl; then
+    sed s/8082/8099/ /root/saved >/etc/caddy/Caddyfile
+fi
+exec /usr/bin/caddy.real "$@"
+SH
+chmod 755 /usr/bin/caddy
+fails apply raced caddy --now
+has '"effect":"not_written","reason":"/etc/caddy/Caddyfile changed after it was checked"' failure
+grep -q 8099 "$file"
+closed 8099
+proxied 8081
+mv /usr/bin/caddy.real /usr/bin/caddy
+cp -p saved "$file"
+
 plan 1
 apply retried caddy --now
 has '"effect":"written"' result
