@@ -239,11 +239,180 @@ has '/etc/khnum/disk-health.json: drift' /var/lib/khnum/follow.json
 has '"drives":\[\]' /etc/khnum/disk-health.json
 grep -qx sixth $file
 
+echo '== a draft with the same value does not decide to keep the edit'
+sed -e 's|drives: .*|drives: []|' -e 's|content: .*|content: draft|' desired.yaml >draft.yaml
+cp /var/lib/khnum/basis.yaml basis-before
+khnum apply --id refused --role disk_health --accept sha256:0 draft.yaml && exit 1
+cmp basis-before /var/lib/khnum/basis.yaml
+khnum plan --basis /var/lib/khnum/basis.yaml draft.yaml >draft.json || test "$?" = 1
+scope=$(python3 -c 'import json; print([p["scope"] for p in json.load(open("draft.json"))["policy"] if p["role"] == "test_file"][0])')
+khnum apply --id other-role --role test_file --accept "$scope" draft.yaml
+systemctl start khnum-follow.service
+settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
+has '"drives":\[\]' /etc/khnum/disk-health.json
+grep -qx sixth $file
+
+echo '== Git accepts the edit and later changes build on it'
+devices=/etc/khnum/disk-health.json
+sed -i 's|drives: .*|drives: []|' desired.yaml; push 'Accept the edit'
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+declare_all sixth md0 8082 2382; push 'Check the drive again'
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+has nvme0n1 $devices
+
+echo '== reconcile keeps an older edit until somebody decides, then undoes new ones'
+systemctl stop khnum-follow.path khnum-follow.timer
+idle
+with_policy() { khnum follow --repository "$repo" --path machines.yaml --policy policy.json "$@" >/dev/null || test "$?" = 1; }
+edit() { echo '{"arrays":["md0"],"drives":[]}' >$devices; }
+caddyfile=/etc/caddy/Caddyfile
+# A deletion is settled by removing the entry, since there is no value to adopt.
+rm $file
+echo '{"machine":"lab-01","drift":{"'$file'":"reconcile"}}' >policy.json
+with_policy
+settled test_file=blocked/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+test ! -e $file
+python3 - $file <<'PY'
+import sys, yaml
+path = "/var/lib/khnum/basis.yaml"
+basis = [x for x in yaml.safe_load(open(path)) if x["target"] != sys.argv[1]]
+yaml.safe_dump(basis, open(path, "w"))
+PY
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+grep -qx sixth $file
+edit
+cat >policy.json <<JSON
+{"machine":"lab-01","drift":{"$devices":"reconcile","/usr/local/libexec/khnum-disk-health":"reconcile","$caddyfile":"reconcile","running config":"reconcile"}}
+JSON
+cp policy.json reconcile.json
+with_policy
+settled test_file=in_place/ disk_health=blocked/ok caddy=in_place/ok etcd=in_place/ok
+lacks nvme0n1 $devices
+python3 - $devices <<'PY'
+import json, subprocess, sys, yaml
+path = "/var/lib/khnum/basis.yaml"
+plan = json.loads(subprocess.run(["khnum", "plan", "--basis", path, "desired.yaml"], stdout=subprocess.PIPE).stdout)
+live = next(x["live"] for x in plan["observe"] if x["target"] == sys.argv[1])
+basis = [x for x in yaml.safe_load(open(path)) if x["target"] != sys.argv[1]]
+basis.append({"machine": "lab-01", "role": "disk_health", "target": sys.argv[1], "adopt": live})
+yaml.safe_dump(basis, open(path, "w"))
+PY
+for i in 1 2 3; do
+    with_policy
+    settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+    has nvme0n1 $devices
+    edit
+done
+
+echo '== undoing a disruptive edit waits for the window'
+echo '# fix' >>$caddyfile
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=in_place/ok
+has '# fix' $caddyfile
+with_policy --schedule window.json
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+lacks '# fix' $caddyfile
+curl -fsS -X PATCH -H 'Content-Type: application/json' -d '["127.0.0.1:8083"]' http://127.0.0.1:2019/config/apps/http/servers/srv0/listen
+proxied 8083
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=waiting/ok etcd=in_place/ok
+with_policy --schedule window.json
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+proxied 8082
+closed 8083
+
+echo '== a reload for another unit or role does not load an ignored unit'
+units=/etc/systemd/system
+socket=khnum-disk-health.socket
+cat >policy.json <<JSON
+{"machine":"lab-01","drift":{"$units/$socket":"ignore","unit $socket":"ignore","$units/khnum-disk-health@.service":"reconcile","unit caddy.service":"reconcile"}}
+JSON
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+systemctl disable caddy.service # reloads systemd, so before the edit
+cp -p $units/$socket socket-before
+sed -i 's/^Description=.*/Description=mine/' $units/$socket
+chmod 600 $units/khnum-disk-health@.service
+with_policy
+settled test_file=in_place/ disk_health=blocked/ok caddy=blocked/ok etcd=in_place/ok
+has "$socket: loads_ignored" /var/lib/khnum/follow.json
+test "$(systemctl show --value -p NeedDaemonReload $socket)" = yes
+test "$(systemctl show --value -p Description $socket)" != mine
+test "$(stat -c %a $units/khnum-disk-health@.service)" = 600
+# Once the administrator loads the edit, the other changes go on.
+systemctl daemon-reload
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+test "$(systemctl show --value -p Description $socket)" = mine
+test "$(stat -c %a $units/khnum-disk-health@.service)" = 644
+systemctl is-enabled caddy.service
+cp -p socket-before $units/$socket
+systemctl daemon-reload
+echo '== ignoring any single resource of a matching machine blocks nothing'
+khnum plan --basis /var/lib/khnum/basis.yaml desired.yaml >plan.json || test "$?" = 1
+python3 -c 'import json; print("\n".join(x["target"] for x in json.load(open("plan.json"))["observe"]))' >targets
+test "$(wc -l <targets)" -ge 15
+while read -r target; do
+    echo "== ignoring $target"
+    echo "{\"machine\":\"lab-01\",\"drift\":{\"$target\":\"ignore\"}}" >policy.json
+    with_policy </dev/null
+    settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok >/dev/null
+    has 'GET http://127.0.0.1:2382/health' /var/lib/khnum/follow.json
+done <targets
+
+echo '== an ignored etcd unit still has a managed listener'
+echo '{"machine":"lab-01","drift":{"unit etcd.service":"ignore"}}' >policy.json
+sed 's/etcd: {port: 2382}/etcd: {port: 2383}/' desired.yaml >draft.yaml
+ask() { khnum plan --basis /var/lib/khnum/basis.yaml --policy policy.json "$1" >plan.json || test "$?" = 1; }
+ask draft.yaml
+has '"target":"listener etcd","base":"127.0.0.1:2382","live":"127.0.0.1:2382","desired":"127.0.0.1:2383"' plan.json
+has 'listener etcd: affects_ignored' plan.json
+systemctl stop etcd
+ask desired.yaml
+has '"target":"listener etcd","base":"127.0.0.1:2382","live":"absent"' plan.json
+lacks 'port unavailable' plan.json
+systemctl start etcd
+
+# The policies above ended reconcile for the other files. Start it again.
+cp reconcile.json policy.json
+with_policy
+settled test_file=in_place/ disk_health=in_place/ok caddy=in_place/ok etcd=in_place/ok
+
+echo '== ignore leaves a resource alone, also when another step would touch it'
+cat >policy.json <<JSON
+{"machine":"lab-01","drift":{"$devices":"ignore","/usr/local/libexec/khnum-disk-health":"reconcile","$caddyfile":"ignore"}}
+JSON
+edit
+chmod 700 /usr/local/libexec/khnum-disk-health
+echo '# mine' >>$caddyfile
+declare_all seventh '' 8085 2382; push 'Change what is ignored too'
+with_policy --schedule window.json
+settled test_file=in_place/ disk_health=in_place/ok caddy=blocked/ok etcd=in_place/ok
+grep -qx seventh $file
+test "$(stat -c %a /usr/local/libexec/khnum-disk-health)" = 755
+lacks nvme0n1 $devices
+has md0 $devices
+has '# mine' $caddyfile
+has 'running config: affects_ignored' /var/lib/khnum/follow.json
+curl -fsS http://127.0.0.1:8082/ | grep '"raid": "ok"'
+closed 8085
+
+echo '== a later policy does not undo edits made while ignored'
+for policy in '{"machine":"lab-01"}' "$(cat reconcile.json)"; do
+    echo "$policy" >policy.json
+    with_policy --schedule window.json
+    settled test_file=in_place/ disk_health=blocked/ok caddy=blocked/ok etcd=in_place/ok
+    has md0 $devices
+    has '# mine' $caddyfile
+done
+systemctl start khnum-follow.path khnum-follow.timer
+
 echo '== an older branch does not take the machine back'
 as_panel git --git-dir=$repo update-ref refs/heads/main "$older"
 for i in {1..50}; do ! grep -q 'does not continue' /var/lib/khnum/follow.json || break; sleep 0.2; done
 has 'does not continue' /var/lib/khnum/follow.json
-grep -qx sixth $file
+grep -qx seventh $file
 python3 panel.py old
 echo LAB-PASSED
 GUEST
@@ -251,7 +420,7 @@ chmod 755 data
 chmod 644 data/check
 genisoimage -quiet -rock -joliet -volid cidata -output seed.img seed
 genisoimage -quiet -rock -joliet -volid LAB -output data.img data
-timeout 120 qemu-system-x86_64 -accel kvm -m 1536 -smp 2 -nic user,restrict=on -nographic -no-reboot \
+timeout 180 qemu-system-x86_64 -accel kvm -m 1536 -smp 2 -nic user,restrict=on -nographic -no-reboot \
     -drive "file=$image,format=qcow2,if=virtio,snapshot=on" \
     -drive file=seed.img,format=raw,if=virtio,readonly=on \
     -drive file=data.img,format=raw,if=virtio,readonly=on \

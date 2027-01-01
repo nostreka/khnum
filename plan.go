@@ -14,6 +14,8 @@ import (
 
 type machinePlan struct {
 	basis        planBasis
+	drift        map[string]string // policy for local edits, by target
+	waiting      []string          // ignored units with a definition systemd has not loaded
 	roles        []declaredRole
 	files        map[string]plannedFile // by path
 	packages     map[string]string      // exact version to install, by name
@@ -167,6 +169,8 @@ var machineID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // read compares the roles declared for p.Machine with the local state. It
 // returns false when there are none.
 func (p *machinePlan) read(roles []declaredRole, policy hostPolicy) bool {
+	p.drift = policy.Drift
+	p.waiting = waitingUnits(p.drift)
 	// Even a proxy listed before disk_health can activate the root service.
 	allowProbes := true
 	for _, r := range roles {
