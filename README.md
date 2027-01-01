@@ -110,7 +110,8 @@ systemd state, file owners, modes and SHA-256 digests. File contents and
 admin responses stay out of the report. An unreadable file goes into
 `missing_checks`. Only a confirmed absence calls for creation.
 
-- Caddy uses an HTTP site per route with an explicit bind and reverse proxy.
+- Caddy uses an HTTP site per route with an explicit bind and reverse proxy. It
+  answers any `Host` that reaches the listener.
   The planner compares `/etc/caddy/Caddyfile` and independently compares
   `caddy adapt` of the declaration with the live JSON at `127.0.0.1:2019/config/`.
   A disabled admin API leaves that check unresolved. The installed Caddy also

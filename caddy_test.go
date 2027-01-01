@@ -66,6 +66,18 @@ func TestClosedNeedsRefusal(t *testing.T) {
 	}
 }
 
+func TestCaddyfileAnswersAnyHost(t *testing.T) {
+	got := caddyfile([]proxyRoute{
+		{listen: netip.MustParseAddrPort("0.0.0.0:8080"), upstream: netip.MustParseAddrPort("127.0.0.1:9000")},
+		{listen: netip.MustParseAddrPort("[::1]:8081"), upstream: netip.MustParseAddrPort("[::1]:9000")},
+	})
+	want := "http://:8080 {\n\tbind 0.0.0.0\n\treverse_proxy 127.0.0.1:9000\n}\n" +
+		"http://:8081 {\n\tbind ::1\n\treverse_proxy [::1]:9000\n}\n"
+	if got != want {
+		t.Fatal(got)
+	}
+}
+
 func TestFileChangedBeforeLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	must(t, os.WriteFile(path, []byte("planned"), 0o644))
