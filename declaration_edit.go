@@ -297,11 +297,6 @@ func mergeEdit(base, tip *editableDeclaration, mine machineParams) (*editableDec
 				e.setRoute(at, "listen", m.Listen)
 			}
 		}
-		// Positions in the file stay valid from the end backwards.
-		slices.Sort(removed)
-		for _, at := range slices.Backward(removed) {
-			e.removeRoute(at)
-		}
 		for _, m := range mine.Caddy.Routes {
 			if m.Was != "" {
 				continue
@@ -311,6 +306,12 @@ func mergeEdit(base, tip *editableDeclaration, mine machineParams) (*editableDec
 			} else if g := git.Routes[at]; g.Upstream != m.Upstream {
 				conflict(routes+m.Listen, "", g.Upstream, m.Upstream)
 			}
+		}
+		// Last, so the list never runs empty. Additions went to the end, and
+		// going backwards keeps the other positions valid.
+		slices.Sort(removed)
+		for _, at := range slices.Backward(removed) {
+			e.removeRoute(at)
 		}
 	}
 	if len(conflicts) > 0 {
@@ -353,11 +354,14 @@ func (e *textEdit) edit(role, list string, change func(key, list *yaml.Node) (st
 		e.err = err
 		return
 	}
+	// An unknown entry may refer to an anchor and would change with it.
 	var key *yaml.Node
+	anchored := n.Anchor != ""
 	for _, name := range []string{"machines", e.machine, "roles", role, list} {
 		key, n = child(n, name)
+		anchored = anchored || n != nil && n.Anchor != ""
 	}
-	if n == nil || n.Kind != yaml.SequenceNode {
+	if anchored || n == nil || n.Kind != yaml.SequenceNode {
 		e.err = errUnsafeEdit
 		return
 	}
@@ -398,6 +402,9 @@ func (e *textEdit) devices(name string, base, yours []string) {
 
 func (e *textEdit) setRoute(at int, field, value string) {
 	e.edit("caddy", "routes", func(_, list *yaml.Node) (string, error) {
+		if list.Content[at].Anchor != "" {
+			return "", errUnsafeEdit
+		}
 		_, n := child(list.Content[at], field)
 		return setScalar(e.text, n, value)
 	})
