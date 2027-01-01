@@ -35,6 +35,7 @@ machines:
   lab-02:
     roles:
       etcd: {port: 2379}
+      future_role: {enabled: true}
       caddy: {routes: [{listen: '127.0.0.1:8080', upstream: '127.0.0.1:9000'}]}
 `
 
@@ -254,7 +255,7 @@ func TestDeclarationAPI(t *testing.T) {
 	}
 	var view declarationView
 	call("editor", http.MethodGet, "", 200, &view)
-	if view.Text != editedYAML || !view.CanEdit || strings.Join(view.Unknown, " ") != "owner machines.lab-01.policy machines.lab-02.roles.etcd" {
+	if view.Text != editedYAML || !view.CanEdit || strings.Join(view.Unknown, " ") != "owner machines.lab-01.policy machines.lab-02.roles.future_role" {
 		t.Fatalf("%+v", view)
 	}
 	request := func(saveOn string, change func(*machineParams)) string {
@@ -355,5 +356,30 @@ func TestDeclarationAPI(t *testing.T) {
 	call("editor", http.MethodPost, request("", func(m *machineParams) { m.Caddy.Routes[0].Upstream = "127.0.0.1:7000" }), 409, &refused)
 	if len(refused.Conflicts) != 1 || git("--git-dir="+repo, "rev-parse", "main") != saved.Revision {
 		t.Fatalf("%+v", refused)
+	}
+}
+
+func TestMergeEditRespectsServicePorts(t *testing.T) {
+	base, err := readEditable(editedYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"2379", "2380", "8082"} {
+		mine := copyParams(t, base.machine("lab-02"))
+		mine.Caddy.Routes[0].Listen = "127.0.0.1:" + port
+		after, conflicts, err := mergeEdit(base, base, mine)
+		if port != "8082" {
+			if err == nil || !strings.Contains(err.Error(), "listener conflicts with service") {
+				t.Errorf("port %s: expected service conflict, got %v", port, err)
+			}
+			continue
+		}
+		if err != nil || len(conflicts) != 0 {
+			t.Fatal(conflicts, err)
+		}
+		want := strings.Replace(editedYAML, "8080', upstream:", "8082', upstream:", 1)
+		if after.text != want {
+			t.Fatalf("unexpected edit:\n%s", after.text)
+		}
 	}
 }
