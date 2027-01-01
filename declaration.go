@@ -1,0 +1,229 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"regexp"
+	"slices"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type roleResource struct{ kind, name string }
+
+// Only the compiled role definitions can assign resources. Host input supplies
+// the typed parameters below, never paths, templates or lifecycle commands.
+var builtInResources = map[string][]roleResource{
+	"disk_health": {
+		{"file", "/etc/khnum/disk-health.json"},
+		{"file", "/etc/systemd/system/khnum-disk-health.socket"},
+		{"file", "/etc/systemd/system/khnum-disk-health@.service"},
+		{"unit", "khnum-disk-health.socket"},
+		{"unit", "khnum-disk-health@.service"},
+	},
+	"caddy": {{"file", "/etc/caddy/Caddyfile"}, {"unit", "caddy.service"}},
+}
+
+type declaredRole struct {
+	machine, name, location string
+	resources               []roleResource
+	arrays, drives          []string
+	routes                  []proxyRoute
+}
+
+type proxyRoute struct{ listen, upstream netip.AddrPort }
+
+func runValidate(args []string, out, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "Usage: khnum validate FILE")
+		return 2
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	defer f.Close()
+	roles, err := readDeclaration(f, builtInResources)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s:%v\n", args[0], err)
+		return 2
+	}
+	for _, role := range roles {
+		for _, resource := range role.resources {
+			fmt.Fprintf(out, "%s %s %s owned by %s (%s:%s)\n", role.machine, resource.kind, resource.name, role.name, args[0], role.location)
+		}
+	}
+	return 0
+}
+
+func location(n *yaml.Node) string { return fmt.Sprintf("%d:%d", n.Line, n.Column) }
+
+// Retain the source nodes for diagnostics. Never expand aliases or merge keys.
+func fields(n *yaml.Node, allowed ...string) (map[string]*yaml.Node, error) {
+	if n.Kind != yaml.MappingNode || n.ShortTag() != "!!map" || len(n.Content) == 0 {
+		return nil, fmt.Errorf("%s: expected a nonempty mapping", location(n))
+	}
+	result := make(map[string]*yaml.Node)
+	for i := 0; i < len(n.Content); i += 2 {
+		key, value := n.Content[i], n.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || key.Value == "" {
+			return nil, fmt.Errorf("%s: expected a string key", location(key))
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, key.Value) {
+			return nil, fmt.Errorf("%s: unknown field %q", location(key), key.Value)
+		}
+		if prev := result[key.Value]; prev != nil {
+			return nil, fmt.Errorf("%s: duplicate %q (first value at %s)", location(key), key.Value, location(prev))
+		}
+		result[key.Value] = value
+	}
+	for _, key := range allowed {
+		if result[key] == nil {
+			return nil, fmt.Errorf("%s: missing %s", location(n), key)
+		}
+	}
+	return result, nil
+}
+
+var machineName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+func readDeclaration(r io.Reader, resources map[string][]roleResource) ([]declaredRole, error) {
+	dec := yaml.NewDecoder(r)
+	var doc, extra yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("expected a declaration: %w", err)
+	}
+	if err := dec.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("%s: unexpected second document", location(&extra))
+	} else if err != io.EOF {
+		return nil, err
+	}
+	root, err := fields(doc.Content[0], "version", "machines")
+	if err != nil {
+		return nil, err
+	}
+	if v := root["version"]; v.Kind != yaml.ScalarNode || v.ShortTag() != "!!int" || v.Value != "1" {
+		return nil, fmt.Errorf("%s: unsupported version, expected integer 1", location(v))
+	}
+	machines, err := fields(root["machines"])
+	if err != nil {
+		return nil, err
+	}
+	var result []declaredRole
+	for i := 0; i < len(root["machines"].Content); i += 2 {
+		host := root["machines"].Content[i]
+		if !machineName.MatchString(host.Value) {
+			return nil, fmt.Errorf("%s: invalid machine name", location(host))
+		}
+		machine, err := fields(machines[host.Value], "roles")
+		if err != nil {
+			return nil, err
+		}
+		roles, err := fields(machine["roles"])
+		if err != nil {
+			return nil, err
+		}
+		owners := make(map[roleResource]declaredRole)
+		for j := 0; j < len(machine["roles"].Content); j += 2 {
+			key := machine["roles"].Content[j]
+			role := declaredRole{machine: host.Value, name: key.Value, location: location(key), resources: resources[key.Value]}
+			if len(role.resources) == 0 {
+				return nil, fmt.Errorf("%s: unknown role %q on %s", role.location, role.name, role.machine)
+			}
+			if err := role.parse(roles[key.Value]); err != nil {
+				return nil, fmt.Errorf("%w (machine %s, role %q)", err, host.Value, key.Value)
+			}
+			for _, id := range role.resources {
+				if prev, ok := owners[id]; ok {
+					return nil, fmt.Errorf("%s: %s on %s claims %s %s already owned by %s at %s", role.location, role.name, role.machine, id.kind, id.name, prev.name, prev.location)
+				}
+				owners[id] = role
+			}
+			result = append(result, role)
+		}
+	}
+	return result, nil
+}
+
+var arrayName = regexp.MustCompile(`^md[0-9]+$`)
+var driveName = regexp.MustCompile(`^/dev/(sd[a-z]+|vd[a-z]+|nvme[0-9]+n[0-9]+)$`)
+
+func deviceList(n *yaml.Node, pattern *regexp.Regexp) ([]string, error) {
+	if n.Kind != yaml.SequenceNode || n.ShortTag() != "!!seq" {
+		return nil, fmt.Errorf("%s: expected a device list", location(n))
+	}
+	var devices []string
+	seen := make(map[string]bool)
+	for _, item := range n.Content {
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" || !pattern.MatchString(item.Value) || seen[item.Value] {
+			return nil, fmt.Errorf("%s: invalid or duplicate device", location(item))
+		}
+		seen[item.Value] = true
+		devices = append(devices, item.Value)
+	}
+	return devices, nil
+}
+
+func endpoint(n *yaml.Node) (netip.AddrPort, error) {
+	addr, err := netip.ParseAddrPort(n.Value)
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
+		return netip.AddrPort{}, fmt.Errorf("%s: expected a literal IP and port 1-65535", location(n))
+	}
+	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), nil
+}
+
+func (role *declaredRole) parse(n *yaml.Node) error {
+	switch role.name {
+	case "disk_health":
+		params, err := fields(n, "arrays", "drives")
+		if err != nil {
+			return err
+		}
+		role.arrays, err = deviceList(params["arrays"], arrayName)
+		if err != nil {
+			return err
+		}
+		role.drives, err = deviceList(params["drives"], driveName)
+		if err != nil {
+			return err
+		}
+		if len(role.arrays)+len(role.drives) == 0 {
+			return fmt.Errorf("%s: expected at least one device", location(n))
+		}
+	case "caddy":
+		params, err := fields(n, "routes")
+		if err != nil {
+			return err
+		}
+		routes := params["routes"]
+		if routes.Kind != yaml.SequenceNode || routes.ShortTag() != "!!seq" || len(routes.Content) == 0 {
+			return fmt.Errorf("%s: expected a nonempty route list", location(routes))
+		}
+		listeners := make(map[netip.AddrPort]string)
+		for _, route := range routes.Content {
+			pair, err := fields(route, "listen", "upstream")
+			if err != nil {
+				return err
+			}
+			listen, err := endpoint(pair["listen"])
+			if err != nil {
+				return err
+			}
+			if prev, ok := listeners[listen]; ok {
+				return fmt.Errorf("%s: duplicate listener %s (first at %s)", location(pair["listen"]), listen, prev)
+			}
+			listeners[listen] = location(pair["listen"])
+			upstream, err := endpoint(pair["upstream"])
+			if err != nil {
+				return err
+			}
+			role.routes = append(role.routes, proxyRoute{listen, upstream})
+		}
+	default:
+		return fmt.Errorf("%s: unknown role", role.location)
+	}
+	return nil
+}

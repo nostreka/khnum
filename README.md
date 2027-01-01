@@ -49,6 +49,50 @@ Ctrl+C.
 | `/gateway` | 502 | `unexpected_status` | 1 |
 | `/slow` | No response within 1s | `timeout` | 1 |
 
+### Validate a machine declaration
+
+A declaration assigns built-in roles to machines. Validate the example with:
+
+```sh
+./khnum validate examples/declaration.json
+```
+
+`khnum validate FILE` reads a local file without contacting any machine or
+writing any state. It exits 0 for a valid declaration and prints each machine,
+resource kind and name, and owning role with its `line:column` in the file. An
+invalid declaration exits 2.
+
+The file is a single YAML document. JSON works too, as in
+[examples/declaration.json](examples/declaration.json). The same declaration in
+YAML follows.
+
+```yaml
+version: 1
+machines:
+  lab-01:
+    roles:
+      disk_health:
+        arrays: [md0]
+        drives: [/dev/nvme0n1]
+      caddy:
+        routes:
+          - listen: '127.0.0.1:8080'
+            upstream: '127.0.0.1:9000'
+```
+
+- `version` must be `1`.
+- `listen` and `upstream` take a literal IP address and a port from 1 to 65535.
+- Machine IDs start with a lowercase ASCII letter or digit and may also contain
+  dots, underscores and hyphens.
+- Supply both device lists with at least one device between them. Use array names
+  like `md0` and drive paths like `/dev/sda`, `/dev/vda` or `/dev/nvme0n1`.
+- Unknown fields, duplicate keys, repeated devices or listeners and YAML aliases
+  are rejected.
+- Roles are trusted code built into Khnum. They claim the files and systemd units
+  they own on each machine. A declaration cannot supply commands or override files.
+  If roles claim the same file or unit, validation reports both roles and their
+  source locations before printing any results.
+
 ### Run the local health panel
 
 Start the loopback panel with periodic checks and SQLite persistence:

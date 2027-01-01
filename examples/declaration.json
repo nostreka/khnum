@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "machines": {
+    "lab-01": {
+      "roles": {
+        "disk_health": {
+          "arrays": ["md0"],
+          "drives": ["/dev/nvme0n1"]
+        },
+        "caddy": {
+          "routes": [
+            {
+              "listen": "127.0.0.1:8080",
+              "upstream": "127.0.0.1:9000"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
