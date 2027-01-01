@@ -86,13 +86,19 @@ machines:
 - `caddy` also takes an optional `version`, the exact version of its Debian
   package, such as `version: '2.11.4'`. Khnum then installs that version and
   holds it, so system upgrades leave it alone. Without it any version will do.
+- For a single local etcd member, put `etcd: {port: 2379}` under `roles`.
+  Supply a decimal client port from 1 to 65535. Port 2380 is reserved for peers.
+  [services.yaml](services.yaml) supplies the reviewed package, systemd unit,
+  environment file template and JSON health check. Adding another service with
+  this lifecycle takes a data entry and a rebuild. Host parameters cannot
+  change these definitions.
 - Machine IDs start with a lowercase ASCII letter or digit and may also contain
   dots, underscores and hyphens.
 - Supply both device lists with at least one device between them. Use array names
   like `md0` and drive paths like `/dev/sda`, `/dev/vda` or `/dev/nvme0n1`.
 - Unknown fields, duplicate keys, repeated devices or listeners and YAML aliases
   are rejected.
-- Roles are trusted code built into Khnum. They claim the packages, files and systemd units
+- Roles are trusted definitions built into Khnum. They claim the packages, files and systemd units
   they own on each machine. A declaration cannot supply commands or override files.
   If roles claim the same file or unit, validation reports both roles and their
   source locations before printing any results.
@@ -129,7 +135,7 @@ admin responses stay out of the report. An unreadable file goes into
   every affected device, such as `md0 degraded`. Anything else than `ok`
   appears under `problems` and never under `changes`, because installing the
   probe again cannot repair a drive.
-- The plan asks APT to simulate the `smartmontools` or `caddy` install. It is
+- The plan asks APT to simulate the `smartmontools`, `etcd-server` or `caddy` install. It is
   routine only if APT would install that one package and change no other. The
   package starts its service. Another version of an installed Caddy restarts it
   and is disruptive. A downgrade is refused. If APT cannot resolve a package, run
@@ -233,7 +239,7 @@ After the first successful change, plan with
 only after reading the written file back. To adopt an existing file, add its
 `adopt` entry there. Pass the same `--policy` to both commands.
 
-A role with several resources is applied in order: package, its hold, files with
+The usual order for a role with several resources is package, its hold, files with
 their missing directories, systemd units, then the running Caddy configuration. Each step is read back and recorded
 before the next one begins. Repairing permissions replaces only that file and
 reloads systemd if it is a unit file. It does not restart the socket. Changed
@@ -241,6 +247,21 @@ permissions count as `drift`, so put the reported `live` value under `adopt`
 first. After `disk_health` is in place, apply asks the probe and reports the
 answer in `checks` and `problems`. A failing drive or a missing answer there
 does not change `effect` or the exit code.
+
+For `etcd`, Khnum writes `/etc/default/etcd` before installing Ubuntu's
+`etcd-server`. Both client URLs use `127.0.0.1`. The package supplies the
+peer defaults, member name and data directory. Use this role only with the
+stock single-member unit and data layout. For an existing installation, review
+the package, file, unit and listener and adopt their exact live values.
+Khnum accepts the commented defaults or its own two-line template. It refuses
+to replace a file with additional settings.
+
+A client port change is disruptive and restarts `etcd.service`. Plan as root
+so `ss` can match the listening socket to systemd's main PID. A busy port
+blocks the change. Plan checks the current listener. After apply, look for
+`health=true` from `GET /health` on the new port and a refused connection
+on the old one. As with the disk probe, check `problems` separately from
+the write result.
 
 For `caddy`, a changed route replaces the Caddyfile and reloads the running
 process, which keeps its PID.
@@ -292,11 +313,13 @@ before and after the write in a disposable guest.
 on a clean guest, repairs permissions, degrades an array and kills apply during
 the package install. [examples/caddy-vm.sh](examples/caddy-vm.sh) puts Caddy in
 front of the probe on one guest, moves its port, rejects a configuration, fails
-a reload and replaces the package. All need the same tools and image as the
-planner check below, and the last two also the `smartmontools` package from
-Ubuntu 24.04:
+a reload and replaces the package. [examples/etcd-vm.sh](examples/etcd-vm.sh)
+installs etcd, repeats the operation, adopts the stock configuration and
+checks that a stored key survives a port change. Use the same tools and image
+as the planner check below and Ubuntu 24.04 packages for smartmontools and etcd:
 
 ```sh
+bash examples/etcd-vm.sh noble-server-cloudimg-amd64.img etcd-server.deb
 bash examples/disk-health-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb
 bash examples/caddy-vm.sh noble-server-cloudimg-amd64.img smartmontools.deb caddy.deb
 ```

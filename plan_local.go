@@ -149,6 +149,9 @@ func (r declaredRole) providesUnit(name string) bool {
 
 // A package can bring the unit that has its name.
 func (r declaredRole) packagedUnit(unit string) (pkg string, ok bool) {
+	if s, ok := services[r.name]; ok && s.Unit == unit {
+		return "package " + s.Package, true
+	}
 	pkg = "package " + strings.TrimSuffix(unit, ".service")
 	return pkg, slices.ContainsFunc(r.resources, func(x roleResource) bool { return x.kind == "package" && x.name+".service" == unit })
 }
@@ -263,6 +266,10 @@ func (p *machinePlan) fileMode(r declaredRole, path, want string, mode os.FileMo
 		p.unknown(path, "read failed or exceeds 1 MiB")
 		return
 	}
+	if svc, ok := services[r.name]; ok && path == svc.File && !svc.compatible(string(data)) {
+		p.unknown(path, "custom service configuration would be lost")
+		return
+	}
 	actual := digest(string(data))
 	live = attrs + " " + actual
 	p.record(path, actual)
@@ -362,6 +369,10 @@ func (p *machinePlan) inspect(r declaredRole, allowProbes bool) {
 		case "unit":
 			p.unit(r, res.name)
 		}
+	}
+	if s, ok := services[r.name]; ok {
+		p.service(r, s)
+		return
 	}
 	switch r.name {
 	case "caddy":
