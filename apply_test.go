@@ -350,23 +350,15 @@ func TestCommandKeepsLock(t *testing.T) {
 	s, next := lab(t)
 	a := next("op", "one")
 	release := filepath.Join(s.dir, "release")
-	done := make(chan error)
-	go func() {
-		done <- s.command(&a, "/bin/sh", "-c", "echo started; while ! test -e "+release+"; do sleep 0.05; done; exit 3")
-	}()
-	log := filepath.Join(s.dir, "attempts", "op.log")
-	for range 100 {
-		if data, _ := os.ReadFile(log); len(data) > 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	wait, err := s.startCommand(&a, "/bin/sh", "-c", `while ! test -e "$1"; do sleep 0.05; done; exit 3`, "sh", release)
+	must(t, err)
 	s.close()
 	if _, err := lockTarget(s.dir); !errors.Is(err, errTargetBusy) {
 		t.Error("unlocked while the command runs", err)
 	}
 	must(t, os.WriteFile(release, nil, 0o600))
-	if err := <-done; err == nil || !strings.Contains(err.Error(), log) {
+	log := filepath.Join(s.dir, "attempts", "op.log")
+	if err := wait(); err == nil || !strings.Contains(err.Error(), log) {
 		t.Error(err)
 	}
 	again, err := lockTarget(s.dir)
