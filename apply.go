@@ -412,10 +412,18 @@ func (p *machinePlan) loadsExpected(a *attempt, path string) error {
 // The command inherits the lock and writes to a file, so if this process dies
 // it can finish while the target stays locked. Never stop it halfway.
 func (s *targetState) command(a *attempt, path string, args ...string) error {
+	wait, err := s.startCommand(a, path, args...)
+	if err != nil {
+		return err
+	}
+	return wait()
+}
+
+func (s *targetState) startCommand(a *attempt, path string, args ...string) (wait func() error, err error) {
 	logPath := filepath.Join(s.dir, "attempts", a.ID+".log")
 	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer log.Close()
 	cmd := exec.Command(path, args...)
@@ -423,10 +431,16 @@ func (s *targetState) command(a *attempt, path string, args ...string) error {
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1"}
 	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = log, log, []*os.File{s.lock}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %w, see %s", filepath.Base(path), err, logPath)
+	result := func(err error) error {
+		if err != nil {
+			return fmt.Errorf("%s: %w, see %s", filepath.Base(path), err, logPath)
+		}
+		return nil
 	}
-	return nil
+	if err := cmd.Start(); err != nil {
+		return nil, result(err)
+	}
+	return func() error { return result(cmd.Wait()) }, nil
 }
 
 func (s *targetState) finish(a *attempt, cause error) error {
